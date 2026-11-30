@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.32
+// @version      5.63.33
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -4311,7 +4311,10 @@
     //  * pola zmienione przez HUB liczymy osobno (wersja bez ramki ustawi je sama), pytania pozycji tez osobno
     //    (jeszcze nieodtwarzane); reszta roznic to „inne różnice” — od nich zalezy, czy zapis bez ramki jest bezpieczny.
     // Wynik: HUB Log, faza „cień” — linia przy porownaniu z inna roznica i podsumowanie na koncu przebiegu.
-    // Koszt: jedno dodatkowe pobranie strony ticketu na Update (najwyzej 2 naraz na karte) i co 3. zmiana statusu;
+    // Od 30.11 (po pierwszych danych): kopia bierze tez osoby do pingu z getPingDays (jak skrypt strony), a „---” w liscie
+    // osob bez wyboru liczy jako pusta liste (osobny licznik w podsumowaniu).
+    // Koszt: jedno dodatkowe pobranie strony ticketu na Update (najwyzej 2 naraz na karte) i co 3. zmiana statusu,
+    // plus maly POST getPingDays (ten sam, ktory strona robi przy kazdym wczytaniu);
     // przed kliknieciem czekamy na odpowiedz z kopia najwyzej 3 s. Kopia, ktora przyszla juz po zapisie (inny status
     // albo inne noty niz w ramce), idzie do „pominiętych”. Wylacznik: KS_CIEN = false.
     // Teksty logu bez „⚠”, „błąd”, „nieudan…”, „odmow…” — nadajnik HUBDZ (poziom()) nie moze robic z tego ostrzezen.
@@ -4325,7 +4328,7 @@
     let ksCienSuma = ksCienNowaSuma();
     function ksCienNowaSuma() {
         return { n: 0, zgodne: 0, rozne: 0, pomin: 0, rodzaje: {}, powody: {}, polaInne: {}, polaHub: {},
-                 listyOk: 0, listyZle: 0, pytania: 0 };
+                 listyOk: 0, listyZle: 0, pytania: 0, kreski: 0, puste: 0, pingOk: 0, pingBrak: 0 };
     }
     function ksCienPlus(o, k) { o[k] = (o[k] || 0) + 1; }
     // Pozycje ticketu maja rozne numery — w podsumowaniu liczymy rodzaj pola, nie konkretna pozycje.
@@ -4353,14 +4356,38 @@
         ksCienSuma.pomin++;
         ksCienPlus(ksCienSuma.powody, powod);
     }
+    // Osoby do pingu („Ping user list”, pole pingUsers) NIE stoja w HTML-u: skrypt strony po wczytaniu pyta
+    // POST /api/rmaTicket/getPingDays/ (rma_id) i wpisuje JSON.stringify(res.ping_users) w data-value zaslepki, zanim
+    // narysuje liste (ustalone 30.11 na 726674 i 733576 — wartosci = to, co ramka wysyla). Robimy to samo, tylko odczyt.
+    // Wynik: tablica loginow albo null, gdy nie wyszlo (wtedy porownanie pokaze pingUsers jako roznice).
+    function ksCienPing(href, signal) {
+        const id = (/[?&]rma_id=(\d+)/.exec(String(href || '')) || [])[1];
+        if (!id) return Promise.resolve(null);
+        return fetch('/api/rmaTicket/getPingDays/', {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: signal,
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
+            body: 'rma_id=' + encodeURIComponent(id)
+        }).then(function (r) { return r.ok ? r.json() : null; }).then(function (o) {
+            const p = o && o.ping_users;
+            if (!Array.isArray(p)) return null;
+            return p.map(function (x) {
+                if (x && typeof x === 'object') return String(x.id != null ? x.id : (x.username != null ? x.username : (x.value != null ? x.value : '')));
+                return String(x == null ? '' : x);
+            });
+        }).catch(function () { return null; });
+    }
     function ksCienPobierz(href) {
         ksCienNaraz++;
         const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
         const tm = setTimeout(function () { try { if (ctrl) ctrl.abort(); } catch (e) {} }, 60000);
         const odp = fetch(href, { credentials: 'same-origin', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
-        const pelna = odp.then(function (r) {
+        const ping = ksCienPing(href, ctrl ? ctrl.signal : undefined);
+        const strona = odp.then(function (r) {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return r.text();
+        });
+        const pelna = strona.then(function (html) {
+            return ping.then(function (p) { return { html: html, ping: p }; });
         });
         const koniec = function () { ksCienNaraz = Math.max(0, ksCienNaraz - 1); clearTimeout(tm); };
         pelna.then(koniec, koniec);
@@ -4434,8 +4461,8 @@
             const zywe = ksCienWpisy(form);
             const stan = s.stan;                         // sprzed zmian HUB-a (pole statusu jest juz przestawione)
             const dotk = new Set(s.dotk);
-            const pr = s.kopia.pelna.then(function (html) {
-                ksCienPorownaj(rodzaj, ticket, html, zywe, dotk, stan);
+            const pr = s.kopia.pelna.then(function (kop) {
+                ksCienPorownaj(rodzaj, ticket, kop, zywe, dotk, stan);
             }, function (e) {
                 const why = (e && e.name === 'AbortError') ? 'brak odpowiedzi w 60 s' : String((e && e.message) || e).slice(0, 60);
                 ksCienPomin(rodzaj, ticket, 'kopia nie doszła (' + why + ')');
@@ -4446,7 +4473,8 @@
     }
     // Formularz, jaki dalby sie zlozyc BEZ ramki: FormData z HTML-u + listy osob z zaslepek (jak komponent strony:
     // nazwa = data-name albo data-id, wartosc = data-value, data-multiple → kilka wartosci, data-disabled="true" → nic).
-    function ksCienOdtworz(html) {
+    // pingUsers: data-value z getPingDays (ping = tablica), tak jak robi to skrypt strony — gdy ping = null, zostaje z HTML-u.
+    function ksCienOdtworz(html, ping) {
         const d = new DOMParser().parseFromString(String(html || ''), 'text/html');
         const f = ksCienForm(d);
         if (!f) return null;
@@ -4456,6 +4484,7 @@
             if (z.getAttribute('data-disabled') === 'true') return;
             const nazwa = z.getAttribute('data-name') || z.getAttribute('data-id');
             if (!nazwa) return;
+            if (z.getAttribute('data-id') === 'pingUsers' && Array.isArray(ping)) z.setAttribute('data-value', JSON.stringify(ping));
             const v = z.getAttribute('data-value') || '';
             listy.add(nazwa);
             if (z.getAttribute('data-multiple') === 'true') {
@@ -4481,9 +4510,12 @@
         const t = a.join(', ');
         return '„' + (t.length > 40 ? t.slice(0, 40) + '…' : t) + '”';
     }
-    function ksCienPorownaj(rodzaj, ticket, html, zywe, dotk, stan) {
+    // kop = { html, ping } z ksCienPobierz (ping: osoby z getPingDays albo null).
+    function ksCienPorownaj(rodzaj, ticket, kop, zywe, dotk, stan) {
         try {
-            const od = ksCienOdtworz(html);
+            const html = (kop && typeof kop === 'object') ? kop.html : kop;
+            const ping = (kop && typeof kop === 'object') ? kop.ping : null;
+            const od = ksCienOdtworz(html, ping);
             if (!od) { ksCienPomin(rodzaj, ticket, 'kopia bez formularza (wylogowanie?)'); return; }
             if (getTicketStatus(od.doc) !== stan.status || ksCienNotyKlucz(od.doc) !== stan.noty) {
                 ksCienPomin(rodzaj, ticket, 'kopia przyszła już po zapisie'); return;
@@ -4492,19 +4524,31 @@
             const nazwy = new Set();
             mZ.forEach(function (v, k) { nazwy.add(k); });
             mK.forEach(function (v, k) { nazwy.add(k); });
-            let zgodne = 0, listyOk = 0;
+            let zgodne = 0, listyOk = 0, kreski = 0, puste = 0;
             const hub = [], pytania = [], inne = [];
             nazwy.forEach(function (n) {
                 const a = mZ.get(n) || [], b = mK.get(n) || [];
                 const rowne = a.length === b.length && a.every(function (x, i) { return x === b[i]; });
                 if (dotk.has(n)) { if (!rowne) hub.push(n); return; }
-                if (rowne) { zgodne++; if (od.listy.has(n)) listyOk++; return; }
+                const lista = od.listy.has(n);
+                if (rowne) {
+                    zgodne++;
+                    if (lista) { listyOk++; if (a.length === 1 && a[0] === '') puste++; }
+                    return;
+                }
+                // Lista osob bez wyboru: ramka wysyla „---”, zaslepka ma pusta wartosc (30.11: 29 razy na ~1200 list).
+                // To ta sama pusta lista — liczymy osobno, zeby wiedziec, czy bez ramki zawsze slac „---”.
+                if (lista && a.length === 1 && a[0] === '---' && (b.length === 0 || (b.length === 1 && b[0] === ''))) {
+                    zgodne++; listyOk++; kreski++; return;
+                }
                 if (/^rma_spec_questions\[/.test(n)) { pytania.push(n); return; }
-                inne.push([n, a, b, od.listy.has(n)]);
+                inne.push([n, a, b, lista]);
             });
             const S = ksCienSuma;
             const listyZle = inne.filter(function (x) { return x[3]; }).length;
             S.listyOk += listyOk; S.listyZle += listyZle; S.pytania += pytania.length;
+            S.kreski += kreski; S.puste += puste;
+            if (od.listy.has('pingUsers')) { if (Array.isArray(ping)) S.pingOk++; else S.pingBrak++; }
             hub.forEach(function (n) { ksCienPlus(S.polaHub, ksCienNazwa(n)); });
             inne.forEach(function (x) { ksCienPlus(S.polaInne, ksCienNazwa(x[0])); });
             if (!inne.length) { S.zgodne++; return; }
@@ -4535,6 +4579,8 @@
                 + ' · zgodne poza pytaniami ' + S.zgodne + ' · z innymi różnicami ' + S.rozne
                 + ' · pominięte ' + S.pomin + (S.pomin ? ' (' + lista(S.powody, 4) + ')' : '')
                 + ' · listy osób zgodne ' + S.listyOk + ' z ' + (S.listyOk + S.listyZle)
+                + ' · puste listy osób: ramka „---” ' + S.kreski + ', ramka „” ' + S.puste
+                + ' · osoby do pingu z getPingDays ' + S.pingOk + ' z ' + (S.pingOk + S.pingBrak)
                 + ' · pola pytań pozycji ' + S.pytania
                 + ' · pola z innymi różnicami: ' + lista(S.polaInne, 8)
                 + ' · HUB zmieniał: ' + lista(S.polaHub, 8));
@@ -13417,11 +13463,13 @@
 
     // Numery z pol: 6 cyfr = ticket, 7-8 cyfr = auftrag (inne dlugosci to nie nasze numery).
     // Kolejnosc jak w tekscie; pierwszy numer E2E jest tym, w ktory prowadzi link ↗.
+    // Liczba z zerem na poczatku nie jest numerem prologistics (30.11.2026: tytul „R2026/056654” — sygnatura windykatora
+    // z „Message for Beneficiary” requestu — dawal ticket 56654 innego, starego auftragu).
     function refsOf() {
         const out = [], seen = {};
         for (let i = 0; i < arguments.length; i++) {
             (String(arguments[i] == null ? '' : arguments[i]).match(/\d+/g) || []).forEach(d => {
-                const k = d.length === 6 ? 'T' : ((d.length === 7 || d.length === 8) ? 'A' : '');
+                const k = d.charAt(0) === '0' ? '' : (d.length === 6 ? 'T' : ((d.length === 7 || d.length === 8) ? 'A' : ''));
                 if (k && !seen[k + d]) { seen[k + d] = 1; out.push({ k: k, n: d }); }
             });
         }
@@ -13698,7 +13746,10 @@
     function chkRow(r, needs) {
         const c = { notes: [], pend: false, checked: false, vatNeed: CHK_VAT.test(String(r.e2e || '') + ' ' + String(r.ustrd || '')), vatOk: null, fail: false };
         const refs = refsOf(r.e2e, r.ustrd);
-        if (!refs.length) { c.notes.push(['i', 'brak numeru auftragu/ticketu w E2E i tytule - nie sprawdzam w prologistics']); return c; }
+        // Kandydaci z listy „Refund approved” banku: ta sama kwota, z auftragiem (Import ID = id requestu).
+        const kw0 = centsOf(r.amt);
+        const kandL = (spLst && spLst.st === 'ok' && !isNaN(kw0)) ? spLst.rows.filter(w => w.auf && Math.round(w.kw * 100) === kw0) : [];
+        if (!refs.length && !kandL.length) { c.notes.push(['i', 'brak numeru auftragu/ticketu w E2E i tytule - nie sprawdzam w prologistics']); return c; }
         c.checked = true;
         const reqs = [], seenQ = {};
         let A = null, aufNr = '', aufA = '', pend = false;
@@ -13737,7 +13788,35 @@
         const exact = () => reqs.filter(x => maIban(x) && !isNaN(kw) && Math.round(x.kwota * 100) === kw);
         // Request z ticketu auftrag nie pokazuje: bez pasujacego na auftragu czytamy jego tickety.
         if (A && !exact().length) A.tix.forEach(t => { const e = get('T:' + t); if (e) add(e, 'ticket ' + t); });
+        // Tytul bywa wiadomoscia z requestu („Message for Beneficiary”), nie numerem: eksport wstawia ja wtedy do E2E i tytulu
+        // (30.11.2026: „R2026/056654” — request 2374162 na tickecie 644436, auftrag 15121883). Bez pasujacego requestu szukamy
+        // go po liscie „Refund approved”: pozycja o tej samej kwocie, request o jej Import ID i z tym samym IBAN-em. Znaleziony
+        // zastepuje wszystko, co przyszlo z numerow tytulu (auftrag do kontroli open/VAT/wplat tez jest jego).
+        let zListy = null;
+        if (!pend && !exact().length && nr && !isNaN(kw)) {
+            for (let i = 0; i < kandL.length && !zListy; i++) {
+                const w = kandL[i];
+                const eA = get('A:' + w.auf), eT = w.tix ? get('T:' + w.tix) : null;
+                if (!eA || (w.tix && !eT)) continue;
+                const zr = (eT ? eT.reqs.map(x => Object.assign({ z: 'ticket ' + w.tix }, x)) : []).concat(eA.reqs.map(x => Object.assign({ z: 'auftrag ' + w.auf }, x)));
+                const x = zr.filter(q => String(q.id) === String(w.fid) && maIban(q) && Math.round(q.kwota * 100) === kw)[0];
+                if (x) zListy = { w: w, x: x, eA: eA };
+            }
+            if (zListy) {
+                reqs.length = 0; Object.keys(seenQ).forEach(k => { delete seenQ[k]; });
+                reqs.push(zListy.x); seenQ[zListy.x.id] = 1;
+                A = zListy.eA; aufA = aufNr = zListy.w.auf;
+                add(A, 'auftrag ' + aufNr);
+            }
+        }
         if (pend) { c.pend = true; c.notes = [['i', 'sprawdzam w prologistics...']]; return c; }
+        if (!refs.length && !zListy) {
+            c.checked = false;
+            c.notes = [['i', 'brak numeru auftragu/ticketu w E2E i tytule (a na liscie "Refund approved" nie ma requestu o tej kwocie i IBAN-ie) - nie sprawdzam w prologistics']];
+            return c;
+        }
+        if (zListy) c.notes.push(['i', 'request znaleziony po liscie "Refund approved" (Import ID ' + zListy.w.fid + ', ' + zListy.x.z
+            + ') - E2E/tytul "' + String(r.e2e || r.ustrd || '').slice(0, 40) + '" to nie numer auftragu ani ticketu, tylko wiadomosc z requestu']);
 
         const zatw = x => /^refund approved$/i.test(x.st);
         const ex = exact();
@@ -13773,6 +13852,7 @@
         // Link ↗ ma prowadzic tam, gdzie JEST request (ticket), a nie do auftragu z E2E (ticket 700151, 21.10.2026).
         const mtk = rq ? /^ticket (\d+)$/.exec(rq.z) : null;
         c.rqTicket = mtk ? { id: mtk[1], auf: aufNr } : null;
+        c.rqAuf = (zListy && !mtk) ? aufNr : '';
         if (c.stanBlok) {
             // Zdezaktywowany albo wykonany request bywa zastapiony nowym — pokaz go, zeby bylo wiadomo, ze zwrot idzie inna droga.
             const alt = reqs.filter(x => x !== rq && zatw(x) && !isNaN(kw) && Math.round(x.kwota * 100) === kw)[0];
@@ -14945,7 +15025,7 @@
         [/^zwrot VAT: nie/, 'korekta VAT nieczytelna'], [/^wyglada na zwrot VAT/, 'chyba zwrot VAT'],
         [/kilka zatwierdzonych requestow/, 'kilka requestow - dubel?'],
         [/NIEAKTYWNY/, 'request nieaktywny'], [/a nie "Refund approved"/, 'request nie approved'],
-        [/^request \d+ .*zgodne z plikiem/, 'request ok'], [/nie odczytalem jego stanu/, 'stan requestu?'],
+        [/^request znaleziony po liscie/, 'request z listy (tytul to nie numer)'], [/^request \d+ .*zgodne z plikiem/, 'request ok'], [/nie odczytalem jego stanu/, 'stan requestu?'],
         [/^IBAN pasuje do/, 'kwota ≠ request'], [/^kwota pasuje do/, 'IBAN ≠ request'], [/^zaden request nie pasuje/, 'brak pasujacego requestu'],
         [/^brak requestu/, 'brak requestu'], [/^jest nowy request/, 'jest nowy request'],
         [/^open amount auftragu .* = kwota zwrotu/, 'open ok'],
@@ -15107,6 +15187,9 @@
                     a.href = '/rma.php?rma_id=' + T.id + (T.auf ? '&number=' + T.auf + '&txnid=3' : '');
                     a.title = 'Otwórz ticket ' + T.id + ' (tu jest request) w nowej karcie'; a.style.display = '';
                     if (T.auf) { b.href = '/auction.php?number=' + T.auf + '&txnid=3'; b.title = 'Otwórz auftrag ' + T.auf + ' w nowej karcie'; b.style.display = ''; }
+                } else if (r.chk && r.chk.rqAuf) {
+                    a.href = '/auction.php?number=' + r.chk.rqAuf + '&txnid=3';
+                    a.title = 'Otwórz auftrag ' + r.chk.rqAuf + ' (tu jest request) w nowej karcie'; a.style.display = '';
                 } else if (f) {
                     a.href = f.k === 'T' ? '/rma.php?rma_id=' + f.n : '/auction.php?number=' + f.n + '&txnid=3';
                     a.title = 'Otwórz ' + (f.k === 'T' ? 'ticket ' : 'auftrag ') + f.n + ' w nowej karcie'; a.style.display = '';
@@ -129289,7 +129372,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '1fc8692 · 30.11.2026 09:28';
+    const HUB_BUDOWA = 'a6fb0f0 · 30.11.2026 11:22';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -132675,7 +132758,8 @@
     // ---------- stan ----------
     var KS = { f: null, fakt: null, A: null, edytuj: false, zaakc: false, pdf: null, podglad: null, zapis: null,
                robie: '', blad: '', info: '', wejAuf: '', wejFv: '', nipW: {}, nipR: '',
-               q: { poz: '-1', kw: '', poz2: '0', il: '1' } };   // pola „Szybkiej korekty” — przezywaja przerysowanie
+               q: { poz: '-1', kw: '', poz2: '0', il: '1' },     // pola „Szybkiej korekty” — przezywaja przerysowanie
+               rr: {}, Rrecz: null };   // pola „popraw tekst” przy plikach z tabeli Invoices; Rrecz = { auf, k: [{ sz, nw }] }
     (function (){ var m = String(location.search).match(/[?&]number=(\d+)/); if (/auction\.php/i.test(location.pathname) && m) KS.wejAuf = m[1]; })();
 
     var szkicT = null;
@@ -132963,6 +133047,73 @@
         }
         return L;
     }
+    // Ręczna poprawka tekstu (prośba 30.11.2026: „edycja też /1 i /2, czasem są literówki”). Każde wystąpienie szukanego
+    // tekstu w wierszu pliku to osobna łatka: stary tekst wycięty, nowy wpisany w tym samym miejscu. Szukamy w wierszu
+    // złożonym z wyrazów, więc tekst może zaczynać się i kończyć w środku wyrazu — reszta wyrazu zostaje bez zmian.
+    // zajete = łatki już nałożone na ten plik: tego samego wyrazu nie poprawiamy dwa razy.
+    function rjLatkiReczne(T, sz, nw, zajete){
+        var out = { latki: [], pominiete: 0 };
+        sz = String(sz || '').replace(/\s+/g, ' ').trim(); nw = String(nw == null ? '' : nw).replace(/\s+/g, ' ').trim();
+        if (!sz) return out;
+        var czesciZajete = [];
+        (zajete || []).forEach(function (l){ if (!l.ostrz) (l.toki || [{ it: l.it, a: l.a, b: l.b }]).forEach(function (p){ czesciZajete.push(p); }); });
+        var kolizja = function (t){ return czesciZajete.some(function (p){ return p.it === t.it && p.a < t.b && t.a < p.b; }); };
+        rjLinie(T).forEach(function (l){
+            var str = '', poz = [];
+            l.t.forEach(function (t, n){ if (n) str += ' '; poz.push(str.length); str += t.t; });
+            var od = 0, i;
+            while ((i = str.indexOf(sz, od)) >= 0){
+                var j = i + sz.length, p0 = -1, p1 = -1;
+                od = j;
+                l.t.forEach(function (t, n){ if (poz[n] + t.t.length > i && poz[n] < j){ if (p0 < 0) p0 = n; p1 = n; } });
+                if (p0 < 0) continue;
+                var toki = l.t.slice(p0, p1 + 1);
+                if (toki.some(kolizja)){ out.pominiete++; continue; }
+                var stary = toki.map(function (t){ return t.t; }).join(' ');
+                var nowy = l.t[p0].t.slice(0, i - poz[p0]) + nw + l.t[p1].t.slice(j - poz[p1]), nast = l.t[p1 + 1];
+                if (nowy === stary) continue;
+                out.latki.push({ s: toki[0].s, it: toki[0].it, a: toki[0].a, b: toki[0].b, stary: stary, nowy: nowy, typ: 'reczna', wl: true,
+                    sz: sz, nw: nw, toki: toki.map(function (t){ return { it: t.it, a: t.a, b: t.b, stary: t.t }; }),
+                    nast: nast ? { it: nast.it, a: nast.a } : null,   // pierwszy wyraz za poprawką — dłuższy tekst nie może na niego wejść
+                    opis: 'Twoja poprawka: „' + stary + '” → „' + nowy + '”' + (toki[0].s ? ' (strona ' + (toki[0].s + 1) + ')' : '') });
+            }
+        });
+        return out;
+    }
+    // Litery spoza WinAnsi (polskie, czeskie, słowackie, węgierskie, rumuńskie) mają standardowe fonty PDF, ale pdf-lib
+    // ich sam nie zakoduje, a czcionki wbudowane w pliki z tabeli Invoices to wycinki (próba 117 plików: „ł” brak w 273
+    // z 448 czcionek). Dlatego Helvetica z własnym kodowaniem: kody 1–31 i 127 są w WinAnsi puste, dostają te litery.
+    var RJ_GLIFY = { 'ą': 'aogonek', 'Ą': 'Aogonek', 'ć': 'cacute', 'Ć': 'Cacute', 'ę': 'eogonek', 'Ę': 'Eogonek', 'ł': 'lslash', 'Ł': 'Lslash',
+        'ń': 'nacute', 'Ń': 'Nacute', 'ś': 'sacute', 'Ś': 'Sacute', 'ź': 'zacute', 'Ź': 'Zacute', 'ż': 'zdotaccent', 'Ż': 'Zdotaccent',
+        'č': 'ccaron', 'Č': 'Ccaron', 'ď': 'dcaron', 'Ď': 'Dcaron', 'ě': 'ecaron', 'Ě': 'Ecaron', 'ň': 'ncaron', 'Ň': 'Ncaron',
+        'ř': 'rcaron', 'Ř': 'Rcaron', 'ť': 'tcaron', 'Ť': 'Tcaron', 'ů': 'uring', 'Ů': 'Uring', 'ľ': 'lcaron', 'Ľ': 'Lcaron',
+        'ĺ': 'lacute', 'Ĺ': 'Lacute', 'ŕ': 'racute', 'Ŕ': 'Racute', 'ő': 'ohungarumlaut', 'Ő': 'Ohungarumlaut', 'ű': 'uhungarumlaut',
+        'Ű': 'Uhungarumlaut', 'ă': 'abreve', 'Ă': 'Abreve', 'ș': 'scommaaccent', 'Ș': 'Scommaaccent', 'ț': 'tcommaaccent', 'Ț': 'Tcommaaccent' };
+    var RJ_WIN = { 0x20AC: 0x80, 0x201A: 0x82, 0x0192: 0x83, 0x201E: 0x84, 0x2026: 0x85, 0x2020: 0x86, 0x2021: 0x87, 0x02C6: 0x88, 0x2030: 0x89,
+        0x0160: 0x8A, 0x2039: 0x8B, 0x0152: 0x8C, 0x017D: 0x8E, 0x2018: 0x91, 0x2019: 0x92, 0x201C: 0x93, 0x201D: 0x94, 0x2022: 0x95,
+        0x2013: 0x96, 0x2014: 0x97, 0x02DC: 0x98, 0x2122: 0x99, 0x0161: 0x9A, 0x203A: 0x9B, 0x0153: 0x9C, 0x017E: 0x9E, 0x0178: 0x9F };
+    function rjKodWin(ch){ var c = ch.charCodeAt(0); return ((c >= 0x20 && c <= 0x7E) || (c >= 0xA0 && c <= 0xFF)) ? c : (RJ_WIN[c] || null); }
+    function rjTylkoWin(s){ return String(s).split('').every(function (ch){ return rjKodWin(ch) != null; }); }
+    // Znaki, których nie da się wpisać do pliku (ani WinAnsi, ani RJ_GLIFY) — '' gdy wszystko w porządku.
+    function rjZnakiSpoza(s){
+        var o = {}; String(s).split('').forEach(function (ch){ if (rjKodWin(ch) == null && !RJ_GLIFY[ch]) o[ch] = 1; });
+        return Object.keys(o).join(' ');
+    }
+    // Napis łatki z literami spoza WinAnsi: własny słownik czcionki (Helvetica albo Helvetica-Bold, /Differences) na stronie.
+    function rjPiszLatin2(Lb, doc, pg, tekst, x, y, size, gruby, kody){
+        var hex = '', ch, i;
+        for (i = 0; i < tekst.length; i++){ ch = tekst.charAt(i); var c = rjKodWin(ch); if (c == null) c = kody.m[ch]; hex += ('0' + c.toString(16)).slice(-2); }
+        var klucz = gruby ? 'b' : 'r';
+        if (!kody[klucz]){
+            var dif = [];
+            kody.lista.forEach(function (z){ dif.push(kody.m[z], RJ_GLIFY[z]); });
+            kody[klucz] = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: gruby ? 'Helvetica-Bold' : 'Helvetica',
+                Encoding: doc.context.obj({ Type: 'Encoding', BaseEncoding: 'WinAnsiEncoding', Differences: dif }) }));
+        }
+        var nazwa = pg.node.newFontDictionary(gruby ? 'HubL2B' : 'HubL2', kody[klucz]);
+        pg.pushOperators(Lb.pushGraphicsState(), Lb.beginText(), Lb.setFillingRgbColor(0, 0, 0), Lb.setFontAndSize(nazwa, size),
+                         Lb.setTextMatrix(1, 0, 0, 1, x, y), Lb.showText(Lb.PDFHexString.of(hex)), Lb.endText(), Lb.popGraphicsState());
+    }
     // Stary tekst USUWAMY ze strumienia strony (nie tylko zakrywamy) — inaczej zostaje w warstwie tekstu: kopiuje się,
     // wyszukuje i czyta go każdy program księgowy (test 25.11.2026: pypdf widział na łatanych plikach stary i nowy numer).
     // wkhtmltopdf (Qt) pisze jeden znak na operację „<gid> Tj” z przesunięciem „dx 0 Td”, więc usunięcie samych „Tj”
@@ -133119,6 +133270,13 @@
             return /[\x20-\x7E\xA0-\xFF]/.test(d) ? d : 'n';
         }).join('');
     }
+    // Położenie (x) znaku a w napisie pdf.js — krój i skala jak przy łatkach (Helvetica albo Helvetica-Bold, co lepiej pasuje).
+    function rjXZnaku(it, a, H, HB){
+        var size = it.h || 8, ws = rjDoMiary(it.s);
+        var font = Math.abs(HB.widthOfTextAtSize(ws, size) - it.w) < Math.abs(H.widthOfTextAtSize(ws, size) - it.w) ? HB : H;
+        var sk = it.w ? it.w / (font.widthOfTextAtSize(ws, size) || 1) : 1;
+        return it.x + font.widthOfTextAtSize(ws.slice(0, a), size) * sk;
+    }
     async function rjZastosuj(bajty, latki){
         var Lb = pdfLibGet();
         if (!Lb || !Lb.PDFDocument) throw new Error('brak biblioteki pdf-lib — odśwież stronę');
@@ -133143,12 +133301,30 @@
             l.x0 = c0.x0; l.font = c0.font; l.sk = c0.sk;
         });
         if (Lb.decodePDFRawStream && Lb.PDFRawStream && Lb.PDFArray) rjUsunTekst(Lb, doc, czesci);
+        // litery spoza WinAnsi ze wszystkich łatek pliku → kody 1–31, 127 (jeden słownik czcionki na krój)
+        var kody = { m: {}, lista: [] }, wolne = [];
+        for (var kd = 1; kd <= 31; kd++) wolne.push(kd);
+        wolne.push(127);
+        latki.forEach(function (l){
+            if (!l.rect || !l.nowy) return;
+            l.nowy.split('').forEach(function (ch){
+                if (rjKodWin(ch) != null || kody.m[ch] != null) return;
+                if (!RJ_GLIFY[ch]) throw new Error('znaku „' + ch + '” nie da się wpisać do pliku');
+                if (!wolne.length) throw new Error('za dużo różnych liter spoza WinAnsi w poprawkach jednego pliku');
+                kody.m[ch] = wolne.shift(); kody.lista.push(ch);
+            });
+        });
         latki.forEach(function (l){
             if (!l.rect) return;
             var it = l.it, size = it.h || 8, pg = pages[l.s];
             l.usuniety = l.czesci.every(function (c){ return c.usuniety; });
             if (l.typ !== 'dopisek') l.czesci.forEach(function (c){ if (!c.usuniety) pg.drawRectangle({ x: c.rect[0], y: c.rect[1], width: c.rect[2], height: c.rect[3], color: Lb.rgb(1, 1, 1) }); });
-            if (l.nowy) pg.drawText(l.nowy, { x: l.x0, y: it.y, size: size * l.sk, font: l.font, color: Lb.rgb(0, 0, 0) });
+            if (!l.nowy) return;
+            // nowy tekst, który dochodzi do następnego wyrazu w wierszu (zjada odstęp), może wejść na sąsiedni tekst
+            var szer = l.font.widthOfTextAtSize(rjDoMiary(l.nowy), size) * l.sk;
+            l.szerszy = !!(l.typ === 'reczna' && l.nast && l.x0 + szer > rjXZnaku(l.nast.it, l.nast.a, H, HB) - size * 0.2);
+            if (rjTylkoWin(l.nowy)) pg.drawText(l.nowy, { x: l.x0, y: it.y, size: size * l.sk, font: l.font, color: Lb.rgb(0, 0, 0) });
+            else rjPiszLatin2(Lb, doc, pg, l.nowy, l.x0, it.y, size * l.sk, l.font === HB, kody);
         });
         return await doc.save();
     }
@@ -133206,11 +133382,11 @@
     function rjRozliczenie(R){
         var suma = 0, wal = '', pl = false;
         R.pliki.forEach(function (p){
-            if (!p.sumy) return;
+            if (/^Faktura/i.test(p.tytul) || p.T.some(function (t){ return t.t === 'Kwota'; })) pl = true;
+            if (!p.sumy || p.rola === 'oryginał') return;   // poprawiony oryginał nie zmienia kwoty do zwrotu
             var g = p.sumy.brutto, lg = p.latki.filter(function (l){ return l.typ === 'grosze' && l.wl; })[0];
             if (lg){ var q = rjKwota(lg.nowy); if (q) g = q.c; }
             suma += g; wal = wal || rjWaluta(p);
-            if (/^Faktura/i.test(p.tytul) || p.T.some(function (t){ return t.t === 'Kwota'; })) pl = true;
         });
         return { suma: suma, wal: wal, pl: pl };
     }
@@ -133225,7 +133401,7 @@
         if (!A || !A.rej || !A.rej.length) return;
         var wyb = (KS.Rwyb || rjDomyslne(A)).slice().sort(function (a, b){ return a - b; });
         if (!wyb.length){ KS.blad = 'zaznacz wersje z tabeli Invoices do dołączenia'; rysuj(); return; }
-        KS.blad = ''; KS.R = null; stan('pobieram i sprawdzam wersje ' + wyb.map(function (k){ return '/' + k; }).join(', ') + ' z tabeli Invoices');
+        KS.blad = ''; KS.R = null; KS.rr = {}; stan('pobieram i sprawdzam wersje ' + wyb.map(function (k){ return '/' + k; }).join(', ') + ' z tabeli Invoices');
         log('Tabela Invoices: przygotowanie ' + wyb.map(function (k){ return '/' + k; }).join(', ') + ' (auftrag ' + A.nr + ')', 'start');
         try {
             var pliki = [];
@@ -133233,11 +133409,14 @@
                 var w = A.rej.filter(function (x){ return x.k === wyb[i]; })[0];
                 if (!w) continue;
                 var b = new Uint8Array(await pdfZAdresu(w.url, 'wersja /' + w.k)), st = await czytajPdf(b), T = rjTokeny(st), sumy = rjSumy(T);
-                var kwT = (A.rejKw || {})[w.k], rola = (kwT && kwT.kwota != null) ? (kwT.kwota < 0 ? 'storno' : 'faktura') : ((sumy && sumy.brutto < 0) ? 'storno' : 'faktura');
+                var kwT = (A.rejKw || {})[w.k], rola = w.k === 1 ? 'oryginał' : (kwT && kwT.kwota != null) ? (kwT.kwota < 0 ? 'storno' : 'faktura') : ((sumy && sumy.brutto < 0) ? 'storno' : 'faktura');
                 pliki.push({ k: w.k, baza: w.baza, nazwa: w.plik + '.pdf', rola: rola, bajty: b, T: T, sumy: sumy, tytul: st.tytul || '', latki: [] });
             }
+            if (!KS.Rrecz || KS.Rrecz.auf !== A.nr) KS.Rrecz = { auf: A.nr, k: {} };
             pliki.forEach(function (p){
-                if (p.rola === 'storno'){
+                // oryginał (/1) — bez poprawek automatycznych, tylko ręczne (literówki)
+                if (p.rola === 'oryginał'){ /* nic */ }
+                else if (p.rola === 'storno'){
                     var n = pliki.filter(function (q){ return q.k === p.k + 1 && q.rola === 'faktura'; })[0];
                     p.latki = rjLatkiStorna(p.T, p.baza, p.k, n ? n.T : null);
                 } else {
@@ -133246,7 +133425,9 @@
                     if (A.vatKom && !p.T.some(function (t){ return rjRdzen(t.t) && rjRdzen(t.t) === rjRdzen(A.vatKom); }))
                         p.latki.push({ ostrz: 'NIP ' + A.vatKom + ' z komentarza „Make 0% VAT” nie stoi na tej fakturze — popraw dane klienta w auftragu albo dopisz ręcznie' });
                 }
-                p.latki = p.latki.concat(rjLatkiNabywcy(p.T, p.rola !== 'storno'));
+                if (p.rola !== 'oryginał') p.latki = p.latki.concat(rjLatkiNabywcy(p.T, p.rola !== 'storno'));
+                // ręczne poprawki wpisane wcześniej do tej wersji wracają po ponownym „Przygotuj”
+                (KS.Rrecz.k[p.k] || []).forEach(function (d){ p.latki = p.latki.concat(rjLatkiReczne(p.T, d.sz, d.nw, p.latki.filter(function (l){ return l.wl; })).latki); });
             });
             for (var j = 0; j < pliki.length; j++){ stan('nakładam poprawki: ' + pliki[j].nazwa); await rjOdswiez(pliki[j]); }
             KS.R = { pliki: pliki, komentarz: null, zapis: null };
@@ -133260,13 +133441,73 @@
         a.download = p.nazwa; document.body.appendChild(a); a.click(); a.remove();
         setTimeout(function (){ URL.revokeObjectURL(a.href); }, 4000);
     }
+    // Łatki do listy na ekranie: ręczne z tym samym tekstem (wszystkie miejsca w pliku) jako jedna pozycja { l, li, g }.
+    function rjPozycje(latki){
+        var out = [];
+        latki.forEach(function (l, li){
+            if (l.typ === 'reczna'){
+                var o = out.filter(function (x){ return x.l.typ === 'reczna' && x.l.sz === l.sz && x.l.nw === l.nw; })[0];
+                if (o){ o.g.push(l); return; }
+            }
+            out.push({ l: l, li: li, g: [l] });
+        });
+        return out;
+    }
+    // Czy łatka l rusza wyraz, który już poprawia inna WŁĄCZONA łatka tego pliku.
+    function rjKoliduje(l, latki){
+        var moje = l.toki || [{ it: l.it, a: l.a, b: l.b }];
+        return latki.some(function (x){
+            if (x === l || !x.wl || x.ostrz || x.typ === 'dopisek') return false;
+            return (x.toki || [{ it: x.it, a: x.a, b: x.b }]).some(function (p){ return moje.some(function (q){ return p.it === q.it && p.a < q.b && q.a < p.b; }); });
+        });
+    }
+    // „✏ Popraw tekst” przy pliku z tabeli Invoices: wartości pól czytamy z ekranu w chwili kliknięcia.
+    function rjReczna(pi){
+        var R = KS.R, p = R && R.pliki[pi];
+        if (!p) return;
+        var v = function (id){ var e = tresc.querySelector('#' + id); return e ? e.value : ''; };
+        var sz = v('kor-rj-sz-' + pi), nw = v('kor-rj-nw-' + pi), zle = rjZnakiSpoza(nw);
+        KS.rr['sz' + pi] = sz; KS.rr['nw' + pi] = nw; KS.rr['m' + pi] = ''; KS.blad = '';
+        if (!String(sz).trim()){ KS.rr['m' + pi] = 'wpisz tekst, który jest w pliku'; rysuj(); return; }
+        if (zle){ KS.rr['m' + pi] = 'tych znaków nie da się wpisać do pliku: ' + zle; rysuj(); return; }
+        var w = rjLatkiReczne(p.T, sz, nw, p.latki.filter(function (l){ return l.wl; }));
+        if (!w.latki.length){
+            KS.rr['m' + pi] = w.pominiete ? 'to miejsce ma już włączoną poprawkę — wyłącz ją albo popraw razem z nią'
+                                          : 'nie znalazłem „' + String(sz).trim() + '” w pliku (wielkość liter ma znaczenie; sprawdź spacje)';
+            rysuj(); return;
+        }
+        var defs = KS.Rrecz.k[p.k] = KS.Rrecz.k[p.k] || [], def = { sz: w.latki[0].sz, nw: w.latki[0].nw };
+        defs.push(def);
+        p.latki = p.latki.concat(w.latki);
+        KS.rr['sz' + pi] = ''; KS.rr['nw' + pi] = '';
+        KS.rr['m' + pi] = [w.latki.length > 1 ? 'poprawione miejsca: ' + w.latki.length : '', w.pominiete ? 'pominięte (mają już poprawkę): ' + w.pominiete : ''].filter(Boolean).join(' · ');
+        log('ręczna poprawka w ' + p.nazwa + ': „' + def.sz + '” → „' + def.nw + '” (miejsc ' + w.latki.length + ')');
+        stan('nakładam poprawki: ' + p.nazwa);
+        rjOdswiez(p).then(function (){ KS.robie = ''; rysuj(); }, function (e){
+            // nieudana poprawka nie może zablokować pliku — cofamy ją i nakładamy resztę jak przedtem
+            p.latki = p.latki.filter(function (l){ return w.latki.indexOf(l) < 0; });
+            defs.splice(defs.indexOf(def), 1);
+            KS.rr['m' + pi] = 'nie udało się: ' + ((e && e.message) || e);
+            rjOdswiez(p).then(function (){ KS.robie = ''; rysuj(); }, function (e2){ KS.robie = ''; KS.blad = (e2 && e2.message) || String(e2); rysuj(); });
+        });
+    }
+    // ✕ przy ręcznej poprawce: znika ze wszystkich miejsc tego pliku i nie wraca przy następnym „Przygotuj”.
+    function rjReczneUsun(pi, li){
+        var p = KS.R && KS.R.pliki[pi], l = p && p.latki[li];
+        if (!l || l.typ !== 'reczna') return;
+        p.latki = p.latki.filter(function (x){ return !(x.typ === 'reczna' && x.sz === l.sz && x.nw === l.nw); });
+        KS.Rrecz.k[p.k] = (KS.Rrecz.k[p.k] || []).filter(function (d){ return !(d.sz === l.sz && d.nw === l.nw); });
+        KS.rr['m' + pi] = '';
+        stan('nakładam poprawki: ' + p.nazwa);
+        rjOdswiez(p).then(function (){ KS.robie = ''; rysuj(); }, function (e){ KS.robie = ''; KS.blad = (e && e.message) || String(e); rysuj(); });
+    }
     async function rjDolacz(){
         var R = KS.R, A = KS.A;
         if (!R || !A || !R.pliki.length) return;
         var auf = A.nr, pl = R.pliki, kom = rjTekstKomentarza(R), nazwy = pl.map(function (p){ return p.nazwa; }).join(', '), klucz = auf + '|' + nazwy, rej = jGet(KOR_DODANE);
         if (rej[klucz] && !confirm('Te pliki (' + nazwy + ') były już dodawane do auftragu ' + auf + ' (' + new Date(rej[klucz].ts).toLocaleString('pl-PL')
                                    + (rej[klucz].potw ? '' : ', zapis niepotwierdzony') + ').\nNajpierw sprawdź auftrag. Dodać mimo to?')) return;
-        if (!confirm('Wgrać do auftragu ' + auf + ':\n' + pl.map(function (p){ var n = p.latki.filter(function (l){ return l.wl && !l.ostrz; }).length; return '• ' + p.nazwa + (n ? ' (poprawek: ' + n + ')' : ' (bez zmian)'); }).join('\n')
+        if (!confirm('Wgrać do auftragu ' + auf + ':\n' + pl.map(function (p){ var n = rjPozycje(p.latki).filter(function (o){ return o.l.wl && !o.l.ostrz; }).length; return '• ' + p.nazwa + (n ? ' (poprawek: ' + n + ')' : ' (bez zmian)'); }).join('\n')
                      + '\n\ni dopisać komentarz?\n\n' + kom)) return;
         KS.blad = ''; R.zapis = null; stan('dołączam ' + nazwy + ' do auftragu ' + auf);
         log('Dołącz z tabeli Invoices ' + nazwy + ' → auftrag ' + auf, 'start');
@@ -134038,7 +134279,7 @@
         if (KS.info) h += '<div style="margin:8px 0;padding:6px 8px;background:#fff8e1;border:1px solid #f3d27a;border-radius:6px;color:#6b4e00">ℹ ' + esc(KS.info) + '</div>';
         var prawa = '';
         if (KS.A && KS.A.wersje && KS.A.wersje.length) prawa += rysujWersje();
-        if (KS.A && KS.A.rej && KS.A.rej.length >= 2) prawa += rysujRejestr();
+        if (KS.A && KS.A.rej && KS.A.rej.length) prawa += rysujRejestr();   // od 30.11.2026 także sam oryginał /1 (literówki)
         if (KS.f) prawa += rysujFormularz();
         // Po lewej: NIP nabywcy (VIES, Biała lista, KRS, GUS) — przyklejony przy przewijaniu formularza.
         if (KS.f || KS.nipR) h += '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;margin-top:12px">'
@@ -134081,14 +134322,14 @@
     function rysujRejestr(){
         var A = KS.A, rej = A.rej || [], kwT = A.rejKw || {}, wyb = KS.Rwyb || rjDomyslne(A), R = KS.R;
         var h = '<div style="margin-top:12px;padding:8px;border:1px solid #c9d6ea;border-radius:8px;background:#f8fbff">'
-              + '<b style="color:#0b3d91">Storno i nowa faktura z tabeli Invoices</b>'
-              + '<span style="font-size:10px;color:#666"> · wersje wystawione przez prologistics („Make 0% VAT”, zmiany auftragu). Narzędzie nanosi poprawki, które zespół robi dziś w edytorze PDF, i dołącza pliki do auftragu.</span>'
+              + '<b style="color:#0b3d91">Wersje z tabeli Invoices (storno, nowa faktura, oryginał)</b>'
+              + '<span style="font-size:10px;color:#666"> · wersje wystawione przez prologistics („Make 0% VAT”, zmiany auftragu). Narzędzie nanosi poprawki, które zespół robi dziś w edytorze PDF, i dołącza pliki do auftragu. Literówki poprawisz sam w każdej zaznaczonej wersji (także /1) — „✏ Popraw tekst” po „Przygotuj”.</span>'
               + '<table style="border-collapse:collapse;margin-top:6px;font-size:11px"><tr style="background:#e8eef8"><th></th><th style="text-align:left;padding:3px 6px">Wersja</th><th style="text-align:left;padding:3px 6px">Data</th>'
               + '<th style="' + TH + '">Kwota</th><th style="' + TH + '">VAT</th><th style="text-align:left;padding:3px 6px">Rodzaj</th><th style="text-align:left;padding:3px 6px">W auftragu</th></tr>';
         rej.forEach(function (w){
             var q = kwT[w.k] || {}, rodzaj = w.k === 1 ? 'oryginał' : (q.kwota != null ? (q.kwota < 0 ? 'storno' : 'faktura') : '?');
             var jest = (A.pliki || []).indexOf(w.plik + '.pdf') >= 0;
-            h += '<tr style="border-top:1px solid #e3e9f3"><td style="padding:2px 4px">' + (w.k >= 2 ? '<input type="checkbox" data-a="rj-wyb" data-k="' + w.k + '"' + (wyb.indexOf(w.k) >= 0 ? ' checked' : '') + (KS.robie ? ' disabled' : '') + '>' : '') + '</td>'
+            h += '<tr style="border-top:1px solid #e3e9f3"><td style="padding:2px 4px">' + (w.k >= 1 ? '<input type="checkbox" data-a="rj-wyb" data-k="' + w.k + '"' + (wyb.indexOf(w.k) >= 0 ? ' checked' : '') + (KS.robie ? ' disabled' : '') + '>' : '') + '</td>'
                + '<td style="padding:2px 6px;font-weight:600">' + esc(w.baza + '/' + w.k) + '</td><td style="padding:2px 6px">' + esc(q.data || '') + '</td>'
                + '<td style="' + TD + '">' + (q.kwota != null ? kw(q.kwota) : '') + '</td><td style="' + TD + '">' + (q.vat != null ? stTxt(q.vat) : '') + '</td>'
                + '<td style="padding:2px 6px">' + rodzaj + '</td><td style="padding:2px 6px">' + (jest ? '✔ ' + esc(w.plik) + '.pdf' : '—') + '</td></tr>';
@@ -134097,18 +134338,27 @@
            + (A.vatKom ? ' <span style="font-size:11px;color:#444">NIP z komentarza „Make 0% VAT”: <b>' + esc(A.vatKom) + '</b></span>' : '') + '</div>';
         if (R){
             R.pliki.forEach(function (p, pi){
-                var lat = p.latki.filter(function (l){ return !l.ostrz && l.wl; }), prop = p.latki.filter(function (l){ return !l.ostrz && !l.wl; });
+                var poz = rjPozycje(p.latki).map(function (o){ return o.l; });
+                var lat = poz.filter(function (l){ return !l.ostrz && l.wl; }), prop = poz.filter(function (l){ return !l.ostrz && !l.wl; });
                 h += '<div style="margin-top:8px;padding:6px 8px;border:1px solid #dde3ee;border-radius:6px;background:#fff">'
-                   + '<b>' + esc(p.nazwa) + '</b> · ' + (p.rola === 'storno' ? 'storno' : 'nowa faktura') + (p.sumy ? ' · brutto ' + kw(p.sumy.brutto) : '')
+                   + '<b>' + esc(p.nazwa) + '</b> · ' + (p.rola === 'storno' ? 'storno' : (p.rola === 'oryginał' ? 'oryginał' : 'nowa faktura')) + (p.sumy ? ' · brutto ' + kw(p.sumy.brutto) : '')
                    + ' · ' + (lat.length ? 'poprawki: ' + lat.length : '<span style="color:#1b5e20">bez poprawek — plik jak w tabeli Invoices</span>')
                    + (prop.length ? ' · do wyboru: ' + prop.length : '')
                    + ' <button data-a="rj-pobierz" data-p="' + pi + '" style="' + GUZ + '">📄 Pobierz</button>'
                    + '<ul style="margin:4px 0 0 0;padding-left:18px;font-size:11px">'
-                   + p.latki.map(function (l, li){
+                   + rjPozycje(p.latki).map(function (o){
+                         var l = o.l, li = o.li, g = o.g;
                          return l.ostrz ? '<li style="color:#8a5a00">⚠ ' + esc(l.ostrz) + '</li>'
-                              : '<li><label><input type="checkbox" data-a="rj-latka" data-p="' + pi + '" data-l="' + li + '"' + (l.wl ? ' checked' : '') + (KS.robie ? ' disabled' : '') + '> ' + esc(l.opis) + '</label>'
-                                + (l.wl && l.rect && !l.usuniety && l.typ !== 'dopisek' ? ' <span style="color:#8a5a00" title="Nie udało się usunąć starego tekstu z pliku — jest zakryty białym polem, ale da się go skopiować i wyszukać">(tylko zakryte)</span>' : '') + '</li>';
+                              : '<li><label><input type="checkbox" data-a="rj-latka" data-p="' + pi + '" data-l="' + li + '"' + (l.wl ? ' checked' : '') + (KS.robie ? ' disabled' : '') + '> ' + esc(l.opis) + (g.length > 1 ? ' (miejsc: ' + g.length + ')' : '') + '</label>'
+                                + (l.typ === 'reczna' ? ' <button data-a="rj-recz-usun" data-p="' + pi + '" data-l="' + li + '" style="' + GUZ + ';padding:0 5px;font-size:10px"' + (KS.robie ? ' disabled' : '') + ' title="Usuń tę poprawkę (także przy następnym „Przygotuj”)">✕</button>' : '')
+                                + (l.wl && g.some(function (x){ return x.szerszy; }) ? ' <span style="color:#8a5a00" title="Nowy tekst jest szerszy od starego i może wejść na sąsiedni tekst — sprawdź w podglądzie">(dłuższy — sprawdź podgląd)</span>' : '')
+                                + (l.wl && g.some(function (x){ return x.rect && !x.usuniety && x.typ !== 'dopisek'; }) ? ' <span style="color:#8a5a00" title="Nie udało się usunąć starego tekstu z pliku — jest zakryty białym polem, ale da się go skopiować i wyszukać">(tylko zakryte)</span>' : '') + '</li>';
                      }).join('') + '</ul>'
+                   + '<div style="margin-top:4px;display:flex;gap:4px;align-items:center;flex-wrap:wrap;font-size:11px">✏ Popraw tekst: '
+                   + '<input id="kor-rj-sz-' + pi + '" value="' + esc(KS.rr['sz' + pi] || '') + '" placeholder="jest w pliku (np. literówka)" style="' + INP + ';width:190px;font-size:11px">'
+                   + ' → <input id="kor-rj-nw-' + pi + '" value="' + esc(KS.rr['nw' + pi] || '') + '" placeholder="ma być" style="' + INP + ';width:190px;font-size:11px">'
+                   + ' <button data-a="rj-recz" data-p="' + pi + '" style="' + GUZ + '"' + (KS.robie ? ' disabled' : '') + '>Popraw</button>'
+                   + (KS.rr['m' + pi] ? ' <span style="color:#8a5a00">' + esc(KS.rr['m' + pi]) + '</span>' : '') + '</div>'
                    + ((p.podglad && p.podglad.length) ? '<details style="margin-top:4px"><summary style="cursor:pointer;font-size:11px;color:#0b3d91">Podgląd' + (lat.length ? ' (czerwone ramki = poprawione miejsca)' : '') + '</summary>'
                        + p.podglad.map(function (u){ return '<img src="' + u + '" style="width:100%;max-width:720px;display:block;margin:6px auto;box-shadow:0 1px 6px rgba(0,0,0,.25)">'; }).join('') + '</details>' : '')
                    + '</div>';
@@ -134353,6 +134603,7 @@
         if (el.id === 'kor-fv'){ KS.wejFv = el.value; return; }
         if (/^kor-q-/.test(el.id)){ KS.q[el.id.slice(6)] = el.value; return; }
         if (el.id === 'kor-rj-kom'){ if (KS.R) KS.R.komentarz = el.value; return; }
+        if (/^kor-rj-(sz|nw)-\d+$/.test(el.id)){ KS.rr[el.id.slice(7, 9) + el.id.slice(10)] = el.value; return; }
         if (el.id === 'kor-nip-r'){ KS.nipR = el.value; return; }
         if (el.tagName === 'SELECT' || el.type === 'radio') return;
         if (ustaw(el)) poUstaw(el);
@@ -134375,8 +134626,13 @@
         }
         if (el.getAttribute('data-a') === 'rj-latka'){
             var rp = KS.R && KS.R.pliki[+el.getAttribute('data-p')], rl = rp && rp.latki[+el.getAttribute('data-l')];
+            // ręczna poprawka włącza się i wyłącza we wszystkich miejscach naraz (na liście to jedna pozycja)
+            var grp = !rl ? [] : rl.typ === 'reczna' ? rp.latki.filter(function (x){ return x.typ === 'reczna' && x.sz === rl.sz && x.nw === rl.nw; }) : [rl];
+            if (rl && el.checked && grp.some(function (x){ return rjKoliduje(x, rp.latki); })){
+                KS.blad = 'ta poprawka nachodzi na inną włączoną (ten sam wyraz w pliku) — najpierw wyłącz tamtą'; rysuj(); return;
+            }
             if (rl){
-                rl.wl = el.checked; stan('nakładam poprawki: ' + rp.nazwa);
+                grp.forEach(function (x){ x.wl = el.checked; }); stan('nakładam poprawki: ' + rp.nazwa);
                 rjOdswiez(rp).then(function (){ KS.robie = ''; rysuj(); }, function (e){ KS.robie = ''; KS.blad = (e && e.message) || String(e); rysuj(); });
             }
             return;
@@ -134392,6 +134648,7 @@
     tresc.addEventListener('keydown', function (e){
         if (e.key === 'Enter' && (e.target.id === 'kor-auf' || e.target.id === 'kor-fv')){ e.preventDefault(); if (!KS.robie) zAuftragu(); }
         if (e.key === 'Enter' && e.target.id === 'kor-nip-r'){ e.preventDefault(); nipWpisany(); }
+        if (e.key === 'Enter' && /^kor-rj-(sz|nw)-\d+$/.test(e.target.id)){ e.preventDefault(); if (!KS.robie) rjReczna(+e.target.id.slice(10)); }
     });
     tresc.addEventListener('click', function (e){
         var b = e.target.closest('[data-a]');
@@ -134402,6 +134659,8 @@
         if (a === 'rj-przygotuj'){ if (!KS.robie) rjPrzygotuj(); return; }
         if (a === 'rj-dolacz'){ if (!KS.robie) rjDolacz(); return; }
         if (a === 'rj-pobierz'){ var rpp = KS.R && KS.R.pliki[+b.getAttribute('data-p')]; if (rpp) rjPobierz(rpp); return; }
+        if (a === 'rj-recz'){ if (!KS.robie) rjReczna(+b.getAttribute('data-p')); return; }
+        if (a === 'rj-recz-usun'){ if (!KS.robie) rjReczneUsun(+b.getAttribute('data-p'), +b.getAttribute('data-l')); return; }
         if (a === 'nip-spr'){ nipWpisany(); return; }
         if (a === 'nip-odsw' || a === 'nip-gus'){
             var nx = nipyFaktury().filter(function (x){ return x.k === b.getAttribute('data-k'); })[0];
