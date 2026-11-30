@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.31
+// @version      5.63.32
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -129289,7 +129289,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '2e0a8ea · 30.11.2026 08:27';
+    const HUB_BUDOWA = '1fc8692 · 30.11.2026 09:28';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -132222,6 +132222,9 @@
     var KOR_SZKIC = 'kor_szkic_v1';     // szkic formularza — przezywa odswiezenie strony
     var KOR_DODANE = 'kor_dodane_v1';   // { "<auftrag>|<nr korekty>": { ts, plik, potw } } — ochrona przed dublem
     var KOR_STAWKI = [23, 8, 5, 0];
+    // Stawki innych krajow (prosba 30.11.2026: nowa faktura na 19%) — sprzedaz wysylkowa OSS; kazda inna przez „inna…".
+    var KOR_STAWKI_INNE = [[27, 'HU'], [25.5, 'FI'], [25, 'DK, SE, HR, NO'], [24, 'GR, EE'], [22, 'IT, SI'],
+                           [21, 'BE, CZ, ES, NL, LT, LV, RO'], [20, 'AT, FR, BG, UK'], [19, 'DE, CY'], [18, 'MT'], [17, 'LU'], [8.1, 'CH']];
     var KOR_POWODY = ['Zmiana stawki VAT', 'Błędna stawka VAT', 'Zwrot towaru', 'Anulowanie zamówienia',
                       'Rabat / obniżka ceny', 'Błędna cena', 'Błędna ilość'];
     var KOR_KOMENTARZ = 'Korekta {nr} załączona, proszę o kontakt z klientem.';
@@ -133986,9 +133989,26 @@
     var TH = 'padding:3px 4px;text-align:right;font-weight:600;white-space:nowrap';
     var TD = 'padding:2px 4px;text-align:right;white-space:nowrap';
 
+    // Polskie stawki na gorze, pod nimi stawki innych krajow, na koncu „inna…" (dowolna, przez okienko — stawkaInna).
     function selStawka(attr, v){
-        var lista = KOR_STAWKI.slice(); if (isFinite(+v) && lista.indexOf(+v) < 0) lista.push(+v);
-        return '<select ' + attr + ' style="' + INP + '">' + lista.map(function (s){ return '<option value="' + s + '"' + (+v === s ? ' selected' : '') + '>' + stTxt(s) + '</option>'; }).join('') + '</select>';
+        v = +v;
+        var znane = KOR_STAWKI.concat(KOR_STAWKI_INNE.map(function (x){ return x[0]; }));
+        function opt(s, kraje){ return '<option value="' + s + '"' + (kraje ? ' title="' + kraje + '"' : '') + (v === s ? ' selected' : '') + '>' + stTxt(s) + '</option>'; }
+        return '<select ' + attr + ' style="' + INP + '">'
+             + KOR_STAWKI.map(function (s){ return opt(s); }).join('')
+             + (isFinite(v) && znane.indexOf(v) < 0 ? opt(v) : '')
+             + '<optgroup label="inne kraje">' + KOR_STAWKI_INNE.map(function (x){ return opt(x[0], x[1]); }).join('') + '</optgroup>'
+             + '<option value="inna">inna…</option></select>';
+    }
+    // „inna…" w liscie stawek: pyta o liczbe i wstawia ja do listy jako wybrana. false = anulowane albo bledna liczba.
+    function stawkaInna(el){
+        var s = liczba(prompt('Stawka VAT w procentach (np. 19 albo 8,1):', '') || '');
+        if (!isFinite(s) || s < 0 || s >= 100) return false;
+        s = Math.round(s * 100) / 100;
+        var o = el.querySelector('option[value="' + s + '"]');
+        if (!o){ o = document.createElement('option'); o.value = String(s); o.textContent = stTxt(s); el.insertBefore(o, el.querySelector('option[value="inna"]')); }
+        el.value = String(s);
+        return true;
     }
     function pole(k, lab, w, typ){
         var v = KS.f[k] == null ? '' : KS.f[k];
@@ -134345,6 +134365,7 @@
     tresc.addEventListener('change', function (e){
         var el = e.target;
         if (el.id === 'kor-plik'){ var fl = el.files && el.files[0]; el.value = ''; zPliku(fl); return; }
+        if (el.tagName === 'SELECT' && el.value === 'inna' && !stawkaInna(el)){ rysuj(); return; }
         if (el.id === 'kor-auf' || el.id === 'kor-fv' || el.id === 'kor-st-all') return;
         if (el.getAttribute('data-a') === 'rj-wyb' && KS.A){
             var cur = (KS.Rwyb || rjDomyslne(KS.A)).slice(), kw0 = +el.getAttribute('data-k');
