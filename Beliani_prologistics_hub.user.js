@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.30
+// @version      5.63.31
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -4296,8 +4296,254 @@
         });
     }
 
+    // ===== TRYB CIENIA — zapis ticketu bez ramki, na razie tylko zbieranie danych (30.11.2026) =====
+    // Po co: kazdy zapis ticketu (Update noty, otwarcie, zamkniecie) to dzis pelne wyswietlenie strony w ramce — u Uli
+    // ok. 20 s na strone przy 5 workerach, u reszty 3-10 s. Te zapisy to zwykle wyslanie jedynego formularza rma_edit
+    // (pole update = update / reopen / close), wiec dalyby sie wyslac fetch-em BEZ rysowania strony. Haczyk: skrypt
+    // strony dokłada po wczytaniu pola, ktorych nie ma w HTML-u — listy osob (React z zaslepek div.users-list:
+    // responsible_uname, solving_uname, test_uname[..], newtest_uname, pingUsers…) i odpowiedzi na pytania pozycji
+    // (rma_spec_questions[..], osobne zapytanie). Formularz zlozony z samego HTML-u moglby je w prologistics wyczyscic.
+    // Tryb cienia NICZEGO nie wysyla i nie zmienia przebiegu. Przy zapisie w ramce:
+    //  * pierwsza zmiana pola przez HUB na danym wczytaniu (setNativeValue / triggerChange / setDateField) startuje
+    //    pobranie fetch-em kopii tej samej strony — jeszcze nic nie poszlo, wiec kopia ma stan ramki;
+    //  * tuz przed kliknieciem zdejmujemy to, co ramka wysle (FormData formularza), a po nadejsciu kopii odtwarzamy
+    //    formularz z jej HTML-u (+ listy osob z zaslepek) i porownujemy pole po polu;
+    //  * pola zmienione przez HUB liczymy osobno (wersja bez ramki ustawi je sama), pytania pozycji tez osobno
+    //    (jeszcze nieodtwarzane); reszta roznic to „inne różnice” — od nich zalezy, czy zapis bez ramki jest bezpieczny.
+    // Wynik: HUB Log, faza „cień” — linia przy porownaniu z inna roznica i podsumowanie na koncu przebiegu.
+    // Koszt: jedno dodatkowe pobranie strony ticketu na Update (najwyzej 2 naraz na karte) i co 3. zmiana statusu;
+    // przed kliknieciem czekamy na odpowiedz z kopia najwyzej 3 s. Kopia, ktora przyszla juz po zapisie (inny status
+    // albo inne noty niz w ramce), idzie do „pominiętych”. Wylacznik: KS_CIEN = false.
+    // Teksty logu bez „⚠”, „błąd”, „nieudan…”, „odmow…” — nadajnik HUBDZ (poziom()) nie moze robic z tego ostrzezen.
+    const KS_CIEN = true;
+    const KS_CIEN_MAX_NARAZ = 2;          // kopii pobieranych naraz (wszystkie workery tej karty)
+    const KS_CIEN_CZEKAJ_MS = 3000;       // najdluzej czekamy przed kliknieciem na odpowiedz z kopia
+    const KS_CIEN_STATUS_CO = 3;          // porownujemy co 3. zmiane statusu (otwarcie/zamkniecie); Update zawsze
+    const ksCienDok = new WeakMap();      // dokument ramki -> { dotk, kopia, href, pomin, wyl }
+    const ksCienOczek = new Set();        // porownania w toku — koniec przebiegu czeka na nie (ten sam wiersz HUB Log)
+    let ksCienNaraz = 0, ksCienStatusN = 0;
+    let ksCienSuma = ksCienNowaSuma();
+    function ksCienNowaSuma() {
+        return { n: 0, zgodne: 0, rozne: 0, pomin: 0, rodzaje: {}, powody: {}, polaInne: {}, polaHub: {},
+                 listyOk: 0, listyZle: 0, pytania: 0 };
+    }
+    function ksCienPlus(o, k) { o[k] = (o[k] || 0) + 1; }
+    // Pozycje ticketu maja rozne numery — w podsumowaniu liczymy rodzaj pola, nie konkretna pozycje.
+    function ksCienNazwa(n) { return String(n || '').replace(/\[\d+\]/g, '[#]'); }
+    function ksCienPauza(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function ksCienForm(d) {
+        try {
+            const f = d.getElementById('rma_edit') || (d.forms && d.forms.namedItem && d.forms.namedItem('rma_edit'));
+            return (f && String(f.tagName).toUpperCase() === 'FORM') ? f : null;
+        } catch (e) { return null; }
+    }
+    // Dokladnie to, co wysyla przegladarka (FormData stosuje te same reguly co submit: disabled, checked, multiple…).
+    function ksCienWpisy(form) {
+        const W = form.ownerDocument && form.ownerDocument.defaultView;
+        const FD = (W && W.FormData) || FormData;
+        const out = [];
+        new FD(form).forEach(function (v, k) { out.push([k, typeof v === 'string' ? v : '[plik ' + ((v && v.name) || '') + ']']); });
+        return out;
+    }
+    function ksCienNotyKlucz(d) {
+        const n = ksNumeryNot(d);
+        return Array.from(n.ids).sort().join(',') + '|' + (n.bezNumeru || 0);
+    }
+    function ksCienPomin(rodzaj, ticket, powod) {
+        ksCienSuma.pomin++;
+        ksCienPlus(ksCienSuma.powody, powod);
+    }
+    function ksCienPobierz(href) {
+        ksCienNaraz++;
+        const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const tm = setTimeout(function () { try { if (ctrl) ctrl.abort(); } catch (e) {} }, 60000);
+        const odp = fetch(href, { credentials: 'same-origin', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+        const pelna = odp.then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.text();
+        });
+        const koniec = function () { ksCienNaraz = Math.max(0, ksCienNaraz - 1); clearTimeout(tm); };
+        pelna.then(koniec, koniec);
+        return { odp: odp.then(function () { return true; }, function () { return false; }), pelna: pelna };
+    }
+    // Zywa ramka ticketu? Panel HUB-a, kopie z fetch-a (bez okna) i inne strony niz rma.php — nie.
+    function ksCienRamka(d) {
+        if (!d || d === document || !d.defaultView) return null;
+        const loc = d.defaultView.location;
+        return (loc && /\/rma\.php$/i.test(loc.pathname || '')) ? loc.href : null;
+    }
+    // Nowe wczytanie pod zapis: start kopii i STAN RAMKI SPRZED ZMIAN HUB-a (status i noty) — po nim poznamy kopie,
+    // ktora przyszla juz po zapisie. Przy zmianie statusu wolane PRZED przestawieniem pola statusu.
+    function ksCienNowyWpis(d, href) {
+        const s = { dotk: new Set(), kopia: null, href: href, pomin: '', wyl: false,
+                    stan: { status: getTicketStatus(d), noty: ksCienNotyKlucz(d) } };
+        ksCienDok.set(d, s);
+        if (ksCienNaraz >= KS_CIEN_MAX_NARAZ) s.pomin = 'limit kopii naraz';
+        else s.kopia = ksCienPobierz(href);
+        return s;
+    }
+    // Zmiana pola przez HUB w zywej ramce ticketu.
+    function ksCienZanotuj(el) {
+        try {
+            if (!KS_CIEN || !el || !el.name) return;
+            const d = el.ownerDocument;
+            const href = ksCienRamka(d);
+            if (!href) return;
+            let s = ksCienDok.get(d);
+            if (!s) {
+                // Komentarz (eskalacja) to nie zapis formularza — po nim nie ma porownania, wiec kopii nie pobieramy.
+                if (/comment/i.test(el.name)) return;
+                s = ksCienNowyWpis(d, href);
+            }
+            if (!s.wyl) s.dotk.add(el.name);
+        } catch (e) {}
+    }
+    // Zmiana statusu: porownujemy co KS_CIEN_STATUS_CO-ta (pierwsza w karcie zawsze). Reszta bez kopii i bez czekania.
+    function ksCienStatusLos(doc) {
+        try {
+            if (!KS_CIEN || !doc || ksCienDok.has(doc)) return;
+            const href = ksCienRamka(doc);
+            if (!href) return;
+            ksCienStatusN++;
+            if (ksCienStatusN % KS_CIEN_STATUS_CO !== 1) ksCienDok.set(doc, { dotk: new Set(), kopia: null, href: href, pomin: '', wyl: true });
+            else ksCienNowyWpis(doc, href);
+        } catch (e) {}
+    }
+    // Przed kliknieciem: chwila dla serwera na oddanie kopii sprzed zapisu (najwyzej KS_CIEN_CZEKAJ_MS).
+    async function ksCienCzekaj(doc) {
+        try {
+            if (!KS_CIEN) return;
+            const s = ksCienDok.get(doc);
+            if (!s || !s.kopia) return;
+            await Promise.race([s.kopia.odp, ksCienPauza(KS_CIEN_CZEKAJ_MS)]);
+        } catch (e) {}
+    }
+    // Tuz przed kliknieciem zapisu: zdjecie formularza ramki; porownanie z kopia idzie w tle (nie wstrzymuje zapisu).
+    function ksCienZdjecie(doc, rodzaj) {
+        try {
+            if (!KS_CIEN) return;
+            const s = ksCienDok.get(doc);
+            if (!s || s.wyl) return;
+            ksCienDok.delete(doc);                       // jedno porownanie na jedno wczytanie
+            ksCienSuma.n++;
+            ksCienPlus(ksCienSuma.rodzaje, rodzaj);
+            const ticket = (/[?&]rma_id=(\d+)/.exec(s.href) || [])[1] || '?';
+            if (!s.kopia) { ksCienPomin(rodzaj, ticket, s.pomin || 'brak kopii'); return; }
+            const form = ksCienForm(doc);
+            if (!form) { ksCienPomin(rodzaj, ticket, 'brak formularza w ramce'); return; }
+            const zywe = ksCienWpisy(form);
+            const stan = s.stan;                         // sprzed zmian HUB-a (pole statusu jest juz przestawione)
+            const dotk = new Set(s.dotk);
+            const pr = s.kopia.pelna.then(function (html) {
+                ksCienPorownaj(rodzaj, ticket, html, zywe, dotk, stan);
+            }, function (e) {
+                const why = (e && e.name === 'AbortError') ? 'brak odpowiedzi w 60 s' : String((e && e.message) || e).slice(0, 60);
+                ksCienPomin(rodzaj, ticket, 'kopia nie doszła (' + why + ')');
+            }).catch(function () {});
+            ksCienOczek.add(pr);
+            pr.then(function () { ksCienOczek.delete(pr); });
+        } catch (e) {}
+    }
+    // Formularz, jaki dalby sie zlozyc BEZ ramki: FormData z HTML-u + listy osob z zaslepek (jak komponent strony:
+    // nazwa = data-name albo data-id, wartosc = data-value, data-multiple → kilka wartosci, data-disabled="true" → nic).
+    function ksCienOdtworz(html) {
+        const d = new DOMParser().parseFromString(String(html || ''), 'text/html');
+        const f = ksCienForm(d);
+        if (!f) return null;
+        const wpisy = ksCienWpisy(f);
+        const listy = new Set();
+        f.querySelectorAll('div.users-list[data-id]').forEach(function (z) {
+            if (z.getAttribute('data-disabled') === 'true') return;
+            const nazwa = z.getAttribute('data-name') || z.getAttribute('data-id');
+            if (!nazwa) return;
+            const v = z.getAttribute('data-value') || '';
+            listy.add(nazwa);
+            if (z.getAttribute('data-multiple') === 'true') {
+                let lista = [];
+                if (v.charAt(0) === '[') { try { lista = JSON.parse(v) || []; } catch (e) { lista = []; } }
+                else lista = v ? v.split(',') : [];
+                lista.forEach(function (x) { if (String(x) !== '') wpisy.push([nazwa, String(x)]); });
+            } else {
+                wpisy.push([nazwa, v]);
+            }
+        });
+        return { wpisy: wpisy, listy: listy, doc: d };
+    }
+    function ksCienMapa(w) {
+        const m = new Map();
+        w.forEach(function (p) { const a = m.get(p[0]); if (a) a.push(p[1]); else m.set(p[0], [p[1]]); });
+        return m;
+    }
+    // Wartosc do logu: krotko; pola tekstowe (komentarze) tylko dlugoscia — tresc pisze klient albo obsluga.
+    function ksCienWart(n, a) {
+        if (!a || !a.length) return '—';
+        if (/comment|text|opis|note|descr/i.test(n)) return a.map(function (x) { return String(x).length + ' zn.'; }).join('+');
+        const t = a.join(', ');
+        return '„' + (t.length > 40 ? t.slice(0, 40) + '…' : t) + '”';
+    }
+    function ksCienPorownaj(rodzaj, ticket, html, zywe, dotk, stan) {
+        try {
+            const od = ksCienOdtworz(html);
+            if (!od) { ksCienPomin(rodzaj, ticket, 'kopia bez formularza (wylogowanie?)'); return; }
+            if (getTicketStatus(od.doc) !== stan.status || ksCienNotyKlucz(od.doc) !== stan.noty) {
+                ksCienPomin(rodzaj, ticket, 'kopia przyszła już po zapisie'); return;
+            }
+            const mZ = ksCienMapa(zywe), mK = ksCienMapa(od.wpisy);
+            const nazwy = new Set();
+            mZ.forEach(function (v, k) { nazwy.add(k); });
+            mK.forEach(function (v, k) { nazwy.add(k); });
+            let zgodne = 0, listyOk = 0;
+            const hub = [], pytania = [], inne = [];
+            nazwy.forEach(function (n) {
+                const a = mZ.get(n) || [], b = mK.get(n) || [];
+                const rowne = a.length === b.length && a.every(function (x, i) { return x === b[i]; });
+                if (dotk.has(n)) { if (!rowne) hub.push(n); return; }
+                if (rowne) { zgodne++; if (od.listy.has(n)) listyOk++; return; }
+                if (/^rma_spec_questions\[/.test(n)) { pytania.push(n); return; }
+                inne.push([n, a, b, od.listy.has(n)]);
+            });
+            const S = ksCienSuma;
+            const listyZle = inne.filter(function (x) { return x[3]; }).length;
+            S.listyOk += listyOk; S.listyZle += listyZle; S.pytania += pytania.length;
+            hub.forEach(function (n) { ksCienPlus(S.polaHub, ksCienNazwa(n)); });
+            inne.forEach(function (x) { ksCienPlus(S.polaInne, ksCienNazwa(x[0])); });
+            if (!inne.length) { S.zgodne++; return; }
+            S.rozne++;
+            const opis = inne.slice(0, 6).map(function (x) {
+                return x[0] + (x[3] ? ' (lista osób)' : '') + ' ramka ' + ksCienWart(x[0], x[1]) + ' / kopia ' + ksCienWart(x[0], x[2]);
+            }).join(' · ');
+            ksLog('cień', rodzaj + ' (ticket ' + ticket + '): pól w ramce ' + zywe.length + ' · zgodne ' + zgodne
+                + ' · zmienione przez HUB ' + hub.length + ' · pytania pozycji ' + pytania.length
+                + ' · inne różnice ' + inne.length + ': ' + opis + (inne.length > 6 ? ' · …' : ''));
+        } catch (e) {
+            ksCienPomin(rodzaj, ticket, 'porównanie przerwane (' + String((e && e.message) || e).slice(0, 50) + ')');
+        }
+    }
+    // Koniec przebiegu: czekamy (najwyzej 15 s) na porownania w toku i piszemy jedno podsumowanie.
+    async function ksCienKoniec() {
+        try {
+            if (!KS_CIEN) return;
+            if (ksCienOczek.size) await Promise.race([Promise.all(Array.from(ksCienOczek)), ksCienPauza(15000)]);
+            const S = ksCienSuma;
+            ksCienSuma = ksCienNowaSuma();
+            if (!S.n) return;
+            const lista = function (o, max) {
+                const k = Object.keys(o).sort(function (a, b) { return o[b] - o[a]; });
+                return (k.slice(0, max).map(function (x) { return x + ' ×' + o[x]; }).join(', ') || '—') + (k.length > max ? ', …' : '');
+            };
+            ksLog('cień', 'podsumowanie (zapis bez ramki): porównań ' + S.n + ' (' + lista(S.rodzaje, 3) + ')'
+                + ' · zgodne poza pytaniami ' + S.zgodne + ' · z innymi różnicami ' + S.rozne
+                + ' · pominięte ' + S.pomin + (S.pomin ? ' (' + lista(S.powody, 4) + ')' : '')
+                + ' · listy osób zgodne ' + S.listyOk + ' z ' + (S.listyOk + S.listyZle)
+                + ' · pola pytań pozycji ' + S.pytania
+                + ' · pola z innymi różnicami: ' + lista(S.polaInne, 8)
+                + ' · HUB zmieniał: ' + lista(S.polaHub, 8));
+        } catch (e) {}
+    }
+
     function setNativeValue(el, value) {
         if (!el) return;
+        ksCienZanotuj(el);
         const proto = Object.getPrototypeOf(el);
         const desc = Object.getOwnPropertyDescriptor(proto, 'value');
         if (desc && desc.set) desc.set.call(el, value);
@@ -4308,6 +4554,7 @@
 
     function triggerChange(win, el) {
         if (!el) return;
+        ksCienZanotuj(el);
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         try {
@@ -4325,6 +4572,7 @@
     // kalendarz przy kliknięciu dnia). To odpala też handleStyleChange i chowanie alertu.
     function setDateField(win, el, value) {
         if (!el || !value) return;
+        ksCienZanotuj(el);
         const w = win || window;
         const parts = String(value).split('-');
         const y = parseInt(parts[0], 10);
@@ -4682,11 +4930,14 @@
         const win = getFrameWin(ctx);
         const select = findTicketStatusSelect(doc);
         if (!select) throw new Error(`Brak selecta statusu ticketu (${wantedStatus})`);
+        ksCienStatusLos(doc);            // tryb cienia: co 3. zmiana statusu idzie do porownania (przed zmiana pola)
         if (!setSelectByText(win, select, wantedStatus)) throw new Error(`Nie znaleziono opcji statusu: ${wantedStatus}`);
         const updateBtn = doc.querySelector('input.ticket-status__button[type="submit"]') ||
             doc.querySelector('input.ticket-status__button') ||
             [...doc.querySelectorAll('input[type="submit"],button')].find(b => /update/i.test(b.value || b.textContent || ''));
         if (!updateBtn) throw new Error('Brak przycisku Update statusu');
+        await ksCienCzekaj(doc);
+        ksCienZdjecie(doc, wantedStatus === 'Closed' ? 'zamknięcie' : 'otwarcie');
         const lp = waitFrameLoad(12000, ctx, 'status → ' + wantedStatus).catch(() => null);
         updateBtn.click();
         await lp;
@@ -7664,6 +7915,7 @@
         // Slad dla nastepnych przebiegow (KS_UPD_SLAD) — TUZ przed kliknieciem, bo tylko wtedy wiadomo, ze Update poszedl.
         // Calosc pod zamkiem: jeden Update naraz na wszystkie workery (ksPodZamkiemUpdate, 23.11.2026). przedUpdate jest W SRODKU,
         // zeby godzina klikniecia w sladzie byla prawdziwa, a nie godzina wejscia do kolejki.
+        await ksCienCzekaj(doc);         // tryb cienia: kopia strony sprzed zapisu — czekamy PRZED zamkiem, nie blokujemy innych workerow
         await ksPodZamkiemUpdate(async function (czekal) {
             if (czekal > 1500) {
                 try { ksLog('zapis', 'Update czekał na swoją kolej ' + (czekal / 1000).toFixed(1) + ' s — inny worker zapisywał w tym czasie notę'); } catch (e) {}
@@ -7672,6 +7924,7 @@
                 try { opcje.przedUpdate({ articleId, checkedCount, fallbackUsed, fallbackReason: fallbackUsed ? fallbackReason : null,
                                           solution: solutionSel ? String(solutionSel.value || '') : '' }); } catch (e) {}
             }
+            ksCienZdjecie(doc, 'Update');
             const lp = waitFrameLoad(25000, ctx, 'Update (księgowanie)').catch(() => null);
             updateBtn.click();
             await lp;
@@ -8975,6 +9228,7 @@
                   + ' · szybki odczyt: ' + (ksFetchOn() ? 'WŁĄCZONY' : 'wyłączony')
                   + ' · konto ' + accountNum + ' · data ' + bookingDate + ' ===');
             ksProbStart();
+            ksCienSuma = ksCienNowaSuma();   // tryb cienia: podsumowanie liczy tylko ten przebieg
         } catch (e){ try { console.error('[Beliani hub] log ticketa:', e); } catch (e2){} }
 
         const progressList = document.getElementById('tm-t-progress-list');
@@ -9434,6 +9688,8 @@
                 ksProbStop();
                 // Wyniki wierszy z listy na ekranie (podmieniane w wierszu, a nie dopisywane przez ksLog) — do dziennika centralnego.
                 try { Array.prototype.forEach.call(progressList.children, function (d){ hubDz('Księgowanie w tickecie', 'wiersz', d.textContent); }); } catch (e4){}
+                // Tryb cienia: porownania w toku i podsumowanie PRZED „koniec" — inaczej trafilyby do osobnego wiersza HUB Log.
+                await ksCienKoniec();
                 const st = computeServerStats();
                 if (st) ksLog('koniec', 'roundtripów ' + st.n + ' · min ' + st.min + ' ms · mediana '
                               + (st.p50 != null ? st.p50 : '?') + ' ms · max ' + st.max + ' ms');
@@ -95577,6 +95833,215 @@
     };
 
 
+    // ---------- most do Sage Enjoyera: Export payments z harmonogramu (27.11.2026) ----------
+    // Sage Enjoyer (program na komputerze, http://127.0.0.1:47812, eksport.ps1) trzyma harmonogram, osoby i ich konta
+    // (te, ktore dana osoba importuje do Sage). Sesji prologistics nie ma — pobieranie robi ta karta. Co 2 minuty pytamy
+    // Sage Enjoyera o zlecenia (GM_xmlhttpRequest; zwykly fetch strony do 127.0.0.1 blokuje Chrome):
+    //  1) „pobierz”: konto + okres → wszyscy sprzedawcy (jak „All”), tylko NIEWYEKSPORTOWANE, data platnosci, format
+    //     Sesam Old (decyzja 27.11.2026), poprawka wplat przez ticket i przeliczenie BAZG na CHF dla konta w innej walucie
+    //     — dokladnie jak guzik w panelu. Wiersze z „pomin” (juz siedza w pliku czekajacym na import) nie ida drugi raz.
+    //     Plik i migawka (cialo wyszukiwania + wartosci wierszy) wracaja do Sage Enjoyera; on sprawdza plik z Sage,
+    //     wgrywa na Drive i wysyla osobie mail. NIC nie jest tu oznaczane.
+    //  2) „oznacz”: Sage Enjoyer widzi wszystkie dokumenty pliku w Sage → oznaczamy jako wyeksportowane DOKLADNIE wiersze
+    //     z migawki, ta sama droga co guzik (stan przed, paczki, sprawdzenie ponownym wyszukaniem).
+    // Bez Sage Enjoyera na komputerze zapytanie konczy sie od razu bledem polaczenia i most milczy.
+    // Prace dostaje jedna karta naraz: dzierzawa po stronie Sage Enjoyera (X-SE-Karta) i blokada w GM miedzy kartami.
+    const SE_URL = 'http://127.0.0.1:47812';
+    // Klucz mostu — ten sam stoi w Sage Enjoyerze (eksport.ps1, SE_EKS_KLUCZ_WBUD). Sage Enjoyer slucha tylko na 127.0.0.1.
+    const SE_KLUCZ = 'XoCcFcjfJQfdVfLsTctkuY2ubKLJhdeX';
+    const SE_KARTA = 's' + Math.random().toString(36).slice(2, 10);
+    const SE_LOCK = 'expp_se_karta';
+    const SE = { trwa: false, brak: false, czas: '', stan: '' };
+    const SE_KURSY = {};
+    // Waluty z Sage pod kodem BAZG (Sage trzyma lej rumunski jako ROL).
+    const SE_WALUTA = { ROL: 'RON' };
+    function seLog(faza, t){ try { hubDz('Export payments', faza, 'Sage Enjoyer: ' + t); } catch (e){} }
+    function seReq(metoda, sciezka, cialo, ms){
+        return new Promise(function (ok, nie){
+            try {
+                GM_xmlhttpRequest({
+                    method: metoda, url: SE_URL + sciezka, timeout: ms || 30000,
+                    headers: { 'X-SE-Klucz': SE_KLUCZ, 'X-SE-Karta': SE_KARTA, 'Content-Type': 'application/json' },
+                    data: cialo ? JSON.stringify(cialo) : undefined,
+                    onload: function (r){
+                        let j = null; try { j = JSON.parse(r.responseText); } catch (e){}
+                        if (r.status === 403) return nie(new Error('Sage Enjoyer odrzucił klucz mostu'));
+                        if (r.status !== 200 || !j) return nie(new Error('Sage Enjoyer: HTTP ' + r.status));
+                        ok(j);
+                    },
+                    onerror: function (){ const e = new Error('Sage Enjoyer nie działa na tym komputerze'); e.brak = true; nie(e); },
+                    ontimeout: function (){ nie(new Error('Sage Enjoyer nie odpowiedział na czas')); }
+                });
+            } catch (e){ nie(e); }
+        });
+    }
+    // Blokada miedzy kartami tej przegladarki (GM): pyta jedna karta; inna przejmuje po 5 min ciszy.
+    function seMoge(){
+        let l = {};
+        try { l = JSON.parse(GM_getValue(SE_LOCK, '{}')) || {}; } catch (e){}
+        const t = Date.now();
+        if (l.karta && l.karta !== SE_KARTA && t - (Number(l.t) || 0) < 300000) return false;
+        try { GM_setValue(SE_LOCK, JSON.stringify({ karta: SE_KARTA, t: t })); } catch (e){}
+        return true;
+    }
+    function seB64(u8){
+        let s = '';
+        for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+        return btoa(s);
+    }
+    async function seKursy(mies){
+        if (!SE_KURSY[mies]) SE_KURSY[mies] = await fxRates(Number(mies.slice(0, 4)), Number(mies.slice(5, 7)));
+        return SE_KURSY[mies];
+    }
+    // Profil zlecenia. Kazde pole jawnie — puste pole bywa tu opcja domyslna, nie „wszystko” (patrz __TM_EXPORT_FETCH).
+    function seProfil(z){
+        return { state: '0', sellerType: 'all', group: '0', users: [], allUsers: true,
+                 dateField: 'payment', range: 'fix', from: String(z.od), to: String(z.do),
+                 country: '', clearing: '0', inv: '2', paid: '',
+                 fname: '', minamount: '', maxamount: '', system: String(z.system || 'sesam_old'), par: '1' };
+    }
+
+    // Jedno zlecenie „pobierz”. Oddaje to, co idzie do Sage Enjoyera (bez id).
+    async function seJob(z){
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(z.od)) || !/^\d{4}-\d{2}-\d{2}$/.test(String(z.do)) || z.od > z.do)
+            throw new Error('zły okres ' + z.od + ' … ' + z.do);
+        await expLoadDoc();
+        const konto = String(z.konto);
+        if (!expAccounts().some(function (a){ return a.v === konto; }))
+            throw new Error('konta ' + konto + ' nie ma w formularzu Export payments');
+        const p = seProfil(z);
+        if (!expOptions('select[name="system"]').some(function (o){ return o.v === p.system; }))
+            throw new Error('w formularzu nie ma formatu „' + p.system + '”');
+        if (!expUsers(p).length) throw new Error('formularz nie oddał ani jednego sprzedawcy — sesja prologistics wygasła?');
+        // Cialo wyszukiwania zamrazamy tu — oznaczanie pyta potem DOKLADNIE tym napisem (patrz runAll).
+        const body = expSearchBody(p, konto);
+        const rows = expRows(expAssertForm(await expZLimitem(expPost(body, false), 'wyszukiwanie')));
+        const pomin = new Set((z.pomin || []).map(expKey).filter(Boolean));
+        const wiersze = rows.filter(function (v){ return !pomin.has(expKey(v)); });
+        const wynik = { wierszyListy: rows.length, pominiete: rows.length - wiersze.length };
+        if (!wiersze.length) return Object.assign(wynik, { ok: true, pusto: true });
+        // Serwer bierze najwyzej EXP_VARS_MAX pol formularza — dluzsza lista zostalaby po cichu ucieta.
+        // Sage Enjoyer dzieli wtedy okres na pol i zleca jeszcze raz.
+        const limit = expChunkSize(expFileBody(p, konto, []));
+        if (wiersze.length > limit) return Object.assign(wynik, { ok: false, zaDuzo: true, limit: limit,
+            blad: wiersze.length + ' wierszy, a formularz przyjmuje ' + limit + ' — dzielę okres' });
+        const f = await expZLimitem(expPost(expFileBody(p, konto, wiersze), true), 'pobieranie pliku');
+        if (f.ct.indexOf('text/html') >= 0 || !f.buf.length) throw new Error('zamiast pliku przyszła strona HTML');
+        const fr = expFileRows(f);
+        if (fr.typ !== 'tekst') throw new Error('przyszedł plik ' + fr.typ + ', a Sesam jest tekstowy — format „' + p.system + '” się zmienił?');
+        let buf = f.buf, tick = null;
+        // Wplaty przeklikane przez ticket — przed przewalutowaniem, jak w runAll.
+        try {
+            const zt = fxZamienTickety(new TextDecoder('utf-8', { fatal: false }).decode(buf), konto);
+            if (zt.zamienione.length) buf = new TextEncoder().encode(zt.tekst);
+            if (zt.zamienione.length || zt.pominiete.length)
+                tick = { zamienione: zt.zamienione.length, pominiete: zt.pominiete.length };
+        } catch (e){ tick = { blad: (e && e.message) || String(e) }; }
+        let fx = null;
+        const wal = SE_WALUTA[String(z.waluta || '').toUpperCase()] || String(z.waluta || '').toUpperCase();
+        if (z.fx && wal && wal !== 'CHF'){
+            const mies = String(z.od).slice(0, 7);
+            if (String(z.do).slice(0, 7) !== mies) throw new Error('okres przez dwa miesiące — kurs BAZG jest miesięczny');
+            const t = await seKursy(mies);
+            const k = t.kursy[wal];
+            if (!k) throw new Error('BAZG nie podał kursu ' + wal + ' za ' + mies);
+            const w = fxCsv(new TextDecoder('utf-8', { fatal: false }).decode(buf), k.kurs, k.jedn);
+            buf = new TextEncoder().encode(w.tekst);
+            const g = fxGuess(konto, expAccLabel(konto));
+            fx = { waluta: wal, kurs: k.kurs, jedn: k.jedn, mies: t.mies, dokumentow: w.dokumentow, wyrownanych: w.wyrownanych,
+                   uwaga: (g.cur && g.cur !== wal) ? ('HUB rozpoznaje walutę konta jako ' + g.cur + ' (' + g.src + '), Sage ma ' + wal) : '' };
+        }
+        const nazwa = safeName(z.od + ' — ' + z.do + ' · ' + expAccLabel(konto) + (fx ? ' CHF' : '')) + expExt(f.cd, '.csv');
+        return Object.assign(wynik, {
+            ok: true, nazwa: nazwa, b64: seB64(buf), wierszyPliku: fr.n,
+            // plik krotszy niz lista = serwer cos uciął — Sage Enjoyer nigdy takiego nie oznaczy
+            zly: (fr.n != null && fr.n < wiersze.length) ? ('w pliku ' + fr.n + ' wierszy, a wysłałem ' + wiersze.length) : '',
+            tick: tick, fx: fx,
+            snap: { body: body, vals: wiersze, system: p.system }
+        });
+    }
+
+    // Jedno zlecenie „oznacz”: wiersze z migawki → „Mark as exported”. Logika 1:1 z expDoMark, bez okien.
+    async function seOznacz(o){
+        const s = o.snap || {};
+        const vals = (s.vals || []).slice();
+        if (!s.body || !vals.length) return { ok: false, opis: 'pusta migawka — nic nie wysłałem' };
+        if (vals.some(function (v){ return !expKey(v); })) return { ok: false, opis: 'wiersz bez identyfikatora w migawce — nic nie wysłałem' };
+        const NEED = expBag(vals);
+        const BEFORE = expBag(expRows(expAssertForm(await expZLimitem(expPost(expWithState(s.body, '1'), false), 'stan przed'))));
+        const todo = vals.filter(function (v){ const k = expKey(v); return !((BEFORE.get(k) || 0) >= (NEED.get(k) || 0)); });
+        const juz = vals.length - todo.length;
+        if (!todo.length) return { ok: true, opis: 'wszystkie ' + vals.length + ' już były oznaczone — nic nie wysyłałem' };
+        const size = expChunkSize(s.body);
+        let wyslane = 0, blad = '';
+        for (let i = 0; i < todo.length && !blad; i += size){
+            const chunk = todo.slice(i, i + size);
+            try { expAssertForm(await expZLimitem(expPost(expMarkBody(s.body, chunk, false, s.system), false), 'oznaczanie')); wyslane += chunk.length; }
+            catch (e){ blad = (e && e.message) || String(e); }
+        }
+        const AFTER = expBag(expRows(expAssertForm(await expZLimitem(expPost(expWithState(s.body, '1'), false), 'sprawdzenie'))));
+        const zle = todo.filter(function (v){ const k = expKey(v); return !((AFTER.get(k) || 0) >= (NEED.get(k) || 0)); });
+        const opis = 'oznaczone i potwierdzone ' + (todo.length - zle.length) + ' z ' + todo.length
+                   + (juz ? (' (już wcześniej ' + juz + ')') : '') + (blad ? (', błąd wysyłki: ' + blad) : '')
+                   + (zle.length ? (', NIE potwierdzone ' + zle.length + ': ' + zle.slice(0, 5).map(function (v){ return expKey(v) + '/' + expAuc(v); }).join(', ')) : '');
+        return { ok: !zle.length, opis: opis };
+    }
+
+    async function sePrzebieg(){
+        if (SE.trwa || running || !seMoge()) return;
+        SE.trwa = true;
+        let n = { pob: 0, pusto: 0, bl: 0, oz: 0 };
+        let start = false;
+        try {
+            for (let kolo = 0; kolo < 10; kolo++){
+                const j = await seReq('GET', '/eksport/zlecenia');
+                if (SE.brak){ SE.brak = false; seLog('', 'połączono'); }
+                if (j.inna_karta){ SE.stan = 'zlecenia obsługuje inna karta prologistics'; break; }
+                const zl = j.zlecenia || [], oz = j.oznacz || [];
+                if (!zl.length && !oz.length) break;
+                if (!start){ start = true; seLog('start', 'zleceń pobrania ' + zl.length + ', oznaczeń ' + oz.length); }
+                for (let i = 0; i < zl.length; i++){
+                    const z = zl[i];
+                    const opis = (z.osoba || '') + ' ' + z.konto + ' ' + (z.nazwa || '') + ' ' + z.od + '…' + z.do;
+                    SE.stan = 'pobieram ' + opis;
+                    let w;
+                    try {
+                        await seReq('POST', '/eksport/zyje', { ids: [z.id] }).catch(function (){});
+                        w = await seJob(z);
+                    } catch (e){ w = { ok: false, blad: (e && e.message) || String(e) }; }
+                    w.id = z.id;
+                    await seReq('POST', '/eksport/plik', w, 120000);
+                    if (w.ok && w.pusto) n.pusto++; else if (w.ok) n.pob++; else n.bl++;
+                    seLog('', opis + ': ' + (w.ok ? (w.pusto ? 'pusto' : (w.wierszyPliku + ' linii' + (w.pominiete ? ', pominięte ' + w.pominiete : '')
+                          + (w.fx ? ', CHF po ' + w.fx.kurs : '') + (w.zly ? ' ✖ ' + w.zly : ''))) : (w.zaDuzo ? '⚠ ' : '✖ ') + w.blad));
+                }
+                for (let i = 0; i < oz.length; i++){
+                    const o = oz[i];
+                    SE.stan = 'oznaczam ' + o.konto + ' ' + (o.plik || '');
+                    let w;
+                    try {
+                        await seReq('POST', '/eksport/zyje', { ids: [o.id] }).catch(function (){});
+                        w = await seOznacz(o);
+                    } catch (e){ w = { ok: false, opis: (e && e.message) || String(e) }; }
+                    await seReq('POST', '/eksport/oznaczone', { id: o.id, ok: w.ok, opis: w.opis });
+                    n.oz++;
+                    seLog('', 'oznaczanie ' + o.konto + ' „' + (o.plik || '') + '”: ' + (w.ok ? '' : '✖ ') + w.opis);
+                }
+            }
+            SE.stan = start ? ('pobrane ' + n.pob + ', puste ' + n.pusto + ', błędy ' + n.bl + ', oznaczenia ' + n.oz) : (SE.stan || 'nic do zrobienia');
+        } catch (e){
+            if (e && e.brak) SE.brak = true;
+            else { SE.stan = 'błąd: ' + ((e && e.message) || e); seLog('', '✖ ' + SE.stan); }
+        } finally {
+            SE.czas = new Date().toLocaleTimeString();
+            SE.trwa = false;
+            if (start) seLog('koniec', SE.stan);
+        }
+    }
+    window.__TM_EXPORT_SE = function (){ return Object.assign({ karta: SE_KARTA }, SE); };
+    setTimeout(sePrzebieg, 30000);
+    setInterval(sePrzebieg, 120000);
+
 })();
     }
 
@@ -120476,22 +120941,54 @@
                         { type: 'application/pdf' });
     }
 
+    // „Attached documents” AUFTRAGU (odczyt żywej strony 30.11.2026, 16100686 — to samo w Korektach, 3c5bcaa):
+    // w HTML-u nie ma pola newpicfn[], jest komórka <td class="input-drag-n-drop" data-number data-txnid
+    // data-action="load_docs.php" data-add data-ajax data-external-function="showPreviewPopUp">. Formularz buduje
+    // dopiero factory.js prologistics (inputDragNDrop), okienko „File details” dokłada rodzaj (domyślnie „other”)
+    // i komentarz, a ajaxHandler wysyła FormData: plik w newpicfn[], potem pola — POST load_docs.php, odpowiedź JSON
+    // { success }. Jedyne pole pliku w HTML-u auftragu to „tndoc” formularza NUMERU PRZESYŁKI — stary zapas
+    // „pierwsze nazwane pole pliku” brał właśnie je. Odtwarzamy wysyłkę widżetu pole w pole.
+    function zwDnD(d, nr, nazwa){
+        var kom = Array.prototype.slice.call(d.querySelectorAll('.input-drag-n-drop[data-action]'))
+            .filter(function (el){ return /load_docs\.php/i.test(el.getAttribute('data-action') || ''); });
+        if (!kom.length) return null;
+        var el = kom.filter(function (x){ var tr = x.closest('tr'); return tr && /Attached documents/i.test(tr.textContent || ''); })[0]
+              || (kom.length === 1 ? kom[0] : null);
+        if (!el) throw new Error('na stronie auftragu jest ' + kom.length + ' pól wgrywania i żadne nie stoi przy „Attached documents” — nic nie wysłałem');
+        function dv(n, dom0){ var v = el.getAttribute('data-' + n); return (v == null || v === '' || v === '0') ? (dom0 == null ? '0' : dom0) : String(v); }
+        function tak(n){ var v = String(el.getAttribute('data-' + n) || '').toLowerCase(); return (v && v !== 'false' && v !== '0') ? 'true' : 'false'; }
+        if (dv('number', '') !== String(nr))
+            throw new Error('pole wgrywania na stronie należy do auftragu „' + dv('number', '?') + '”, a nie ' + nr + ' — nic nie wysłałem');
+        var akcja = el.getAttribute('data-action');
+        if (!/^https?:/i.test(akcja) && akcja.charAt(0) !== '/') akcja = '/' + akcja.replace(/^\.?\//, '');
+        return { akcja: akcja, plikPole: 'newpicfn[]', dnd: true, pola: [
+            ['rma_spec_id', dv('rma-spec-id')], ['rma_id', dv('rma-id')], ['ins_id', dv('ins-id')], ['employee_id', dv('employee-id')],
+            ['number', dv('number')], ['txnid', dv('txnid')], ['type', 'other'], ['add', tak('add')], ['ajax', tak('ajax')],
+            ['labels', JSON.stringify([{ fname: String(nazwa || '') }])], ['comment', ''],
+            ['sent_shipping_method_id', ''], ['sent_shipping_username', '']] };
+    }
+
     // Formularz dodawania dokumentu CZYTAMY ZE STRONY, zamiast skladac wlasny zestaw
     // pol. Sekcje roznia sie ukrytymi polami (auftrag ma number i txnid, ticket rma_id),
     // a zrzut sieciowy pokazuje z multiparta tylko rozmiar — nazw pol z niego nie widac.
     // Odczytany formularz jest jedynym zrodlem, ktore ich nie zgaduje.
-    async function formularzDokumentu(href){
+    async function formularzDokumentu(href, nazwa){
         var res = await fetch(href, { credentials: 'same-origin' });
         dz('GET load_docs.php (formularz)', href, 'HTTP', res && res.status);
         if (!res || !res.ok) throw new Error('strona dodawania dokumentu: HTTP ' + (res ? res.status : '?'));
         // Surowy HTML zostaje — po wyslaniu porownujemy z nim strone sekcji.
         var html = await res.text();
         var d = dom(html);
-        // Nazwane przed bezimiennym: na stronie auftragu stoi 13 pol pliku, z czego
-        // 12 nie ma atrybutu name (to podmiana pojedynczych dokumentow) i nic by nie
-        // wyslaly. Nazwane jest jedno — newpicfn[] — i o nie chodzi.
-        var plik = d.querySelector('input[type="file"][name]') || d.querySelector('input[type="file"]');
-        if (!plik) throw new Error('na stronie dodawania nie ma pola pliku — formularz musiał się zmienić');
+        // Strona auftragu: najpierw komórka „Attached documents” (load_docs.php), jak przy ręcznym dodaniu.
+        var nrAuf = (String(href).match(/auction\.php\?(?:[^#]*&)?number=(\d+)/i) || [])[1];
+        if (nrAuf){
+            var dnd = zwDnD(d, nrAuf, nazwa);
+            if (dnd){ dnd.html = html; return dnd; }
+        }
+        // Tylko pole dokumentów (newpicfn…), nigdy „pierwsze nazwane pole pliku”: na auftragu jedynym takim polem
+        // jest „tndoc” numeru przesyłki. Bezimienne pola (podmiana pojedynczych dokumentów) i tak nic by nie wysłały.
+        var plik = d.querySelector('input[type="file"][name^="newpicfn"]');
+        if (!plik) throw new Error('na stronie ' + (nrAuf ? 'auftragu ' + nrAuf : 'dodawania') + ' nie ma pola dokumentów (ani „Attached documents”, ani newpicfn) — nic nie wysłałem');
         var f = plik.closest('form');
         if (!f) throw new Error('pole pliku nie stoi w żadnym formularzu');
         var pola = [];
@@ -120518,7 +121015,7 @@
         if (akcja == null || akcja === '') akcja = href;
         else if (!/^https?:/i.test(akcja) && akcja.charAt(0) !== '/') akcja = '/' + akcja.replace(/^\.?\//, '');
         return { akcja: akcja, plikPole: plik.getAttribute('name') || 'newpicfn[1]', pola: pola,
-                 html: html };
+                 html: html, dnd: false };
     }
     // Liczba wierszy tabel na stronie. -1 = nie udalo sie policzyc (wtedy nie blokujemy).
     // Liczymy wszystkie <tr>, a nie wiersze konkretnej tabeli: ukladu listy dokumentow
@@ -120529,17 +121026,24 @@
         try { return dom(html).querySelectorAll('tr').length; } catch (e){ return -1; }
     }
     async function dolaczDokument(href, plik){
-        var f = await formularzDokumentu(href);
+        var f = await formularzDokumentu(href, plik.name);
         var fd = new FormData();
-        f.pola.forEach(function (p){ fd.append(p[0], p[1]); });
-        fd.append(f.plikPole, plik, plik.name);
-        dz('POST load_docs.php', f.akcja, 'pól=' + f.pola.length, 'pole pliku=' + f.plikPole, plik.name);
+        // Kolejność jak u prologistics: widżet auftragu dokłada plik PRZED polami, stary formularz — po nich.
+        if (f.dnd){ fd.append(f.plikPole, plik, plik.name); f.pola.forEach(function (p){ fd.append(p[0], p[1]); }); }
+        else { f.pola.forEach(function (p){ fd.append(p[0], p[1]); }); fd.append(f.plikPole, plik, plik.name); }
+        dz('POST load_docs.php' + (f.dnd ? ' (Attached documents auftragu, rodzaj „other”)' : ''), f.akcja, 'pól=' + f.pola.length, 'pole pliku=' + f.plikPole, plik.name);
         var res = await fetch(f.akcja, { method: 'POST', body: fd, credentials: 'same-origin' });
         if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : '?'));
         var odp = String(await res.text());
         // Tresc odpowiedzi do dziennika. Nie opieramy na niej kontroli — nie mamy jej
         // nigdzie zaobserwowanej — ale niech bedzie z czego zbudowac mocniejsza.
         dz('odpowiedz load_docs.php', odp.length + ' znakow', odp.slice(0, 300));
+        // Widżet auftragu ma odpowiedź znaną z kodu prologistics (factory.js): JSON { success }; brak albo „error” = odrzucone.
+        if (f.dnd){
+            var jo = null; try { jo = JSON.parse(odp); } catch (e){}
+            if (!jo || !jo.success || jo.success === 'error')
+                throw new Error('prologistics nie przyjął dokumentu (odpowiedź load_docs.php: ' + odp.replace(/\s+/g, ' ').slice(0, 160) + ')');
+        }
 
         // Samo 200 NIE dowodzi, ze plik wszedl. PHP na odrzucony plik (limit rozmiaru,
         // filtr typu, brak uprawnien do sekcji) odpowiada normalna strona ze statusem
@@ -128785,7 +129289,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '29112d5 · 27.11.2026 10:28';
+    const HUB_BUDOWA = '2e0a8ea · 30.11.2026 08:27';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -130094,7 +130598,11 @@
     // wyszukiwarkę po numerze przesyłki). Dzięki temu NOT FOUND InPostu idzie tą samą drogą zapisu
     // auction_number i kontroli odczytem, co przepinanie z pliku.
     function aufCel(w){ return w.cel || (w.fp && w.fp.auf) || ''; }
-    function txnCel(w){ return w.celTxn || (w.fp && w.fp.txn) || '3'; }
+    // Txnid przepinanego auftragu to ZAWSZE 3 (zamówienia sklepu; wszystkie wiersze paczek COD mają txnid 3). Liczba po „/”
+    // w opisie przewoźnika nie jest txnidem: HDT pisze „16252045/1” (1 = paczka), a aufZ czytało z tego txn 1 — przepięcie szło
+    // na nieistniejący auftrag 16252045/1, prologistics go nie przyjmował i wiersz zostawał na złym auftragu (paczka 2390153,
+    // 30.11.2026: klient z dwoma auftragami po 126 368 Ft, import wybrał 16278960 zamiast 16252045 z pliku).
+    function txnCel(w){ return w.celTxn || '3'; }
     // NOT FOUND po numerze przesyłki (InPost). Metoda 3 importu („po przesyłce") dopasowuje węziej niż
     // wyszukiwarka prologistics — NOT FOUND bywa auftragiem, który search.php?what=tracking_number znajduje
     // (paczka 2300572: 1 wiersz NOT FOUND, wszystkie 51 przesyłek trafia w swój auftrag; zespół przypisał
@@ -132764,18 +133272,19 @@
             var url = '/auction.php?number=' + encodeURIComponent(auf) + '&txnid=3';
             var html = await (await pobierz(url, null, 90000, 'strona auftragu ' + auf)).text();
             var objId = (html.match(/\bconst\s+auction_Id\s*=\s*["'](\d+)["']/) || [])[1] || '', jest = plikiAuftragu(html);
-            var juz = pl.filter(function (p){ return jest.indexOf(p.nazwa) >= 0; });
-            if (juz.length) throw new Error('w auftragu już leżą: ' + juz.map(function (p){ return p.nazwa; }).join(', ') + ' — nic nie wgrałem');
-            var fo = formularzPliku(html, url);
+            var juz = pl.filter(function (p){ return jestPlik(jest, p.nazwa); });
+            if (juz.length) throw new Error('w auftragu już leżą: ' + juz.map(function (p){ return p.nazwa; }).join(', ') + ' (także jako „… (1).pdf”) — nic nie wgrałem');
+            var fo = formularzPliku(html, url, auf, pl.map(function (p){ return p.nazwa; }));
             html = null;
             etap = 'wysyłka plików';
             var fd = new FormData();
-            fo.pola.forEach(function (p){ fd.append(p[0], p[1]); });
             pl.forEach(function (p){ fd.append(fo.pole, new File([p.wynik], p.nazwa, { type: 'application/pdf' }), p.nazwa); });
-            log('POST ' + String(fo.akcja).split('?')[0] + ', pole ' + fo.pole + ', plików ' + pl.length);
+            fo.pola.forEach(function (p){ fd.append(p[0], p[1]); });
+            log('POST ' + String(fo.akcja).split('?')[0] + (fo.dnd ? ' (Attached documents, rodzaj „other”)' : '') + ', pole ' + fo.pole + ', plików ' + pl.length);
             var poHtml = await (await pobierz(fo.akcja, { method: 'POST', body: fd }, 180000, 'wysyłka plików')).text();
             etap = 'kontrola';
-            var widac = function (h){ var x = plikiAuftragu(h); return pl.every(function (p){ return x.indexOf(p.nazwa) >= 0; }); };
+            if (fo.dnd){ odpowiedzDnD(poHtml); log('odpowiedź load_docs.php: success'); }
+            var widac = function (h){ var x = plikiAuftragu(h); return pl.every(function (p){ return jestPlik(x, p.nazwa); }); };
             var ok = widac(poHtml);
             if (!ok){ poHtml = await (await pobierz(url, null, 90000, 'kontrola auftragu')).text(); ok = widac(poHtml); }
             poHtml = null;
@@ -133095,27 +133604,87 @@
     // Formularz wgrywania czytamy ze strony (jak Zwroty). Obserwacja 25.11.2026: osobny <form method=post
     // enctype=multipart action=""> z jednym polem newpicfn[] — bez innych pol. Gdyby plik stal w formularzu
     // z dziesiatkami pol (zapis calego auftragu), NIE wysylamy.
-    function formularzPliku(html, url){
+    // 30.11.2026 (16100686): „pole pliku nie stoi w żadnym formularzu”. Prologistics ma <form> wpisany w środek
+    // tabeli — parser zostawia wtedy formularz pusty, a pole pliku wstawia obok. Na żywej stronie pole i tak
+    // należy do formularza (input.form), ale w dokumencie z DOMParser tej przynależności NIE MA (sprawdzone
+    // w Chrome). Wtedy szukamy formularza w tekście: ostatni <form przed polem bez </form> pomiędzy, koniec
+    // na pierwszym </form> za polem.
+    function formularzZTekstu(s, nazwa){
+        var sl = s.toLowerCase(), re = /<input\b[^>]*>/gi, m, i = -1;
+        while ((m = re.exec(s))){
+            var t = m[0];
+            if (/\btype\s*=\s*["']?file\b/i.test(t) && new RegExp('\\bname\\s*=\\s*["\']' + nazwa.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '["\']', 'i').test(t)){ i = m.index; break; }
+        }
+        if (i < 0) return null;
+        var a = sl.lastIndexOf('<form', i), z = sl.lastIndexOf('</form', i);
+        if (a < 0 || z > a) return null;
+        var kTag = s.indexOf('>', a), kon = sl.indexOf('</form', i);
+        if (kTag < 0 || kTag > i) return null;
+        if (kon < 0) kon = s.length;
+        var fo = new DOMParser().parseFromString(s.slice(a, kTag + 1) + '</form>', 'text/html').querySelector('form');
+        var srodek = new DOMParser().parseFromString('<div>' + s.slice(kTag + 1, kon) + '</div>', 'text/html').body;
+        return fo ? { fo: fo, srodek: srodek } : null;
+    }
+    // „Attached documents” na auftragu (sprawdzone na żywo 30.11.2026, 16100686): komórka
+    // <td class="input-drag-n-drop" data-number data-txnid=3 data-action="load_docs.php" data-add data-ajax
+    // data-external-function="showPreviewPopUp">. Formularz z polem newpicfn[] buduje dopiero skrypt prologistics
+    // (factory.js, inputDragNDrop) — w pobranym HTML-u go NIE MA. Po wyborze pliku okienko „File details” (rodzaj,
+    // domyślnie „other”, komentarz) dokłada type/labels/comment/sent_shipping_*, a ajaxHandler wysyła FormData:
+    // pliki w newpicfn[], potem dataPost — POST load_docs.php, odpowiedź JSON { success }. Odtwarzamy to pole w pole.
+    // Jedyne inne pole pliku na tej stronie to „tndoc” formularza NUMERU PRZESYŁKI — nigdy nie bierzemy cudzego pola.
+    function wysylkaDnD(d, auf, nazwy){
+        var kom = [].slice.call(d.querySelectorAll('.input-drag-n-drop[data-action]')).filter(function (el){ return /load_docs\.php/i.test(el.getAttribute('data-action') || ''); });
+        if (!kom.length) return null;
+        var el = kom.filter(function (x){ var tr = x.closest('tr'); return tr && /Attached documents/i.test(tr.textContent || ''); })[0] || (kom.length === 1 ? kom[0] : null);
+        if (!el) throw new Error('na stronie auftragu jest ' + kom.length + ' pól wgrywania i żadne nie jest przy „Attached documents” — nic nie wgrałem');
+        var dv = function (n, dom){ var v = el.getAttribute('data-' + n); return (v == null || v === '' || v === '0') ? (dom == null ? '0' : dom) : String(v); };
+        if (dv('number', '') !== String(auf)) throw new Error('pole wgrywania na stronie należy do auftragu „' + dv('number', '?') + '”, a nie ' + auf + ' — nic nie wgrałem');
+        var tak = function (n){ var v = String(el.getAttribute('data-' + n) || '').toLowerCase(); return (v && v !== 'false' && v !== '0') ? 'true' : 'false'; };
+        var akcja = el.getAttribute('data-action');
+        if (!/^https?:/i.test(akcja) && akcja.charAt(0) !== '/') akcja = '/' + akcja.replace(/^\.?\//, '');
+        return { akcja: akcja, pole: 'newpicfn[]', dnd: true, pola: [
+            ['rma_spec_id', dv('rma-spec-id')], ['rma_id', dv('rma-id')], ['ins_id', dv('ins-id')], ['employee_id', dv('employee-id')],
+            ['number', dv('number')], ['txnid', dv('txnid')], ['type', 'other'], ['add', tak('add')], ['ajax', tak('ajax')],
+            ['labels', JSON.stringify((nazwy || []).map(function (n){ return { fname: n }; }))], ['comment', ''],
+            ['sent_shipping_method_id', ''], ['sent_shipping_username', '']] };
+    }
+    // Odpowiedź load_docs.php: JSON { success }. Brak success albo „error” = prologistics plików nie przyjął.
+    function odpowiedzDnD(txt){
+        var j = null; try { j = JSON.parse(String(txt || '')); } catch (e){}
+        if (!j || !j.success || j.success === 'error') throw new Error('prologistics nie przyjął plików (odpowiedź: ' + String(txt || '').replace(/\s+/g, ' ').slice(0, 160) + ')');
+    }
+    // „Invoice 12149862-2 (1).pdf” to ten sam dokument co „Invoice 12149862-2.pdf” (dopisek przeglądarki przy pobieraniu).
+    function rdzenPliku(n){ return String(n || '').toLowerCase().replace(/\s*\(\d+\)(?=\.pdf$)/, '').replace(/\s+/g, ' ').trim(); }
+    function jestPlik(lista, nazwa){ var r = rdzenPliku(nazwa); return (lista || []).some(function (x){ return rdzenPliku(x) === r; }); }
+    function formularzPliku(html, url, auf, nazwy){
         var d = new DOMParser().parseFromString(html, 'text/html');
-        var plik = d.querySelector('input[type="file"][name="newpicfn[]"]') || d.querySelector('input[type="file"][name]');
-        if (!plik) throw new Error('na stronie auftragu nie ma pola wgrywania dokumentów — formularz się zmienił');
-        var fo = plik.closest('form');
-        if (!fo) throw new Error('pole pliku nie stoi w żadnym formularzu');
+        var dnd = wysylkaDnD(d, auf, nazwy);
+        if (dnd) return dnd;
+        var plik = d.querySelector('input[type="file"][name="newpicfn[]"]');
+        if (!plik) throw new Error('na stronie auftragu nie ma pola „Attached documents” (ani okienka wgrywania, ani pola newpicfn[]) — nic nie wgrałem');
+        var fo = plik.closest('form'), zakres = fo;
+        if (!fo){
+            var zt = formularzZTekstu(String(html || ''), plik.getAttribute('name'));
+            if (!zt) throw new Error('pole pliku nie stoi w żadnym formularzu (ani w drzewie strony, ani w jej tekście) — nic nie wgrałem');
+            fo = zt.fo; zakres = zt.srodek;
+            if (!/post/i.test(fo.getAttribute('method') || '') || !/multipart/i.test(fo.getAttribute('enctype') || ''))
+                throw new Error('formularz pola pliku nie wysyła plików (method „' + (fo.getAttribute('method') || '') + '”, enctype „' + (fo.getAttribute('enctype') || '') + '”) — nic nie wgrałem');
+        }
         var pola = [];
-        fo.querySelectorAll('input, select, textarea').forEach(function (el){
+        zakres.querySelectorAll('input, select, textarea').forEach(function (el){
             var n = el.getAttribute('name'); if (!n) return;
             var t = String(el.getAttribute('type') || '').toLowerCase();
             if (t === 'file' || t === 'button' || t === 'image' || t === 'reset' || t === 'submit') return;
             if ((t === 'checkbox' || t === 'radio') && !el.checked) return;
             pola.push([n, el.value == null ? '' : String(el.value)]);
         });
-        var guz = fo.querySelector('button[type="submit"][name], input[type="submit"][name], button:not([type])[name]');
+        var guz = zakres.querySelector('button[type="submit"][name], input[type="submit"][name], button:not([type])[name]');
         if (guz) pola.push([guz.getAttribute('name'), String(guz.value || '')]);
         if (pola.length > 8) throw new Error('formularz wgrywania ma ' + pola.length + ' pól (25.11 miał 0) — nie wysyłam, żeby nie zapisać całego auftragu');
         var akcja = fo.getAttribute('action');
         if (akcja == null || akcja === '') akcja = url;
         else if (!/^https?:/i.test(akcja) && akcja.charAt(0) !== '/') akcja = '/' + akcja.replace(/^\.?\//, '');
-        return { akcja: akcja, pole: plik.getAttribute('name'), pola: pola };
+        return { akcja: akcja, pole: plik.getAttribute('name'), pola: pola, dnd: false };
     }
     async function dopiszKomentarz(objId, tekst){
         var enc = function (v){ return encodeURIComponent(v).replace(/%20/g, '+'); };
@@ -133142,20 +133711,21 @@
             var html = await (await pobierz(url, null, 90000, 'strona auftragu ' + auf)).text();
             var objId = (html.match(/\bconst\s+auction_Id\s*=\s*["'](\d+)["']/) || [])[1] || '';
             var pliki = plikiAuftragu(html);
-            if (pliki.indexOf(nazwa) >= 0) throw new Error('w auftragu ' + auf + ' już leży plik „' + nazwa + '” — nic nie wgrałem. Jeśli to nowa korekta, zmień jej numer');
+            if (jestPlik(pliki, nazwa)) throw new Error('w auftragu ' + auf + ' już leży plik „' + nazwa + '” — nic nie wgrałem. Jeśli to nowa korekta, zmień jej numer');
             var nast = nastepnyNumer(pliki, f.fvNr, wersjeTabeli(html)), moj = +(String(f.nr).split('/').pop() || 0);
             if (f.fvNr && moj && moj < nast) throw new Error('numer ' + f.fvNr + '/' + moj + ' jest już zajęty (pliki korekt albo wersje w tabeli Invoices do /' + (nast - 1) + ') — ta korekta powinna mieć numer ' + f.fvNr + '/' + nast + '. Popraw numer i zaakceptuj ponownie');
-            var fo = formularzPliku(html, url);
+            var fo = formularzPliku(html, url, auf, [nazwa]);
             html = null;
             etap = 'wysyłka pliku';
             var fd = new FormData();
-            fo.pola.forEach(function (p){ fd.append(p[0], p[1]); });
             fd.append(fo.pole, new File([KS.pdf], nazwa, { type: 'application/pdf' }), nazwa);
-            log('POST ' + String(fo.akcja).split('?')[0] + ', pole ' + fo.pole + ', pól ' + fo.pola.length);
+            fo.pola.forEach(function (p){ fd.append(p[0], p[1]); });
+            log('POST ' + String(fo.akcja).split('?')[0] + (fo.dnd ? ' (Attached documents, rodzaj „other”)' : '') + ', pole ' + fo.pole + ', pól ' + fo.pola.length);
             var poHtml = await (await pobierz(fo.akcja, { method: 'POST', body: fd }, 180000, 'wysyłka pliku')).text();
             etap = 'kontrola';
-            var widac = plikiAuftragu(poHtml).indexOf(nazwa) >= 0;
-            if (!widac){ poHtml = await (await pobierz(url, null, 90000, 'kontrola auftragu')).text(); widac = plikiAuftragu(poHtml).indexOf(nazwa) >= 0; }
+            if (fo.dnd){ odpowiedzDnD(poHtml); log('odpowiedź load_docs.php: success'); }
+            var widac = jestPlik(plikiAuftragu(poHtml), nazwa);
+            if (!widac){ poHtml = await (await pobierz(url, null, 90000, 'kontrola auftragu')).text(); widac = jestPlik(plikiAuftragu(poHtml), nazwa); }
             poHtml = null;
             rej[klucz] = { ts: Date.now(), plik: nazwa, potw: widac }; jSet(KOR_DODANE, rej);
             if (!widac){
