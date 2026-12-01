@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.33
+// @version      5.63.35
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -4301,34 +4301,49 @@
     // ok. 20 s na strone przy 5 workerach, u reszty 3-10 s. Te zapisy to zwykle wyslanie jedynego formularza rma_edit
     // (pole update = update / reopen / close), wiec dalyby sie wyslac fetch-em BEZ rysowania strony. Haczyk: skrypt
     // strony dokłada po wczytaniu pola, ktorych nie ma w HTML-u — listy osob (React z zaslepek div.users-list:
-    // responsible_uname, solving_uname, test_uname[..], newtest_uname, pingUsers…) i odpowiedzi na pytania pozycji
-    // (rma_spec_questions[..], osobne zapytanie). Formularz zlozony z samego HTML-u moglby je w prologistics wyczyscic.
+    // responsible_uname, solving_uname, test_uname[..], newtest_uname, pingUsers…), odpowiedzi na pytania pozycji
+    // (rma_spec_questions[..]) i domyslne pola nowej pozycji; samo klikniecie Update ustawia jeszcze kilka pol.
+    // Formularz zlozony z samego HTML-u moglby cos w prologistics wyczyscic albo zmienic.
     // Tryb cienia NICZEGO nie wysyla i nie zmienia przebiegu. Przy zapisie w ramce:
     //  * pierwsza zmiana pola przez HUB na danym wczytaniu (setNativeValue / triggerChange / setDateField) startuje
-    //    pobranie fetch-em kopii tej samej strony — jeszcze nic nie poszlo, wiec kopia ma stan ramki;
-    //  * tuz przed kliknieciem zdejmujemy to, co ramka wysle (FormData formularza), a po nadejsciu kopii odtwarzamy
-    //    formularz z jej HTML-u (+ listy osob z zaslepek) i porownujemy pole po polu;
-    //  * pola zmienione przez HUB liczymy osobno (wersja bez ramki ustawi je sama), pytania pozycji tez osobno
-    //    (jeszcze nieodtwarzane); reszta roznic to „inne różnice” — od nich zalezy, czy zapis bez ramki jest bezpieczny.
-    // Wynik: HUB Log, faza „cień” — linia przy porownaniu z inna roznica i podsumowanie na koncu przebiegu.
-    // Od 30.11 (po pierwszych danych): kopia bierze tez osoby do pingu z getPingDays (jak skrypt strony), a „---” w liscie
-    // osob bez wyboru liczy jako pusta liste (osobny licznik w podsumowaniu).
+    //    pobranie fetch-em kopii tej samej strony (+ osoby do pingu i lista pytan — jak robi to strona); jeszcze nic
+    //    nie poszlo, wiec kopia ma stan ramki;
+    //  * tuz przed kliknieciem zdejmujemy formularz ramki, a w chwili wyslania (zdarzenie „formdata”, ktore przegladarka
+    //    odpala takze przy form.submit()) to, co NAPRAWDE poszlo; roznica = pola ustawione przez samo klikniecie;
+    //  * po nadejsciu kopii odtwarzamy formularz z jej HTML-u jak skrypt strony i porownujemy pole po polu z tym, co poszlo.
+    // Kategorie: zmienione przez HUB i ustawione przy kliknieciu (wersja bez ramki ustawi je sama), pola nowej pozycji
+    // (domyslne strony, wazne tylko przy dodawaniu pozycji), ramka bez list osob (strona nie skonczyla rysowac);
+    // reszta to „inne różnice” — od nich zalezy, czy zapis bez ramki jest bezpieczny.
+    // Wynik: HUB Log, faza „cień” — linia przy porownaniu z inna roznica, przy ramce bez list i gdy formularz nie poszedl,
+    // oraz podsumowanie na koncu przebiegu.
+    // Ustalenia z zywych danych i ze skryptow strony (30.11.2026):
+    //  * pingUsers: strona bierze osoby z POST /api/rmaTicket/getPingDays/ (ping_users), HTML ma puste;
+    //  * lista osob bez wyboru: ramka „---”, zaslepka „” (osobny licznik — czy bez ramki zawsze slac „---”);
+    //  * pytania: GET /api/rest/rmaSpecQuestions/getQuestions?inactive=0 + zapisane odpowiedzi z ARTICLES w HTML-u (rma.js);
+    //  * newramp / newadd_to_stock: strona wstawia domyslne z ciasteczka user_warehouse_id (zalezne od osoby);
+    //  * ramka wyslala 2× Update bez list osob (nie narysowane) — osoby na tickecie zostaly (725302, odczyt 30.11);
+    //  * strona jest w UTF-8, formularz multipart/form-data, POST rma.php — tak samo jak fetch z FormData.
     // Koszt: jedno dodatkowe pobranie strony ticketu na Update (najwyzej 2 naraz na karte) i co 3. zmiana statusu,
-    // plus maly POST getPingDays (ten sam, ktory strona robi przy kazdym wczytaniu);
-    // przed kliknieciem czekamy na odpowiedz z kopia najwyzej 3 s. Kopia, ktora przyszla juz po zapisie (inny status
-    // albo inne noty niz w ramce), idzie do „pominiętych”. Wylacznik: KS_CIEN = false.
+    // plus maly POST getPingDays i lista pytan (jedna na 10 min); przed kliknieciem czekamy na odpowiedz z kopia
+    // najwyzej 3 s. Kopia, ktora przyszla juz po zapisie (inny status albo inne noty niz w ramce), idzie do „pominiętych”.
+    // Wylacznik: KS_CIEN = false.
     // Teksty logu bez „⚠”, „błąd”, „nieudan…”, „odmow…” — nadajnik HUBDZ (poziom()) nie moze robic z tego ostrzezen.
     const KS_CIEN = true;
     const KS_CIEN_MAX_NARAZ = 2;          // kopii pobieranych naraz (wszystkie workery tej karty)
     const KS_CIEN_CZEKAJ_MS = 3000;       // najdluzej czekamy przed kliknieciem na odpowiedz z kopia
     const KS_CIEN_STATUS_CO = 3;          // porownujemy co 3. zmiane statusu (otwarcie/zamkniecie); Update zawsze
-    const ksCienDok = new WeakMap();      // dokument ramki -> { dotk, kopia, href, pomin, wyl }
+    const KS_CIEN_WYSL_MS = 15000;        // najdluzej czekamy po kliknieciu na wyslanie formularza (zdarzenie formdata)
+    // Pola wiersza „nowa pozycja” — strona wstawia domyslne (rampa, status magazynu) z ciasteczka user_warehouse_id.
+    const KS_CIEN_NOWA_POZ = /^(newramp2?|ramp1|newadd_to_stock(_wd)?|add_to_stock1)$/;
+    const ksCienDok = new WeakMap();      // dokument ramki -> { dotk, kopia, href, pomin, wyl, stan }
     const ksCienOczek = new Set();        // porownania w toku — koniec przebiegu czeka na nie (ten sam wiersz HUB Log)
     let ksCienNaraz = 0, ksCienStatusN = 0;
+    let ksCienPytCache = null;            // { t, p } — lista pytan pozycji (jedna dla wszystkich ticketow), 10 min
     let ksCienSuma = ksCienNowaSuma();
     function ksCienNowaSuma() {
         return { n: 0, zgodne: 0, rozne: 0, pomin: 0, rodzaje: {}, powody: {}, polaInne: {}, polaHub: {},
-                 listyOk: 0, listyZle: 0, pytania: 0, kreski: 0, puste: 0, pingOk: 0, pingBrak: 0 };
+                 listyOk: 0, listyZle: 0, kreski: 0, puste: 0, pingOk: 0, pingBrak: 0,
+                 wyslOk: 0, wyslBrak: {}, klik: {}, pytOk: 0, pytZle: 0, pytNie: 0, nowaPoz: {}, niegotowa: 0 };
     }
     function ksCienPlus(o, k) { o[k] = (o[k] || 0) + 1; }
     // Pozycje ticketu maja rozne numery — w podsumowaniu liczymy rodzaj pola, nie konkretna pozycje.
@@ -4340,13 +4355,17 @@
             return (f && String(f.tagName).toUpperCase() === 'FORM') ? f : null;
         } catch (e) { return null; }
     }
+    // FormData -> [[nazwa, wartosc]]; pliki jako „[plik nazwa]”.
+    function ksCienFd(fd) {
+        const out = [];
+        fd.forEach(function (v, k) { out.push([k, typeof v === 'string' ? v : '[plik ' + ((v && v.name) || '') + ']']); });
+        return out;
+    }
     // Dokladnie to, co wysyla przegladarka (FormData stosuje te same reguly co submit: disabled, checked, multiple…).
     function ksCienWpisy(form) {
         const W = form.ownerDocument && form.ownerDocument.defaultView;
         const FD = (W && W.FormData) || FormData;
-        const out = [];
-        new FD(form).forEach(function (v, k) { out.push([k, typeof v === 'string' ? v : '[plik ' + ((v && v.name) || '') + ']']); });
-        return out;
+        return ksCienFd(new FD(form));
     }
     function ksCienNotyKlucz(d) {
         const n = ksNumeryNot(d);
@@ -4376,18 +4395,34 @@
             });
         }).catch(function () { return null; });
     }
+    // Lista aktywnych pytan pozycji — jak fetchAllQuestions(false) w rma.js: GET /api/rest/rmaSpecQuestions/getQuestions
+    // ?inactive=0 → { success, result: { <id>: { id, title, problems_ids: [...], answers: [{ id, is_allow_comment }] } } }.
+    // Jedna dla wszystkich ticketow — trzymamy 10 min. Wynik: obiekt result albo null.
+    function ksCienPytania() {
+        const t = Date.now();
+        if (ksCienPytCache && t - ksCienPytCache.t < 600000) return ksCienPytCache.p;
+        const p = fetch('/api/rest/rmaSpecQuestions/getQuestions?inactive=0', {
+            credentials: 'same-origin', cache: 'no-store', headers: { 'Accept': 'application/json' }
+        }).then(function (r) { return r.ok ? r.json() : null; }).then(function (o) {
+            return (o && o.success !== false && o.result && typeof o.result === 'object') ? o.result : null;
+        }).catch(function () { return null; });
+        ksCienPytCache = { t: t, p: p };
+        p.then(function (w) { if (!w && ksCienPytCache && ksCienPytCache.p === p) ksCienPytCache = null; });
+        return p;
+    }
     function ksCienPobierz(href) {
         ksCienNaraz++;
         const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
         const tm = setTimeout(function () { try { if (ctrl) ctrl.abort(); } catch (e) {} }, 60000);
         const odp = fetch(href, { credentials: 'same-origin', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
         const ping = ksCienPing(href, ctrl ? ctrl.signal : undefined);
+        const pyt = Promise.race([ksCienPytania(), ksCienPauza(20000).then(function () { return null; })]);
         const strona = odp.then(function (r) {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return r.text();
         });
         const pelna = strona.then(function (html) {
-            return ping.then(function (p) { return { html: html, ping: p }; });
+            return Promise.all([ping, pyt]).then(function (r) { return { html: html, ping: r[0], pytania: r[1] }; });
         });
         const koniec = function () { ksCienNaraz = Math.max(0, ksCienNaraz - 1); clearTimeout(tm); };
         pelna.then(koniec, koniec);
@@ -4445,7 +4480,30 @@
             await Promise.race([s.kopia.odp, ksCienPauza(KS_CIEN_CZEKAJ_MS)]);
         } catch (e) {}
     }
-    // Tuz przed kliknieciem zapisu: zdjecie formularza ramki; porownanie z kopia idzie w tle (nie wstrzymuje zapisu).
+    // Co NAPRAWDE poszlo: przegladarka sklada formularz do wyslania (takze przy form.submit()) i odpala wtedy „formdata”.
+    // Bierzemy ostatnie takie zdarzenie przed opuszczeniem strony (beforeunload / pagehide ramki) — wczesniejsze moga
+    // pochodzic z „new FormData(form)” skryptu strony. Wynik: { wpisy: [[k, v]] albo null, wyjscie: czy strona odeszla }.
+    function ksCienWyslane(doc, form) {
+        return new Promise(function (res) {
+            let ost = null, kon = false, tm = null;
+            const W = doc.defaultView;
+            const fd = function (e) { try { ost = ksCienFd(e.formData); } catch (er) {} };
+            const zamknij = function (wyjscie) {
+                if (kon) return;
+                kon = true;
+                clearTimeout(tm);
+                try { form.removeEventListener('formdata', fd); } catch (e) {}
+                try { W.removeEventListener('beforeunload', wyj); W.removeEventListener('pagehide', wyj); } catch (e) {}
+                res({ wpisy: ost, wyjscie: wyjscie });
+            };
+            const wyj = function () { zamknij(true); };
+            try { form.addEventListener('formdata', fd); } catch (e) {}
+            try { W.addEventListener('beforeunload', wyj); W.addEventListener('pagehide', wyj); } catch (e) {}
+            tm = setTimeout(function () { zamknij(false); }, KS_CIEN_WYSL_MS);
+        });
+    }
+    // Tuz przed kliknieciem zapisu: zdjecie formularza ramki i nasluch na to, co poszlo; porownanie z kopia idzie w tle
+    // (nie wstrzymuje zapisu).
     function ksCienZdjecie(doc, rodzaj) {
         try {
             if (!KS_CIEN) return;
@@ -4459,10 +4517,11 @@
             const form = ksCienForm(doc);
             if (!form) { ksCienPomin(rodzaj, ticket, 'brak formularza w ramce'); return; }
             const zywe = ksCienWpisy(form);
+            const wysl = ksCienWyslane(doc, form);
             const stan = s.stan;                         // sprzed zmian HUB-a (pole statusu jest juz przestawione)
             const dotk = new Set(s.dotk);
-            const pr = s.kopia.pelna.then(function (kop) {
-                ksCienPorownaj(rodzaj, ticket, kop, zywe, dotk, stan);
+            const pr = Promise.all([s.kopia.pelna, wysl]).then(function (r) {
+                ksCienPorownaj(rodzaj, ticket, r[0], zywe, r[1], dotk, stan);
             }, function (e) {
                 const why = (e && e.name === 'AbortError') ? 'brak odpowiedzi w 60 s' : String((e && e.message) || e).slice(0, 60);
                 ksCienPomin(rodzaj, ticket, 'kopia nie doszła (' + why + ')');
@@ -4471,10 +4530,82 @@
             pr.then(function () { ksCienOczek.delete(pr); });
         } catch (e) {}
     }
+    // Stala JS z HTML-u strony („const ARTICLES = [...]”, „const PROBLEMS = {...}”) jako JSON: od „=” do domkniecia
+    // nawiasu, z pominieciem napisow. null, gdy nie ma albo nie da sie odczytac.
+    function ksCienJson(html, nazwa) {
+        try {
+            const s = String(html || '');
+            const znak = 'const ' + nazwa;
+            let p = s.indexOf(znak);
+            while (p >= 0) {
+                let i = p + znak.length;
+                while (i < s.length && /\s/.test(s.charAt(i))) i++;
+                if (s.charAt(i) === '=') {
+                    i++;
+                    while (i < s.length && /\s/.test(s.charAt(i))) i++;
+                    const otw = s.charAt(i);
+                    if (otw !== '[' && otw !== '{') return null;
+                    let gl = 0, nap = false, uc = false;
+                    for (let j = i; j < s.length; j++) {
+                        const c = s.charAt(j);
+                        if (nap) { if (uc) uc = false; else if (c === '\\') uc = true; else if (c === '"') nap = false; continue; }
+                        if (c === '"') nap = true;
+                        else if (c === '[' || c === '{') gl++;
+                        else if (c === ']' || c === '}') { gl--; if (gl === 0) return JSON.parse(s.slice(i, j + 1)); }
+                    }
+                    return null;
+                }
+                p = s.indexOf(znak, p + 1);
+            }
+        } catch (e) {}
+        return null;
+    }
+    // Pytania pozycji jak rma.js prologistics (odczyt skryptu 30.11.2026, ticket 725302):
+    //  * zapisane odpowiedzi: ARTICLES[] (rma_spec_id, problem_id, questions{}) → dla pytania z problems_ids zawierajacym
+    //    problem pozycji: odpowiedz z is_answered = "1" (id, comment);
+    //  * strona rysuje pytania tylko tym pozycjom i tylko dla problemu z PROBLEMS — wartosc listy .rma-problem pozycji;
+    //  * na pytanie: lista rma_spec_questions[poz][pytanie][answer_id] (opcje: 0 = „---”, potem odpowiedzi) i pole
+    //    [comment]; zapisana odpowiedz → wybrana i komentarz = zapisany; odpowiedz spoza listy → nic nie wybrane (brak pola).
+    // Wynik: [[nazwa, wartosc]] albo null, gdy brak listy pytan albo ARTICLES (wtedy pytania liczone jako nieodtworzone).
+    function ksCienPytaniaPol(html, d, pytania) {
+        if (!pytania || typeof pytania !== 'object') return null;
+        const A = ksCienJson(html, 'ARTICLES');
+        if (!Array.isArray(A)) return null;
+        const P = ksCienJson(html, 'PROBLEMS');
+        const Q = Object.keys(pytania).map(function (k) { return pytania[k]; });   // kolejnosc jak Object.values na stronie
+        const zaw = function (lista, x) { return Array.isArray(lista) && lista.map(String).indexOf(String(x)) >= 0; };
+        const out = [];
+        A.forEach(function (a) {
+            if (!a || !a.rma_spec_id || !a.problem_id || !a.questions) return;
+            const poz = String(a.rma_spec_id);
+            const zap = {};
+            Object.keys(a.questions).forEach(function (k) {
+                const r = a.questions[k];
+                if (!r || !zaw(r.problems_ids, a.problem_id)) return;
+                const o = (r.answers || []).filter(function (x) { return x && String(x.is_answered) === '1'; })[0];
+                if (o) zap[String(r.id)] = { odp: String(o.id), kom: o.comment || '' };
+            });
+            let sel = null;
+            d.querySelectorAll('.rma-problem').forEach(function (x) { if (!sel && String(x.getAttribute('data-rma-id')) === poz) sel = x; });
+            if (!sel) return;
+            const prob = String(sel.value || '');
+            if (P && typeof P === 'object' && !Object.prototype.hasOwnProperty.call(P, prob)) return;
+            Q.forEach(function (q) {
+                if (!q || !zaw(q.problems_ids, prob)) return;
+                const pre = 'rma_spec_questions[' + poz + '][' + q.id + ']';
+                const z = zap[String(q.id)];
+                if (!z) { out.push([pre + '[answer_id]', '0']); out.push([pre + '[comment]', '']); return; }
+                if ((q.answers || []).some(function (x) { return x && String(x.id) === z.odp; })) out.push([pre + '[answer_id]', z.odp]);
+                out.push([pre + '[comment]', z.kom]);
+            });
+        });
+        return out;
+    }
     // Formularz, jaki dalby sie zlozyc BEZ ramki: FormData z HTML-u + listy osob z zaslepek (jak komponent strony:
-    // nazwa = data-name albo data-id, wartosc = data-value, data-multiple → kilka wartosci, data-disabled="true" → nic).
+    // nazwa = data-name albo data-id, wartosc = data-value, data-multiple → kilka wartosci, data-disabled="true" → nic)
+    // + pytania pozycji (ksCienPytaniaPol).
     // pingUsers: data-value z getPingDays (ping = tablica), tak jak robi to skrypt strony — gdy ping = null, zostaje z HTML-u.
-    function ksCienOdtworz(html, ping) {
+    function ksCienOdtworz(html, ping, pytania) {
         const d = new DOMParser().parseFromString(String(html || ''), 'text/html');
         const f = ksCienForm(d);
         if (!f) return null;
@@ -4496,13 +4627,17 @@
                 wpisy.push([nazwa, v]);
             }
         });
-        return { wpisy: wpisy, listy: listy, doc: d };
+        let pyt = null;
+        try { pyt = ksCienPytaniaPol(html, d, pytania); } catch (e) { pyt = null; }
+        if (pyt) pyt.forEach(function (p) { wpisy.push(p); });
+        return { wpisy: wpisy, listy: listy, doc: d, pytOdtw: !!pyt };
     }
     function ksCienMapa(w) {
         const m = new Map();
         w.forEach(function (p) { const a = m.get(p[0]); if (a) a.push(p[1]); else m.set(p[0], [p[1]]); });
         return m;
     }
+    function ksCienRowne(a, b) { return a.length === b.length && a.every(function (x, i) { return x === b[i]; }); }
     // Wartosc do logu: krotko; pola tekstowe (komentarze) tylko dlugoscia — tresc pisze klient albo obsluga.
     function ksCienWart(n, a) {
         if (!a || !a.length) return '—';
@@ -4510,30 +4645,60 @@
         const t = a.join(', ');
         return '„' + (t.length > 40 ? t.slice(0, 40) + '…' : t) + '”';
     }
-    // kop = { html, ping } z ksCienPobierz (ping: osoby z getPingDays albo null).
-    function ksCienPorownaj(rodzaj, ticket, kop, zywe, dotk, stan) {
+    // kop = { html, ping, pytania } z ksCienPobierz; wysl = { wpisy, wyjscie } z ksCienWyslane (wpisy null = nie poszlo).
+    function ksCienPorownaj(rodzaj, ticket, kop, zywe, wysl, dotk, stan) {
         try {
-            const html = (kop && typeof kop === 'object') ? kop.html : kop;
-            const ping = (kop && typeof kop === 'object') ? kop.ping : null;
-            const od = ksCienOdtworz(html, ping);
+            const S = ksCienSuma;
+            const obj = !!(kop && typeof kop === 'object');
+            const html = obj ? kop.html : kop;
+            const ping = obj ? kop.ping : null;
+            const od = ksCienOdtworz(html, ping, obj ? kop.pytania : null);
             if (!od) { ksCienPomin(rodzaj, ticket, 'kopia bez formularza (wylogowanie?)'); return; }
             if (getTicketStatus(od.doc) !== stan.status || ksCienNotyKlucz(od.doc) !== stan.noty) {
                 ksCienPomin(rodzaj, ticket, 'kopia przyszła już po zapisie'); return;
             }
-            const mZ = ksCienMapa(zywe), mK = ksCienMapa(od.wpisy);
+            // Co poszlo naprawde (formdata) albo — gdy nie poszlo — zdjecie sprzed klikniecia.
+            // Roznica miedzy nimi = pola, ktore ustawia samo klikniecie (wersja bez ramki musi je ustawic sama).
+            const poszlo = !!(wysl && wysl.wpisy);
+            const baza = poszlo ? wysl.wpisy : zywe;
+            const klik = new Set();
+            if (poszlo) {
+                S.wyslOk++;
+                const mP = ksCienMapa(zywe), mW = ksCienMapa(wysl.wpisy), nz = new Set();
+                mP.forEach(function (v, k) { nz.add(k); });
+                mW.forEach(function (v, k) { nz.add(k); });
+                nz.forEach(function (n) {
+                    const w = mW.get(n) || [];
+                    if (ksCienRowne(mP.get(n) || [], w)) return;
+                    klik.add(n);
+                    ksCienPlus(S.klik, rodzaj + ': ' + ksCienNazwa(n) + ' → ' + ksCienWart(n, w));
+                });
+            } else {
+                ksCienPlus(S.wyslBrak, (wysl && wysl.wyjscie) ? 'strona przeładowana bez formularza'
+                    : ('formularz nie poszedł w ' + Math.round(KS_CIEN_WYSL_MS / 1000) + ' s'));
+            }
+            const mZ = ksCienMapa(baza), mK = ksCienMapa(od.wpisy);
             const nazwy = new Set();
             mZ.forEach(function (v, k) { nazwy.add(k); });
             mK.forEach(function (v, k) { nazwy.add(k); });
-            let zgodne = 0, listyOk = 0, kreski = 0, puste = 0;
-            const hub = [], pytania = [], inne = [];
+            // Ramka bez list osob: w tym, co poszlo, nie ma zadnej listy, a kopia je ma — strona nie skonczyla rysowac.
+            let wRamce = 0, wKopii = 0;
+            od.listy.forEach(function (n) { if (mZ.has(n)) wRamce++; if (mK.has(n)) wKopii++; });
+            const niegotowa = wKopii > 0 && wRamce === 0;
+            if (niegotowa) S.niegotowa++;
+            let zgodne = 0, listyOk = 0, kreski = 0, puste = 0, pytOk = 0, pytZle = 0, pytNie = 0, bezRys = 0;
+            const hub = [], nowa = [], inne = [];
             nazwy.forEach(function (n) {
                 const a = mZ.get(n) || [], b = mK.get(n) || [];
-                const rowne = a.length === b.length && a.every(function (x, i) { return x === b[i]; });
+                const rowne = ksCienRowne(a, b);
                 if (dotk.has(n)) { if (!rowne) hub.push(n); return; }
+                if (klik.has(n)) return;                         // ustawia samo klikniecie — policzone wyzej
                 const lista = od.listy.has(n);
+                const pytanie = /^rma_spec_questions\[/.test(n);
                 if (rowne) {
                     zgodne++;
                     if (lista) { listyOk++; if (a.length === 1 && a[0] === '') puste++; }
+                    if (pytanie && od.pytOdtw) pytOk++;
                     return;
                 }
                 // Lista osob bez wyboru: ramka wysyla „---”, zaslepka ma pusta wartosc (30.11: 29 razy na ~1200 list).
@@ -4541,33 +4706,41 @@
                 if (lista && a.length === 1 && a[0] === '---' && (b.length === 0 || (b.length === 1 && b[0] === ''))) {
                     zgodne++; listyOk++; kreski++; return;
                 }
-                if (/^rma_spec_questions\[/.test(n)) { pytania.push(n); return; }
+                if (niegotowa && !a.length && (lista || pytanie)) { bezRys++; return; }
+                if (pytanie && !od.pytOdtw) { pytNie++; return; }
+                if (KS_CIEN_NOWA_POZ.test(n)) { nowa.push(n); return; }
+                if (pytanie) pytZle++;
                 inne.push([n, a, b, lista]);
             });
-            const S = ksCienSuma;
             const listyZle = inne.filter(function (x) { return x[3]; }).length;
-            S.listyOk += listyOk; S.listyZle += listyZle; S.pytania += pytania.length;
-            S.kreski += kreski; S.puste += puste;
+            S.listyOk += listyOk; S.listyZle += listyZle; S.kreski += kreski; S.puste += puste;
+            S.pytOk += pytOk; S.pytZle += pytZle; S.pytNie += pytNie;
             if (od.listy.has('pingUsers')) { if (Array.isArray(ping)) S.pingOk++; else S.pingBrak++; }
             hub.forEach(function (n) { ksCienPlus(S.polaHub, ksCienNazwa(n)); });
+            nowa.forEach(function (n) { ksCienPlus(S.nowaPoz, ksCienNazwa(n)); });
             inne.forEach(function (x) { ksCienPlus(S.polaInne, ksCienNazwa(x[0])); });
-            if (!inne.length) { S.zgodne++; return; }
-            S.rozne++;
+            if (inne.length) S.rozne++; else S.zgodne++;
+            if (!inne.length && !niegotowa && poszlo) return;
             const opis = inne.slice(0, 6).map(function (x) {
                 return x[0] + (x[3] ? ' (lista osób)' : '') + ' ramka ' + ksCienWart(x[0], x[1]) + ' / kopia ' + ksCienWart(x[0], x[2]);
             }).join(' · ');
-            ksLog('cień', rodzaj + ' (ticket ' + ticket + '): pól w ramce ' + zywe.length + ' · zgodne ' + zgodne
-                + ' · zmienione przez HUB ' + hub.length + ' · pytania pozycji ' + pytania.length
-                + ' · inne różnice ' + inne.length + ': ' + opis + (inne.length > 6 ? ' · …' : ''));
+            ksLog('cień', rodzaj + ' (ticket ' + ticket + '): '
+                + (niegotowa ? 'ramka bez list osób (strona nie skończyła rysować; pól bez wartości ' + bezRys + ') · ' : '')
+                + (poszlo ? '' : 'formularz nie poszedł po kliknięciu (porównanie ze stanem sprzed kliknięcia) · ')
+                + 'pól wysłanych ' + baza.length + ' · zgodne ' + zgodne + ' · zmienione przez HUB ' + hub.length
+                + ' · przy kliknięciu ' + klik.size
+                + ' · pytania pozycji ' + (od.pytOdtw ? ('zgodne ' + pytOk + ' z ' + (pytOk + pytZle)) : ('nieodtworzone ' + pytNie))
+                + ' · nowa pozycja ' + nowa.length
+                + ' · inne różnice ' + inne.length + (inne.length ? (': ' + opis + (inne.length > 6 ? ' · …' : '')) : ''));
         } catch (e) {
             ksCienPomin(rodzaj, ticket, 'porównanie przerwane (' + String((e && e.message) || e).slice(0, 50) + ')');
         }
     }
-    // Koniec przebiegu: czekamy (najwyzej 15 s) na porownania w toku i piszemy jedno podsumowanie.
+    // Koniec przebiegu: czekamy (najwyzej 20 s) na porownania w toku i piszemy jedno podsumowanie.
     async function ksCienKoniec() {
         try {
             if (!KS_CIEN) return;
-            if (ksCienOczek.size) await Promise.race([Promise.all(Array.from(ksCienOczek)), ksCienPauza(15000)]);
+            if (ksCienOczek.size) await Promise.race([Promise.all(Array.from(ksCienOczek)), ksCienPauza(20000)]);
             const S = ksCienSuma;
             ksCienSuma = ksCienNowaSuma();
             if (!S.n) return;
@@ -4575,13 +4748,18 @@
                 const k = Object.keys(o).sort(function (a, b) { return o[b] - o[a]; });
                 return (k.slice(0, max).map(function (x) { return x + ' ×' + o[x]; }).join(', ') || '—') + (k.length > max ? ', …' : '');
             };
+            const bezW = Object.keys(S.wyslBrak).length;
             ksLog('cień', 'podsumowanie (zapis bez ramki): porównań ' + S.n + ' (' + lista(S.rodzaje, 3) + ')'
-                + ' · zgodne poza pytaniami ' + S.zgodne + ' · z innymi różnicami ' + S.rozne
+                + ' · zgodne ' + S.zgodne + ' · z innymi różnicami ' + S.rozne
                 + ' · pominięte ' + S.pomin + (S.pomin ? ' (' + lista(S.powody, 4) + ')' : '')
+                + ' · wysłane przechwycone ' + S.wyslOk + (bezW ? ' (bez wysłania: ' + lista(S.wyslBrak, 3) + ')' : '')
+                + ' · przy kliknięciu: ' + lista(S.klik, 10)
                 + ' · listy osób zgodne ' + S.listyOk + ' z ' + (S.listyOk + S.listyZle)
                 + ' · puste listy osób: ramka „---” ' + S.kreski + ', ramka „” ' + S.puste
                 + ' · osoby do pingu z getPingDays ' + S.pingOk + ' z ' + (S.pingOk + S.pingBrak)
-                + ' · pola pytań pozycji ' + S.pytania
+                + ' · pytania pozycji zgodne ' + S.pytOk + ' z ' + (S.pytOk + S.pytZle) + (S.pytNie ? (', nieodtworzone ' + S.pytNie) : '')
+                + ' · nowa pozycja (domyślne strony): ' + lista(S.nowaPoz, 4)
+                + ' · ramka bez list osób ' + S.niegotowa
                 + ' · pola z innymi różnicami: ' + lista(S.polaInne, 8)
                 + ' · HUB zmieniał: ' + lista(S.polaHub, 8));
         } catch (e) {}
@@ -5919,7 +6097,7 @@
         // i nie udajemy, że to nasze — pozycja idzie na listę do sprawdzenia z podaniem
         // tamtej daty. Tak wygląda i prawdziwy drugi zwrot na tę samą kwotę, i duplikat
         // sprzed poprawki; rozróżnić je może tylko człowiek (decyzja z 04.09.2026).
-        const inneDaty = findBookedOtherDate(getFrameDoc(ctx), amount, bookingDate);
+        const inneDaty = findBookedOtherDate(getFrameDoc(ctx), amount, bookingDate, !!(dupInfo && dupInfo.jednaNota));
         if (inneDaty) {
             return {
                 ok: false,
@@ -6149,15 +6327,58 @@
     // na tę samą kwotę i blokowanie na niej gubiłoby prawdziwe zwroty. Ale i księgować
     // na ślepo nie wolno. Dlatego trzecia odpowiedź: nie księgujemy i mówimy o tym wprost,
     // a rozstrzyga człowiek — decyzja z 04.09.2026.
-    function findBookedOtherDate(doc, amount, bookingDate) {
+    //
+    // SUMA NOT JEDNEJ DATY (01.12.2026). Zwrot, który przy pierwszym księgowaniu prologistics rozbił na noty
+    // po artykułach, nie ma na tickecie noty na całą kwotę — kontrola pojedynczej noty go nie widziała i drugi
+    // przebieg z inną datą księgował go jeszcze raz. 30.11.2026, Amazon ES (konto 1335): ticket 716542 — 319.99
+    // z 2026-11-27 jako 158.84 + 161.15, ticket 730252 — 319.98 jako 159.99 + 159.99; przebieg z datą 2026-11-28
+    // dołożył na obu trzecią notę na całą kwotę. Teraz „już na tickecie z inną datą" to także kilka not JEDNEJ
+    // innej daty, które razem dają kwotę (do 1 grosza różnicy). Daty się nie miesza: jeden Update daje noty
+    // jednej daty, a sklejanie not z różnych dni łapałoby przypadkowe sumy.
+    // Jak w findBookedRefundEntry (5.59.8): pozycja na JEDNĄ notę (claim — jednaNota) się nie rozbija, więc
+    // sumy jej nie dotyczą (Goodwill 100 po zwrocie 50 + 50 z innego dnia to nie dubel), a sumujemy tylko noty
+    // tego samego znaku co kwota.
+    // Zwraca listę trafień albo null; trafienie z sumy ma czesci (noty, które się na nie składają).
+    function findBookedOtherDate(doc, amount, bookingDate, jednaNota) {
         const exp = normalizeAmount(amount);
         const dat = normalizeDateForCompare(bookingDate);
         if (!exp || !dat) return null;
-        const inne = extractBookedRefundEntries(doc).filter(e => e.amount === exp && e.date !== dat);
-        return inne.length ? inne : null;
+        const wpisy = extractBookedRefundEntries(doc).filter(e => e.date !== dat);
+        const inne = wpisy.filter(e => e.amount === exp);
+        if (inne.length) return inne;
+
+        const cel = parseFloat(exp);
+        if (jednaNota || !cel) return null;
+        const znak = Math.sign(cel), celAbs = Math.abs(cel);
+        const TOL = 0.015;                       // do 1 grosza różnicy, 2 grosze to już inna kwota
+        const poDacie = new Map();
+        wpisy.forEach(e => {
+            if (Math.sign(parseFloat(e.amount)) !== znak) return;
+            if (!poDacie.has(e.date)) poDacie.set(e.date, []);
+            poDacie.get(e.date).push(e);
+        });
+        const sumy = [];
+        poDacie.forEach((grupa, d) => {
+            if (grupa.length < 2) return;
+            const mod = grupa.map(e => ({ amount: Math.abs(parseFloat(e.amount)).toFixed(2), e: e }));
+            let wybrane = null;
+            const sub = findSubsetMatchingSum(mod, celAbs, TOL);          // do 20 not jednej daty
+            if (sub) wybrane = new Set(sub.map(x => x.e));
+            else if (Math.abs(mod.reduce((s, x) => s + parseFloat(x.amount), 0) - celAbs) < TOL) wybrane = new Set(grupa);
+            if (!wybrane) return;
+            const czesci = grupa.filter(e => wybrane.has(e));              // kolejność jak na tickecie
+            sumy.push({
+                amount: (znak * czesci.reduce((s, e) => s + Math.abs(parseFloat(e.amount)), 0)).toFixed(2),
+                date: d,
+                czesci: czesci
+            });
+        });
+        return sumy.length ? sumy : null;
     }
     function opisInnejDaty(inne) {
-        return inne.map(e => e.amount + ' z ' + e.date).join(', ');
+        return inne.map(e => e.czesci
+            ? 'suma not ' + e.czesci.map(c => c.amount).join(' + ') + ' z ' + e.date
+            : e.amount + ' z ' + e.date).join(', ');
     }
 
     // jednaNota — pozycja ksiegowana na JEDNA note (claim: row.kind, pierwszaPozycja): bez krokow 2–3 (sum).
@@ -6276,7 +6497,8 @@
             return '<strong style="color:#dc2626;">strona ticketu nie wyrenderowała się poprawnie — sprawdź ticket ręcznie</strong>';
         }
         const parts = [];
-        if (esc.commentAdded) parts.push('komentarz ✓');
+        if (esc.commentJuz) parts.push(`komentarz już był (${esc.commentJuz.data}${esc.commentJuz.kto ? ', ' + esc.commentJuz.kto : ''}) — nie dopisuję drugiego`);
+        else if (esc.commentAdded) parts.push('komentarz ✓');
         else parts.push('komentarz ✗' + (esc.commentError ? ` (${esc.commentError})` : ''));
 
         // v3.35: reassign nie jest już automatyczny — sygnalizujemy potrzebę ręcznego przepięcia.
@@ -7711,6 +7933,37 @@
         };
     }
 
+    // Ten sam komentarz eskalacji stoi juz na tickecie z ostatnich 7 dni? 30.11.2026 ticket 730827 (Robert Dyas,
+    // bez pozycji produktu) dostal w jeden dzien 5× „Please add solution": kazde puszczenie grupy zwrotow, takze samo
+    // „drugie podejscie", eskalowalo od nowa, a eskalacja — inaczej niz opis potracenia (tmKomentarzRaz) — nie
+    // sprawdzala, czy taki komentarz juz jest.
+    // Komentarze siedza w HTML-u strony ticketu jako JSON ({"rma_id","create_date","username","comment","deleted"…},
+    // odczyt 30.11). Sam tekst strony nie wystarcza: „Please add solution" stoi tam tez poza komentarzami.
+    // Wynik: { data, kto } najnowszego takiego komentarza albo null — takze gdy nie dalo sie odczytac (wtedy dopisujemy).
+    function ksEskalacjaJuzJest(doc, ticketHref, tekst) {
+        try {
+            const DNI = 7;
+            const id = (/[?&]rma_id=(\d+)/.exec(String(ticketHref || '')) || [])[1] || '';
+            const szuk = normalizeSpaces(tekst).toLowerCase();
+            const html = (doc && doc.documentElement) ? doc.documentElement.innerHTML : '';
+            if (!szuk || !html) return null;
+            const re = /\{[^{}]*"create_date":"[^"]*"[^{}]*\}/g;
+            const granica = Date.now() - DNI * 86400000;
+            let m, naj = null;
+            while ((m = re.exec(html))) {
+                let o;
+                try { o = JSON.parse(m[0]); } catch (e) { continue; }
+                if (!o || typeof o.comment !== 'string') continue;
+                if (id && o.rma_id != null && String(o.rma_id) !== id) continue;
+                if (String(o.deleted == null ? '0' : o.deleted) === '1') continue;
+                if (normalizeSpaces(o.comment).toLowerCase() !== szuk) continue;
+                const t = Date.parse(String(o.create_date || '').replace(' ', 'T'));
+                if (!isFinite(t) || t < granica) continue;
+                if (!naj || t > naj.t) naj = { t: t, data: String(o.create_date || '').slice(0, 16), kto: String(o.username || '') };
+            }
+            return naj;
+        } catch (e) { return null; }
+    }
     async function escalateNoSolutionTicket(ctx, ticketHref, reason, customComment) {
         // Wywoływane gdy fillTicket zwróci { noSolution: true }.
         // 1. Wyciąga Ticket Opened By z aktualnego widoku
@@ -7748,9 +8001,18 @@
         // dozwolone teksty; w razie nieznanej wartości domyślnie "Please add solution".
         const allowedComments = ['Please check category', 'Please add solution and check category', 'Please add solution'];
         const commentText = allowedComments.includes(customComment) ? customComment : 'Please add solution';
-        const commentResult = await addEscalationComment(ctx, commentText);
-        result.commentAdded = !!commentResult.ok;
-        if (!commentResult.ok) result.commentError = commentResult.error;
+        // 30.11.2026: ten sam komentarz z ostatnich 7 dni juz stoi — drugiego nie dopisujemy (ksEskalacjaJuzJest).
+        const juz = ksEskalacjaJuzJest(docBefore, ticketHref, commentText);
+        if (juz) {
+            result.commentAdded = true;          // na tickecie JEST — dla reszty przebiegu to tak samo jak dopisany
+            result.commentJuz = juz;
+            try { ksLog('eskalacja', 'komentarz „' + commentText + '” już był na tickecie (' + juz.data + (juz.kto ? ', ' + juz.kto : '')
+                        + ') — nie dopisuję drugiego'); } catch (e) {}
+        } else {
+            const commentResult = await addEscalationComment(ctx, commentText);
+            result.commentAdded = !!commentResult.ok;
+            if (!commentResult.ok) result.commentError = commentResult.error;
+        }
 
         // v3.35: NIE wykonujemy już automatycznego reassign. System reassign bywał zawodny —
         // osoba otwierająca ticket nie zawsze jest z customer service. Zostawiamy sam komentarz,
@@ -8282,7 +8544,7 @@
             // po numerze noty, więc to, co tu zostaje, było na tickecie przed nami. Nie
             // księgujemy i nie zamiatamy tego pod „już zaksięgowane" — pozycja ma trafić
             // do człowieka z podaną datą tamtej noty (decyzja z 04.09.2026).
-            const inneDatyB = findBookedOtherDate(getFrameDoc(ctx), row.amount, row.bookingDate);
+            const inneDatyB = findBookedOtherDate(getFrameDoc(ctx), row.amount, row.bookingDate, !!String(row.kind || '').trim());
             if (inneDatyB) {
                 return {
                     ok: false,
@@ -54499,9 +54761,16 @@
                 // nie ma promotion-amount przy dozwolonym price-type, wiec te dwa zrodla
                 // nigdy sie nie nakladaja. Wymaganie dozwolonego typu dla calego wiersza
                 // zgubiloby wszystkie rabaty i kazde promowane zamowienie poszloby zawyzone.
+                // 5.63.35: RETURNSHIPPING wypadl z listy zwrotu. Oddany klientowi koszt odeslania
+                // to osobna decyzja Amazona, jak Goodwill — w rozliczeniu NL 28210484912 stal
+                // w osobnym adjustmencie obok Goodwilla (404-4157572-4200358: zwrot 319.99,
+                // potem ReturnShipping 10.00 + Goodwill 15.85). Doliczony do zwrotu zawyzal note
+                // do 329.99; reczna poprawka na tickecie 716857: nota 319.99 + JEDNA nota 25.85.
+                // Wiersz trafia nizej do gw[] z rodzajem Goodwill, wiec modul ticketa sumuje go
+                // z Goodwillem zamowienia w jedna note (klucz numer|rodzaj w parseExcel).
                 const okPt = isOrd
                     ? (pt === 'PRINCIPAL' || pt === 'TAX' || pt === 'SHIPPING' || pt === 'SHIPPINGTAX')
-                    : (pt === 'PRINCIPAL' || pt === 'TAX' || pt === 'RETURNSHIPPING' || pt === 'SHIPPINGTAX' || pt === 'SHIPPING');
+                    : (pt === 'PRINCIPAL' || pt === 'TAX' || pt === 'SHIPPINGTAX' || pt === 'SHIPPING');
                 v = (okPt ? y : 0) + ag;
                 ids[on] = 1;
                 if (isOrd){
@@ -54563,8 +54832,11 @@
             // ani jednego Goodwill, wiec ta sciezka jest NIESPRAWDZONA na zywych danych.
             // Licznik kolizji nizej pilnuje jedynego realnego ryzyka tej reguly: gdyby ten
             // sam wiersz zostal juz policzony wyzej, kwota trafilaby dwa razy.
-            if (/goodwill/i.test(L) && y !== 0){
-                gw.push({ order: on, amt: y, ctry: kraj, ord: isOrd, ref: isRef });
+            // ReturnShipping przy zwrocie idzie ta sama sciezka co Goodwill; rs zostaje tylko
+            // do opisow (adnotacja zlecenia, komentarz pozycji) — rodzaj i tak jest „Goodwill".
+            const rsJakGw = isRef && pt === 'RETURNSHIPPING';
+            if ((/goodwill/i.test(L) || rsJakGw) && y !== 0){
+                gw.push({ order: on, amt: y, ctry: kraj, ord: isOrd, ref: isRef, rs: rsJakGw });
                 if (v !== 0) gwKolizja++;
             }
         }
@@ -54721,7 +54993,8 @@
         atozPoz.forEach(function (x){ refExtra.push(x); });               // v5.60
         gw.filter(function (x){ return x.ref; }).forEach(function (x){
             refExtra.push({ id: x.order, amt: Math.abs(x.amt), rodzaj: 'Goodwill',
-                note: 'Goodwill (Refund) — ' + opisWspolny + '\n'
+                note: (x.rs ? 'ReturnShipping (Refund) — oddany koszt odesłania, księgowany jak Goodwill — '
+                            : 'Goodwill (Refund) — ') + opisWspolny + '\n'
                     + 'Zamówienie ' + x.order + ' · ' + f2(Math.abs(x.amt)) + ' ' + (cur || '') });
         });
 
@@ -54766,6 +55039,7 @@
             // i nikt jej nie potwierdzil.
             tylkoDE: (['de', 'it', 'nl', 'pl'].indexOf(amzKraj(dom)) >= 0),
             goodwill: gw.length, gwKolizja: gwKolizja,
+            rsN: gw.filter(function (x){ return x.rs; }).length,   // ReturnShipping liczone jak Goodwill
             epr: eprN, eprSum: eprSum, cofN: cofN, cofSum: cofSum,
             brakVat: brakVat, brakAcc: brakAcc,
             doWyj: doWyj, nieznane: nieznane, typOrd: typOrd, vatOrd: vatOrd,
@@ -67537,6 +67811,10 @@
               + ' = <b>' + f2(r2(p.razem - p.reszta)) + '</b> '
               + (kwOk ? ('<b style="color:#0a7a2f">✓ wpłata ' + f2(j.amount) + '</b>')
                       : ('<b style="color:#c00">✗ wpłata: ' + f2(j.amount) + '</b>')) + '</div>';
+        if (!p.zAwiza)
+            h += '<div style="margin-top:3px;color:#c00;font-weight:700">⛔ Bez awiza: nie importuję i zwroty nie idą na listę — '
+               + 'skład z panelu to debit notes ze 120 dni (' + p.potracenia.length + '), a nie potrącenia tego przelewu. '
+               + 'Wgraj awizo tej wypłaty (xlsx z maila) — dopisze się do tego zlecenia.</div>';
         const bezOrd = (p.potracenia || []).filter(function (x){ return !RD_ORD.test(String(x.ord || '')); });
         if (bezOrd.length)
             h += '<div style="margin-top:3px;color:#b45309">Potrącenia bez numeru zamówienia (nie trafią na listę zwrotów): '
@@ -74052,6 +74330,54 @@
         });
         return pas.length === 1 ? pas[0] : '';
     }
+    // Ta sama wyplata w zleceniu W DOWOLNYM STANIE — czeka, ma juz rozliczenie (z panelu, z innego pliku) albo jest
+    // zaimportowana. Po tozsamosci: rodzaj, kwota co do grosza, data w oknie jak wyzej; sklep, gdy oba go znaja.
+    // Po co (30.11.2026): plik rozliczenia przychodzil PO zleceniu z arkusza, ktore mialo juz rozliczenie z panelu
+    // (Robert Dyas 1164) albo bylo juz zaksiegowane (Amazon ES 2688,41: 27.11 z arkusza, potem drugie zlecenie 28.11).
+    // mkCzekajaceBezRef bierze tylko czekajace BEZ rozliczenia, wiec plik zakladal obok drugie zlecenie — z inna data —
+    // i szlo drugie ksiegowanie. Wynik: lista kluczy (przy kilku nie zgadujemy).
+    //  opcje.ref — referencja pliku: zlecenie z INNA niepusta referencja to inna wyplata;
+    //  opcje.shop — sklep z pliku; opcje.bezDaty — tylko kwota (Robert Dyas placi raz w miesiacu, awizo nie ma daty przelewu).
+    function mkTaSameWyplaty(jobs, kind, kwota, dataWyplaty, opcje){
+        const o = opcje || {};
+        if (kwota == null || !isFinite(kwota)) return [];
+        const d0 = o.bezDaty ? null : mkDay(dataWyplaty);
+        const norm = function (s){ return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); };
+        return Object.keys(jobs).filter(function (k){
+            const j = jobs[k];
+            if (!j || (j.kind || '') !== kind) return false;
+            if (j.amount == null || Math.abs(j.amount - kwota) > 0.005) return false;
+            if (o.ref && String(j.ref || '').trim() && String(j.ref) !== String(o.ref)) return false;
+            if (o.shop && j.shop && norm(j.shop) !== norm(o.shop)) return false;
+            if (d0 == null) return true;
+            const x = mkDay(j.date);
+            if (x == null) return true;
+            return (x - d0) <= MK_DOP_WSTECZ * 86400000 && (d0 - x) <= MK_DOP_WPRZOD * 86400000;
+        });
+    }
+    // Gdzie dopisac wgrany plik rozliczenia: najpierw czekajace bez rozliczenia (jak dotad), potem ta sama wyplata
+    // w zleceniu z rozliczeniem albo zaimportowanym. Wynik { k, stan, lista }, stan:
+    //  'czeka' / 'z_rozliczeniem' — dopisz do k; 'zaimportowane' — nic nie zakladaj; 'wiele' — nie zgaduj;
+    //  '' — takiej wyplaty nie ma, mozna zalozyc nowe zlecenie.
+    function mkGdziePlik(jobs, kind, kwota, dataWyplaty, opcje){
+        const o = opcje || {};
+        const k1 = mkCzekajaceBezRef(jobs, kind, kwota, o.bezDaty ? null : dataWyplaty);
+        if (k1) return { k: k1, stan: 'czeka', lista: [k1] };
+        const L = mkTaSameWyplaty(jobs, kind, kwota, dataWyplaty, o);
+        if (L.length > 1) return { k: '', stan: 'wiele', lista: L };
+        if (L.length === 1) return { k: L[0], stan: jobs[L[0]].status === 'done' ? 'zaimportowane' : 'z_rozliczeniem', lista: L };
+        return { k: '', stan: '', lista: [] };
+    }
+    // Opis zlecen do komunikatu: „z 27.11 (z arkusza, paczka 123)".
+    function mkOpisZlecen(jobs, lista){
+        return lista.map(function (k){
+            const j = jobs[k] || {};
+            const dop = [];
+            if (j.zArkusza) dop.push('z arkusza');
+            if (j.impId) dop.push('paczka ' + j.impId);
+            return 'z ' + (j.date || '—') + (dop.length ? (' (' + dop.join(', ') + ')') : '');
+        }).join(', ');
+    }
     function mkKluczPamieci(jobs, j){
         if (!j) return '';
         const k0 = mkKlucz(j);
@@ -74074,8 +74400,20 @@
     // „Pobierz zestawienia", a PO imporcie (status 'done') juz sie nie da — zwroty przepadlyby, a konto
     // rozliczeniowe zostaloby zawyzone. Dlatego to ZAPORA (nie podpowiedz): dopoki jest potracenie bez numeru,
     // import tego zlecenia nie przejdzie. Zlecenie bez zadnych potracen (same faktury) importuje sie normalnie.
+    // Bez awiza nie ma skladu wyplaty (30.11.2026, decyzja uzytkownika „zablokuj"): panel nie wie, ktore debit notes
+    // potracil ten przelew, a sklad z panelu bierze wszystkie noty ze 120 dni (MK_RD_NOT_DNI) poza wzietymi przez HUB —
+    // takze z wyplat ksiegowanych recznie. Przy wyplacie z 27.11 dal 136 zwrotow na 18 252,37, a przelew potracil
+    // 30 not z 26.10–20.11 na 3524,48 (awizo; jedyny ciag not w portalu dajacy te kwote). Dlatego bez awiza ani
+    // import, ani zwroty (refGroups) — sam sklad z panelu zostaje do podgladu.
+    // Funkcje, nie stale: render potrafi ruszyc, zanim init dojdzie do tej linii (const bylby wtedy w TDZ).
+    function rdBezAwiza(j){ return !!(j && j.kind === 'rd' && j.data && j.data.rd && !j.data.rd.zAwiza); }
+    function rdBezAwizaTekst(){
+        return 'najpierw wgraj awizo tej wypłaty (xlsx z maila, „Remittance Advice…”) — bez niego nie wiadomo, które '
+             + 'debit notes potrącił ten przelew, a skład z panelu bierze noty ze 120 dni, także z wcześniejszych wypłat';
+    }
     function rdImportBlokada(j){
         if (!j || j.kind !== 'rd' || !j.data || !j.data.rd) return '';
+        if (rdBezAwiza(j)) return rdBezAwizaTekst();
         const bez = (j.data.rd.potracenia || []).filter(function (x){ return !RD_ORD.test(String(x.ord || '')); });
         if (!bez.length) return '';
         const sum = bez.reduce(function (s, x){ return s + Math.abs(x.kwota); }, 0);
@@ -78405,6 +78743,8 @@
             // a po dopieciu stanie sie data wplywu. Zwroty puszczone teraz poszlyby z inna data
             // niz wyplata, a Refunded nie trafilby w wiersz przelewu. Ruszaja po dopieciu.
             if (j.kind === 'hd' && j.hdBezPrzelewu) return;
+            // Robert Dyas bez awiza: potracenia z panelu to noty ze 120 dni, nie z tej wyplaty (rdBezAwiza, 30.11.2026).
+            if (rdBezAwiza(j)) return;
             // Nie samo ref[]: rozliczenie potrafi miec WYLACZNIE pozycje dodatkowe
             // (same SAFE-T albo sam Goodwill, bez ani jednego zwyklego zwrotu).
             // Warunek na samym ref[] wyrzucalby wtedy cale zlecenie z listy zwrotow.
@@ -78456,7 +78796,9 @@
                 // Opis potracenia (Wayfair) zostaje przy pozycji — bez niego przy ksiegowaniu
                 // nie widac, czego zwrot dotyczyl. kind = rodzaj marketplace: bez niego nie
                 // da sie powiedziec, czy temu opisowi wolno trafic do ticketu (MK_KOM_MP).
+                // wyp — kwota wyplaty zlecenia: tozsamosc pozycji niezalezna od daty grupy (rdPozKlucz, 01.12.2026).
                 g[key].rows.push({ id: x.id, amt: x.amt, ref: j.ref, kind: j.kind, kj: kj, wpl: mkWplataWCyklu(j, x),
+                                   wyp: (j.amount != null && isFinite(Number(j.amount))) ? r2(Number(j.amount)) : null,
                                    d6: x.rodzaj ? 0 : alleDost6(j, x.id),
                                    note: x.note, rodzaj: x.rodzaj, cnRodzaj: x.cnRodzaj || '',
                                    data: x.data || '', typ: x.typ || '' });
@@ -78648,7 +78990,125 @@
         if (!nowy.ids.length && !nowy.del && !nowy.bz && !nowy.net) delete all[key];
         else all[key] = nowy;
         rdSave(all);
+        // Pozycje tej grupy przestaja zamykac te sama wyplate pod inna data (rdPozWInnej): cofniecie recznego — tylko reczne.
+        rdPozUsun(key, jak === 'reczne');
         return jak;
+    }
+
+    // ---------- ta sama wyplata pod inna data (01.12.2026) ----------
+    // Grupa zwrotow ma klucz „data|konto" (mkRefKluczZ), a slad zaksiegowanych (rdLoad) i zapis modulu ticketa (ksZapisMa) ida
+    // po dacie. Gdy te same pozycje tej samej wyplaty staja w grupie z INNA data — drugie zlecenie na te same pieniadze albo
+    // zmieniona data zlecenia (pole daty wplywu, dopiecie wiersza arkusza do zlecenia z pliku) — lista pokazywala je jako
+    // niezaksiegowane, a „▶ Zaksięguj" wysylal je do modulu ticketa drugi raz. 30.11.2026, Amazon ES (konto 1335): 24 zwroty
+    // zaksiegowane z data 27.11 poszly o 12:15 jeszcze raz z data 28.11 (drugie zlecenie tej wyplaty) — 21 zatrzymal modul
+    // ticketa („kwota już na tickecie z inną datą"), 716542 i 730252 zaksiegowal drugi raz, przy 728361 poszedl Update.
+    // Tu pozycja ma tozsamosc NIEZALEZNA od daty: konto | wyplata (kwota zlecenia, bez niej referencja albo klucz zlecenia) |
+    // numer | kwota zwrotu | rodzaj. Pozycja zaksiegowana w jednej grupie (potwierdzona logiem ticketa albo odhaczona recznie)
+    // w kazdej innej grupie liczy sie jako zalatwiona i do modulu ticketa nie idzie. Prawdziwy drugi zwrot tej samej kwoty
+    // z KOLEJNEGO rozliczenia ma inna wyplate — tej drogi nie dotyczy (zatrzyma go modul ticketa i rozstrzygnie czlowiek).
+    const MK_RPOZ = 'mkt_refunds_poz_v1';     // { klucz pozycji: { g: klucz grupy, d: data grupy, at: dzien zapisu, src: 'ks' | 'reczne' } }
+    // rdState czyta to dla kazdej grupy przy kazdym przerysowaniu — parsujemy raz na zmiane zapisu. Obiekt zmieniaja tylko
+    // rdPozZapisz / rdPozUsun / rdPozUzupelnij i zawsze zaraz go zapisuja (nowy napis = nowe parsowanie).
+    let _rdPozRaw = null, _rdPozObj = null;
+    function rdPozLoad(){
+        let raw = '{}';
+        try { raw = GM_getValue(MK_RPOZ, '{}'); } catch (e){ return {}; }
+        if (_rdPozObj && raw === _rdPozRaw) return _rdPozObj;
+        let o = {};
+        try { o = JSON.parse(raw || '{}') || {}; } catch (e){ o = {}; }
+        _rdPozRaw = raw; _rdPozObj = o;
+        return o;
+    }
+    function rdPozSave(o){
+        const cut = new Date(Date.now() - 180 * 86400000).toISOString().slice(0, 10);   // jak rdSave: pol roku
+        Object.keys(o).forEach(function (k){ if (!o[k] || String(o[k].at || '') < cut) delete o[k]; });
+        _rdPozRaw = null; _rdPozObj = null;
+        try { GM_setValue(MK_RPOZ, JSON.stringify(o)); } catch (e){}
+    }
+    function rdPozKlucz(r, acct){
+        if (!r || r.id == null || r.id === '') return '';
+        const wn = Number(r.wyp);
+        const w = (r.wyp != null && isFinite(wn) && wn !== 0) ? ('w' + Math.abs(r2(wn)).toFixed(2)) : ('r' + String(r.ref || r.kj || ''));
+        return String(acct || '') + '|' + w + '|' + String(r.id) + '|' + Math.abs(r2(Number(r.amt) || 0)).toFixed(2) + '|' + ksRodzajKlucz(r.rodzaj);
+    }
+    // Zapis pozycji grupy x o numerach ids. Pierwsza grupa wygrywa — tam pozycja naprawde weszla; potwierdzenie logiem
+    // ticketa podnosi reczny wpis tej samej grupy do 'ks' (cofniecie recznego oznaczenia go wtedy nie zdejmie).
+    function rdPozZapisz(x, ids, src){
+        if (!x || !x.key || !ids || !ids.length) return;
+        const o = rdPozLoad(), dz = new Date().toISOString().slice(0, 10), zr = src || 'ks';
+        let zm = false;
+        (x.rows || []).forEach(function (r){
+            if (ids.indexOf(r.id) < 0) return;
+            const k = rdPozKlucz(r, x.acct);
+            if (!k) return;
+            const w = o[k];
+            if (w){
+                if (w.g === x.key && zr === 'ks' && w.src !== 'ks'){ w.src = 'ks'; zm = true; }
+                return;
+            }
+            o[k] = { g: x.key, d: String(x.date || ''), at: dz, src: zr };
+            zm = true;
+        });
+        if (zm) rdPozSave(o);
+    }
+    function rdPozUsun(key, tylkoReczne){
+        if (!key) return;
+        const o = rdPozLoad();
+        let zm = false;
+        Object.keys(o).forEach(function (k){
+            if (o[k] && o[k].g === key && (!tylkoReczne || o[k].src === 'reczne')){ delete o[k]; zm = true; }
+        });
+        if (zm) rdPozSave(o);
+    }
+    // Wiersze grupy x zaksiegowane w INNEJ grupie tej samej wyplaty: [{ r: wiersz z x.rows, g: klucz tamtej grupy, d: jej data }].
+    function rdPozWInnej(x, o){
+        o = o || rdPozLoad();
+        const out = [];
+        (x && x.rows || []).forEach(function (r){
+            const w = o[rdPozKlucz(r, x.acct)];
+            if (w && w.g && w.g !== x.key) out.push({ r: r, g: w.g, d: w.d || String(w.g).slice(0, 10) });
+        });
+        return out;
+    }
+    // Numery, ktorych KAZDY wiersz w grupie jest zaksiegowany w innej grupie — claim tego samego zamowienia trzyma numer otwartym.
+    function rdPozIdsWInnej(x, wi){
+        const ws = (wi || rdPozWInnej(x)).map(function (y){ return y.r; });
+        const ids = [];
+        (x && x.rows || []).forEach(function (r){
+            if (ids.indexOf(r.id) >= 0) return;
+            if (x.rows.filter(function (y){ return y.id === r.id; }).every(function (y){ return ws.indexOf(y) >= 0; })) ids.push(r.id);
+        });
+        return ids;
+    }
+    // Do komunikatow: „24 poz. z 2026-11-27" (daty tamtych grup).
+    function rdPozOpis(wi){
+        const d = {};
+        (wi || []).forEach(function (y){ d[y.d] = (d[y.d] || 0) + 1; });
+        return Object.keys(d).sort().map(function (k){ return d[k] + ' poz. z ' + k; }).join(', ');
+    }
+    function rdPozDaty(wi){
+        return (wi || []).map(function (y){ return y.d; }).filter(function (v, i, a){ return a.indexOf(v) === i; }).sort().join(', ');
+    }
+    // Grupy zaksiegowane PRZED 01.12.2026 nie maja wpisow pozycji — dopisujemy je z ich sladu (rdLoad) przy przerysowaniu listy.
+    // Tylko grupy z potwierdzeniem (sure; „brak ticketu" i cisza logu robia sure = false) i bez pozycji „bez śladu w logu" (bp);
+    // grupa odhaczona recznie — jako 'reczne'. Grupa, ktorej zlecenie zmienilo juz date, na liscie nie stoi — jej nie dopiszemy.
+    function rdPozUzupelnij(g, keys){
+        const all = rdLoad(), o = rdPozLoad(), dz = new Date().toISOString().slice(0, 10);
+        let zm = false;
+        (keys || []).forEach(function (k){
+            const d = all[k], x = g[k];
+            if (!d || !x || d.sure === false) return;
+            const bp = d.bp || [], ids = (d.ids || []).filter(function (id){ return bp.indexOf(id) < 0; });
+            if (!ids.length) return;
+            (x.rows || []).forEach(function (r){
+                if (ids.indexOf(r.id) < 0) return;
+                const kk = rdPozKlucz(r, x.acct);
+                if (!kk || o[kk]) return;
+                o[kk] = { g: k, d: String(x.date || ''), at: dz, src: d.reczne ? 'reczne' : 'ks' };
+                zm = true;
+            });
+        });
+        if (zm) rdPozSave(o);
     }
     // v3.88: DRUGIE zrodlo prawdy o zaksiegowanych zwrotach — wlasny zapis modulu
     // „Ksiegowanie w tickecie" (localStorage, ten sam origin co prologistics).
@@ -78768,14 +79228,19 @@
             const rr = (x.rows || []).filter(function (r){ return r.id === id; });
             if (rr.length > 0 && rr.every(mkZnosiSie)) znosiPrzed.push(id);
         });
-        if (!ids.length && !del.length && !bz.length && !znosiPrzed.length) return null;
+        // 01.12.2026: wiersze tej samej wyplaty zaksiegowane w grupie z INNA data (rdPozWInnej) — zalatwione, PER WIERSZ
+        // (claim tego samego zamowienia, ktorego tam nie bylo, zostaje do zrobienia).
+        const wInnej = rdPozWInnej(x), wInnejR = wInnej.map(function (y){ return y.r; });
+        if (!ids.length && !del.length && !bz.length && !znosiPrzed.length && !wInnej.length) return null;
         const zalatwione = ids.concat(del, bz, znosiPrzed);
         // Zaksiegowane, ale bez opisu w tickecie (rdMarkKom, 20.11.2026) — zostaja w „zostało", dopoki opis nie wejdzie.
         const brakOpisu = ((d && d.kom) || []).filter(function (id){
             const s = rcState(id);
             return !(s && s.ok) && x.rows.some(function (r){ return r.id === id; });
         });
-        const left = x.rows.filter(function (r){ return zalatwione.indexOf(r.id) < 0 || brakOpisu.indexOf(r.id) >= 0; });
+        const left = x.rows.filter(function (r){
+            return (zalatwione.indexOf(r.id) < 0 || brakOpisu.indexOf(r.id) >= 0) && wInnejR.indexOf(r) < 0;
+        });
         // Z pominietych (Deleted) osobno te, ktore ZNOSZA SIE z wplata: rowna wplata w tym samym rozliczeniu
         // (przy KAZDYM wierszu tego numeru — claim czy Goodwill tego samego zamowienia nie chowa sie pod zielonym)
         // i potwierdzenie z paczki importu, ze wplata nie weszla (slad „net").
@@ -78785,7 +79250,11 @@
         }).concat(znosiPrzed);
         // Grupa zamknieta samym potwierdzeniem z paczki nie ma daty przebiegu (rdMarkNet jej nie zapisuje).
         const bezPrzebiegu = !(d && d.at) && !zLogu.length && znosiPrzed.length > 0;
-        return { at: (d && d.at) || (bezPrzebiegu ? 'wg paczki importu' : 'wg zapisu modułu ticketa'),
+        const tylkoInnaData = !(d && d.at) && !zLogu.length && !znosiPrzed.length && wInnej.length > 0;
+        return { at: (d && d.at) || (bezPrzebiegu ? 'wg paczki importu'
+                                     : (tylkoInnaData ? ('z datą ' + rdPozDaty(wInnej)) : 'wg zapisu modułu ticketa')),
+                 wInnej: wInnej.map(function (y){ return { id: y.r.id, amt: y.r.amt, g: y.g, d: y.d }; }),
+                 wInnejOpis: rdPozOpis(wInnej),
                  sure: d ? (d.sure !== false) : true,
                  reczne: !!(d && d.reczne),
                  zLogu: zLogu.length,
@@ -78816,6 +79285,10 @@
             const wp = ksZapisWpisy(), poz = { id: id, amt: rf, rodzaj: '' };
             const dW = (j.kind === 'alle') ? alleYmd((j.data.refData || {})[id]) : '';
             if (ksZapisMa(wp, poz, j.date) || (dW && ksZapisMa(wp, poz, dW))) return true;
+            // 01.12.2026: ta sama wyplata zaksiegowana w grupie z inna data (rdPozWInnej) — zwrot tez wszedl.
+            const cP = setLoad()[setKey(j.mp, j.data.shop)] || {};
+            const kP = rdPozKlucz({ id: id, amt: rf, rodzaj: '', wyp: j.amount, ref: j.ref, kj: mkKlucz(j) }, cP.acct || '');
+            if (kP && rdPozLoad()[kP]) return true;
         }
         const d = rdLoad()[mkRefKluczZ(j, setLoad()[setKey(j.mp, j.data.shop)] || {})];
         return !!(d && !d.reczne && (d.ids || []).indexOf(id) >= 0);
@@ -79747,6 +80220,7 @@
         setTimeout(function (){ refArkuszDopilnuj().catch(function (e){ mkLog('arkusz', 'Refunded po domknięciu zwrotów: ' + ((e && e.message) || e)); }); }, 0);
         const g = refGroups(), keys = Object.keys(g).sort();
         if (!keys.length){ box.innerHTML = ''; mkLicz.ref = 0; mkLicz.refJest = false; mkLicz.refBezKonta = 0; krokiMaluj(); return; }
+        try { rdPozUzupelnij(g, keys); } catch (e){}      // wpisy pozycji dla grup sprzed 01.12.2026 (rdPozWInnej)
         // „Wszystkie" znaczy: te, ktore maja konto i w ktorych cos jeszcze zostalo.
         const st = {};
         keys.forEach(function (k){ st[k] = rdState(k, g[k]); });
@@ -79786,7 +80260,7 @@
                     const s = st[k];
                     if (!s) return '';
                     // Grupa, w ktorej nic nie weszlo, bo wszystko sie zniosło albo bylo Deleted, nie jest „zaksięgowana".
-                    if (!s.left.length) return '<span style="font-size:11px;color:#0a7a2f;font-weight:700">' + (s.zaks ? '✔ zaksięgowane ' : '✔ załatwione ') + esc(mkCzasLok(s.at))
+                    if (!s.left.length) return '<span style="font-size:11px;color:#0a7a2f;font-weight:700">' + ((s.zaks || (s.wInnej && s.wInnej.length)) ? '✔ zaksięgowane ' : '✔ załatwione ') + esc(mkCzasLok(s.at))
                         // v3.88: skad wiemy, ze zrobione — z wlasnego sladu, z zapisu modulu
                         // ticketa, czy z recznego oznaczenia. To trzy rozne stopnie pewnosci.
                         + (s.reczne ? ' <span style="font-weight:400;color:#c47f00">(oznaczone ręcznie)</span>'
@@ -79795,6 +80269,9 @@
                         // Grupa zeszla z listy, ale nie wszystko sie zaksiegowalo — to musi
                         // byc widoczne PRZY niej, nie tylko w logu sprzed godziny.
                         + (s.znosi ? (' <span style="font-weight:400">· znoszące się z wpłatą z tego samego rozliczenia: ' + s.znosi + '</span>') : '')
+                        // 01.12.2026: te same pozycje tej samej wyplaty zaksiegowane w grupie z inna data (rdPozWInnej).
+                        + ((s.wInnej && s.wInnej.length) ? (' <span style="font-weight:400">· ta sama wypłata jest już zaksięgowana z inną datą ('
+                             + esc(s.wInnejOpis) + ') — drugi raz nie idzie</span>') : '')
                         + (s.pominiete ? (' <span style="font-weight:400;color:#c47f00">· ' + s.pominiete
                              + ' pominięte (auftrag Deleted)</span>') : '')
                         + (s.bezZam ? (' <span style="font-weight:400;color:#c47f00">· bez zamówienia w prologistics: ' + s.bezZam + '</span>') : '')
@@ -79804,6 +80281,7 @@
                              + ' — Refunded zostaje „Nie”; „↻ Zaksięguj ponownie” sprawdzi je w ticketach</span>') : '') + '</span>';
                     return '<span style="font-size:11px;color:#c47f00;font-weight:700">częściowo: ' + (s.zaks == null ? s.done : s.zaks) + ' z ' + x.rows.length
                         + (s.znosi ? (' · znoszące się z wpłatą: ' + s.znosi) : '')
+                        + ((s.wInnej && s.wInnej.length) ? (' · już zaksięgowane z inną datą (ta sama wypłata): ' + esc(s.wInnejOpis)) : '')
                         + (s.pominiete ? (' · ' + s.pominiete + ' pominięte (Deleted)') : '')
                         + (s.bezZam ? (' · bez zamówienia w prologistics: ' + s.bezZam) : '')
                         + ((s.brakOpisu && s.brakOpisu.length) ? (' · zaksięgowane bez opisu w tickecie: ' + s.brakOpisu.length + ' (▶ Zaksięguj dopisze)') : '')
@@ -79977,7 +80455,10 @@
             if (s && !s.left.length){
                 const wpis = rdLoad()[k];
                 if (!wpis){
-                    say('Ta grupa jest odhaczona nie ręcznie, tylko na podstawie zapisu modułu '
+                    if (s.wInnej && s.wInnej.length && !s.zLogu)
+                        say('Tę grupę zamyka ta sama wypłata zaksięgowana już z inną datą (' + s.wInnejOpis + ') — tego nie cofam stąd.'
+                            + ' Jeśli tamto księgowanie to pomyłka, cofnij oznaczenie tamtej grupy.', '#c47f00');
+                    else say('Ta grupa jest odhaczona nie ręcznie, tylko na podstawie zapisu modułu '
                         + '„Księgowanie w tickecie" — tego nie cofam stąd.', '#c47f00');
                     return;
                 }
@@ -79993,7 +80474,8 @@
                 const po = rdState(k, x);
                 if (po && !po.left.length)
                     say('Ślad HUB-a zdjęty, ale grupa dalej jest zamknięta — zamyka ją zapis modułu „Księgowanie w tickecie”'
-                        + ' albo ślady Deleted / brak zamówienia / „znosi się” z wpłatą (potwierdzone przy paczce).', '#c47f00');
+                        + ' albo ślady Deleted / brak zamówienia / „znosi się” z wpłatą (potwierdzone przy paczce)'
+                        + ' albo ta sama wypłata zaksięgowana z inną datą.', '#c47f00');
                 else say('Cofnięte — grupa wróciła na listę do zrobienia.', '#c47f00');
             } else {
                 const zostalo = s ? s.left.length : x.rows.length;
@@ -80001,6 +80483,7 @@
                     + ') jako już zaksięgowane?\n\nModuł ich NIE zaksięguje — tylko zapamięta, że są zrobione.'
                     + '\nUżyj tego, gdy zwroty poszły inną drogą niż tym guzikiem.')) return;
                 rdMark(k, x.rows.map(function (r){ return r.id; }), false, true);
+                rdPozZapisz(x, x.rows.map(function (r){ return r.id; }), 'reczne');   // ta sama wyplata pod inna data — tez zrobiona
                 say('Oznaczone jako zrobione (ręcznie).', '#0a7a2f');
             }
             render();                                     // lista tez — etap zlecenia zalezy od stanu zwrotow
@@ -81820,10 +82303,17 @@
         // ticketa nie jest ruszany wcale — zostaje sam slad, arkusz i komunikat.
         const zp = refZnosiPrzed(x);
         const znP = zp.ids;
-        const xs = (zp.zostaje.length === x.rows.length) ? x
-            : Object.assign({}, x, { rows: zp.zostaje, sum: r2(zp.zostaje.reduce(function (a, r){ return a + r.amt; }, 0)) });
-        if (xs !== x) mkLog('start', 'NIE wysylam do ticketa ' + (x.rows.length - xs.rows.length)
+        // 01.12.2026: wiersze tej samej wyplaty zaksiegowane juz w grupie z INNA data (rdPozWInnej) tez nie ida — ten sam warunek,
+        // ktorym rdState zdejmuje je z „zostało" (30.11.2026: Amazon ES 2688.41 drugi raz z data 28.11).
+        const wInnej = rdPozWInnej(x), wInnejR = wInnej.map(function (y){ return y.r; });
+        const wInnejIds = rdPozIdsWInnej(x, wInnej);
+        const zost = zp.zostaje.filter(function (r){ return wInnejR.indexOf(r) < 0; });
+        const xs = (zost.length === x.rows.length) ? x
+            : Object.assign({}, x, { rows: zost, sum: r2(zost.reduce(function (a, r){ return a + r.amt; }, 0)) });
+        if (zp.zostaje.length !== x.rows.length) mkLog('start', 'NIE wysylam do ticketa ' + (x.rows.length - zp.zostaje.length)
               + ' poz. (wplata NOT FOUND w paczce, auftrag Deleted albo — Allegro — brak auftragu, zwrot calej kwoty): ' + znP.join(', '));
+        if (wInnej.length) mkLog('start', 'NIE wysylam do ticketa ' + wInnej.length + ' poz. — ta sama wyplata jest juz zaksiegowana z inna data ('
+              + rdPozOpis(wInnej) + '): ' + wInnej.map(function (y){ return y.r.id + ' ' + f2(y.r.amt) + (y.r.rodzaj ? (' ' + y.r.rodzaj) : ''); }).join(', '));
         if (xs.rows.length){
             // Modul ticketa jeszcze pracuje (np. poprzednia grupa skonczyla sie u nas „przerwane po czasie"): klikniecie
             // w jego zablokowany guzik nic nie robi, a ksWait — widzac blokade — meldowal „ok", gdy konczyla sie TAMTA
@@ -81856,16 +82346,20 @@
                 const e0 = 'nie wskazano konta dla tego sklepu — uzupełnij w ⚙ Konta';
                 mkLog('start', '✖ nie ruszylo: ' + e0); say(e0, '#c47f00'); return e0;
             }
-            mkLog('start', 'nic do wyslania — wszystkie pozycje grupy znosza sie z wplata; modul ticketa nie rusza');
+            mkLog('start', wInnej.length
+                ? 'nic do wyslania — pozycje grupy sa juz zaksiegowane z inna data tej samej wyplaty albo znosza sie z wplata; modul ticketa nie rusza'
+                : 'nic do wyslania — wszystkie pozycje grupy znosza sie z wplata; modul ticketa nie rusza');
         }
         refBusy = true;
-        try { return await bookRefundsWlasciwe(x, xs, znP); }
+        try { return await bookRefundsWlasciwe(x, xs, znP, wInnejIds); }
         finally { refBusy = false; try { renderRef(); } catch (e){} }
     }
     // x — cala grupa (po niej idzie slad, arkusz i podsumowanie); xs — to, co naprawde idzie do modulu ticketa;
     // znP — numery niewyslane, bo sie znosza (licza sie jak pominiete przez Deleted).
-    async function bookRefundsWlasciwe(x, xs, znP){
-        xs = xs || x; znP = znP || [];
+    // wInnejIds — numery niewyslane, bo ta sama wyplata jest juz zaksiegowana z inna data (rdPozIdsWInnej): zalatwione
+    // (arkusz „Tak"), nie „bez potwierdzenia" i nie do zrobienia.
+    async function bookRefundsWlasciwe(x, xs, znP, wInnejIds){
+        xs = xs || x; znP = znP || []; wInnejIds = wInnejIds || [];
         // Bez wysylki nie czytamy logu modulu ticketa: zostal w nim poprzedni przebieg.
         const bezTicketa = !xs.rows.length;
         let r = 'ok', swiezy = true;
@@ -81952,7 +82446,8 @@
             return a.indexOf(id) === n && blBz[id] === 'brak zamówienia' && done.indexOf(id) < 0 && usuniete.indexOf(id) < 0;
         });
         const brakP = x.rows.map(function (rr){ return rr.id; })
-                            .filter(function (id){ return done.indexOf(id) < 0 && usuniete.indexOf(id) < 0 && bezZam.indexOf(id) < 0; });
+                            .filter(function (id){ return done.indexOf(id) < 0 && usuniete.indexOf(id) < 0 && bezZam.indexOf(id) < 0
+                                                          && wInnejIds.indexOf(id) < 0; });
         if (!bezTicketa) mkLog('ticket', 'log ticketa potwierdzil ' + done.length + ' z ' + xs.rows.length + ' wyslanych poz.'
               + ((done.length || !brakP.length) ? '' : ' — reszte, o ktorej log milczy, oznaczam BEZ potwierdzenia'));
         if (done.length)     mkLog('ticket', '    potwierdzone:      ' + done.join(', '));
@@ -82021,6 +82516,8 @@
                 if (st && st.ok) zKom.push(id); else bezKom.push(id);
             });
             if (zKom.length)   rdMark(x.key, zKom, true);
+            // Potwierdzone logiem ticketa (kazdy wiersz numeru, ksDone) — ta sama wyplata pod inna data ich nie wysle (rdPozWInnej).
+            rdPozZapisz(x, done, 'ks');
             if (bezKom.length){
                 // 20.11.2026: zaksiegowane Z potwierdzeniem, a brak opisu trzyma je w „zostało" (rdMarkKom) — do tej pory
                 // rdMark(…, false) zamykal grupe mimo tego zdania w logu.
@@ -82041,7 +82538,7 @@
             const blK = bezTicketa ? {} : ksBledy(x);
             const nieWeszly = [], brakTicketu = [], milczy = [];
             x.rows.map(function (rr){ return rr.id; }).forEach(function (id, n, a){
-                if (a.indexOf(id) !== n || usuniete.indexOf(id) >= 0 || bezZam.indexOf(id) >= 0) return;
+                if (a.indexOf(id) !== n || usuniete.indexOf(id) >= 0 || bezZam.indexOf(id) >= 0 || wInnejIds.indexOf(id) >= 0) return;
                 if (txtL && blK[id] === 'brak ticketu'){ brakTicketu.push(id); return; }
                 const rr = xs.rows.filter(function (y){ return y.id === id; });
                 if (!txtL || !rr.some(function (y){ return ksMaLinie(txtL, y); })){ milczy.push(id); return; }
@@ -82059,7 +82556,8 @@
         let ark = '';
         const tArk = Date.now();
         try {
-            const plan = refDoArkusza(x, done, usuniete, bezTicketa ? {} : ksBledy(x), ksZapisWpisy(),
+            // Zaksiegowane z inna data tej samej wyplaty (wInnejIds) — zalatwione jak potwierdzone.
+            const plan = refDoArkusza(x, done.concat(wInnejIds), usuniete, bezTicketa ? {} : ksBledy(x), ksZapisWpisy(),
                                       bezTicketa ? {} : ksLinkiAuftragow(x));
             plan.zostaje.forEach(function (z){
                 const kz = z.klucz;
@@ -82109,9 +82607,10 @@
         // szukac nizej w liscie grup.
         // Trzy rozne liczby, ktore dotad zlewaly sie w jedno „Zwroty zaksiegowane":
         // ile poszlo, ile swiadomie pominieto i ile nadal wisi.
-        const nieZal = x.rows.length - done.length - usuniete.length - bezZam.length;
-        const czesci = [(nieZal || usuniete.length || bezZam.length)
+        const nieZal = x.rows.length - done.length - usuniete.length - bezZam.length - wInnejIds.length;
+        const czesci = [(nieZal || usuniete.length || bezZam.length || wInnejIds.length)
                         ? ('Zwroty: zaksięgowane ' + done.length + ' z ' + x.rows.length
+                           + (wInnejIds.length ? (' · już zaksięgowane z inną datą tej samej wypłaty (drugi raz nie poszły): ' + wInnejIds.length) : '')
                            + (znosiT.length ? (' · znoszące się z wpłatą z tego samego rozliczenia: ' + znosiT.length
                                                + ' (wpłata nie weszła, auftrag Deleted — nic do księgowania)') : '')
                            + ((usuniete.length - znosiT.length) ? (' · pominięte (auftrag Deleted): ' + (usuniete.length - znosiT.length)
@@ -83172,6 +83671,15 @@
                             || tmZlecenieKwoty(jobs, r.data, Number(r.kwota));
                     }
                 }
+                // Robert Dyas i Amazon (30.11.2026): plik rozliczenia (awizo, raport) mogl przyjsc PIERWSZY i zalozyc
+                // zlecenie sam — z data dnia wgrania (awizo RD nie ma daty przelewu) albo z data wyplaty z raportu.
+                // Taki wiersz nie jest wtedy „duplikatem", tylko dopina sie do tamtego zlecenia i daje mu date wplywu
+                // z arkusza (shZaloz). Zaimportowanego zlecenia nie ruszamy — manDuplikat i tak go nie zwraca.
+                r._dopnij = '';
+                if (dup && dop.cel && (dop.cel.kind === 'rd' || dop.cel.kind === 'amz') && maDate){
+                    const jd = jobs[dup];
+                    if (jd && jd.status !== 'done' && !jd.zArkusza){ r._dopnij = dup; dup = ''; }
+                }
                 r._dup = dup;
                 const mozna = !!dop.cel && !dup && maDate && !f1Powod;
                 if (mozna) gotowe++;
@@ -83185,6 +83693,8 @@
                             + dop.cel.hosty.length + ' panele: ' + esc(dop.cel.hosty.join(', ')) + '</span>') : '')
                        + '<span style="color:#888"> (po ' + esc(dop.po) + ')</span>'
                        + (dup ? '<span style="color:#c47f00"> — ma już zlecenie na liście</span>' : '')
+                       + (r._dopnij ? ('<span style="color:#0369a1"> — dopnę do zlecenia z pliku (data ' + esc((jobs[r._dopnij] || {}).date || '—')
+                            + ' → data z arkusza)</span>') : '')
                        + ((f1Powod && !dup) ? ('<span style="color:#c47f00"> — ' + SH_F1_POWOD[f1Powod] + '</span>')
                           : (maDate ? '' : '<span style="color:#c47f00"> — najpierw uzupełnij datę</span>')))
                     : ('<span style="color:#c00">' + esc(dop.err || 'nie rozpoznaję') + '</span>'
@@ -83316,7 +83826,7 @@
             // Magazyn czytamy TUZ przed zapisem — przelot zapisuje caly obiekt jobs naraz.
             const jobs = jobsLoad();
             const poprawki = [];
-            let dodane = 0, juzJest = 0, pomF1 = 0, pomTm = 0;
+            let dodane = 0, juzJest = 0, pomF1 = 0, pomTm = 0, dopiete = 0;
             zazn.forEach(function (r){
                 const w = r._cel;
                 if (!w || r._dup) return;
@@ -83398,6 +83908,29 @@
                         return;
                     }
                 }
+                // Robert Dyas i Amazon: plik przyszedl pierwszy (shRysuj → r._dopnij) — wiersz dopina sie do jego zlecenia
+                // i daje mu date wplywu z arkusza, zamiast zakladac drugie zlecenie na te same pieniadze (30.11.2026).
+                if (r._dopnij){
+                    const o = jobs[r._dopnij];
+                    if (o && o.status !== 'done' && !o.zArkusza && o.kind === w.kind
+                        && o.amount != null && Math.abs(o.amount - r2(Number(r.kwota))) <= 0.005){
+                        const stara = o.date || '';
+                        o.date = r.data; o.label = w.label || o.label || '';
+                        o.manual = true; o.manualAt = new Date().toISOString().slice(0, 10);
+                        o.zArkusza = { tab: r.tab, row: r.row, konto: r.konto, market: r.marketplace || '' };
+                        if (o.note) o.note = o.note.replace(/^⚠ data zlecenia = dzień wgrania awiza[^·]*(· )?/, '');
+                        if (stara && stara !== r.data) o.note = 'data z arkusza ' + r.data + ' (było ' + stara + ' z pliku)' + (o.note ? (' · ' + o.note) : '');
+                        dopiete++;
+                        if (r.data !== r._data0 || String(r.konto) !== String(r._konto0))
+                            poprawki.push({ tab: r.tab, row: r.row,
+                                            data: (r.data !== r._data0) ? r.data : undefined,
+                                            konto: (String(r.konto) !== String(r._konto0)) ? r.konto : undefined });
+                        return;
+                    }
+                }
+                // Ta sama wplata w drugim wierszu tego samego klikniecia (zakladka glowna i zakladka osoby) — manDuplikat
+                // w shRysuj widzial tylko zlecenia sprzed klikniecia, a te z tej petli juz sa w „jobs".
+                if (manDuplikat(jobs, w, r2(Number(r.kwota)), r.data)){ juzJest++; return; }
                 const k = 'SH_' + (w.short || w.mp) + '_' + r.data + '_' + Number(r.kwota).toFixed(2);
                 if (jobs[k]) return;
                 jobs[k] = { ref: '', date: r.data, amount: r2(Number(r.kwota)), cur: w.cur || 'EUR',
@@ -83432,13 +83965,14 @@
             }
             shZamknij();
             say('Z arkusza: założone zlecenia ' + dodane + ark
+                + (dopiete ? (' · dopięte do zleceń z pliku ' + dopiete + ' (dostały datę z arkusza)') : '')
                 + (juzJest ? (' · pominięte ' + juzJest + ' (wiersz ma już zlecenie na liście)') : '')
                 + (pomF1 ? (' · Furniture 1 pominięte ' + pomF1
                             + ' (brak numerów faktur w Comments, stara nazwa albo wpłata sprzed ' + f1OdKiedy + ')') : '')
                 + (pomTm ? (' · Trademax pominięte ' + pomTm + ' (wpłata sprzed ' + TM_OD_KIEDY + ')') : '')
                 + (dodane ? ' — teraz pobierz rozliczenia albo wgraj raporty.' : '')
                 + tmBrakZestawieniaZdanie(jobsLoad()),
-                dodane ? '#0a7a2f' : '#c47f00');
+                (dodane || dopiete) ? '#0a7a2f' : '#c47f00');
         }
         // Jedno pobranie listy — z guzika „⬇ Z arkusza" (12 miesiecy) i z „wszystkie" (MK_SH_WSZYSTKO). Przy ponownym
         // pobraniu wiersz, ktory w arkuszu sie nie zmienil, zachowuje poprawki daty i konta oraz ptaszek — inaczej
@@ -84300,7 +84834,6 @@
                 if (A.err){ say(f.name + ': ' + A.err, '#c00'); return; }
                 const jobs = jobsLoad();
                 const kwota = A.total != null ? A.total : A.razem;
-                const dzien = (A.faktury[0] && A.faktury[0].data) ? A.faktury[0].data : '';
                 // To samo awizo wgrane drugi raz trafia w to samo zlecenie: kluczem jest przebieg platnosci i kwota.
                 const klucz = 'RD-' + (A.run || 'bez-przebiegu') + '-' + f2(kwota);
                 let k = jobs[klucz] ? klucz : '';
@@ -84309,7 +84842,20 @@
                     return o && o.kind === 'rd' && o.data && o.data.rd && o.data.rd.zAwiza
                         && o.data.rd.plik === f.name && eq(o.data.rd.razem, A.razem);
                 })[0] || '';
-                if (!k) k = mkCzekajaceBezRef(jobs, 'rd', kwota, dzien);
+                // Zlecenie tej wyplaty z arkusza albo z „+ Dodaj wpłatę" — PO SAMEJ KWOCIE (30.11.2026). Awizo nie ma daty
+                // przelewu, a data pierwszej faktury jest z poprzedniego miesiaca, wiec okno dat zawsze odrzucalo zlecenie
+                // z arkusza. Robert Dyas placi raz w miesiacu, a dopasowanie musi byc jednoznaczne. Zlecenie, ktore ma juz
+                // rozliczenie z panelu („⬇ Pobierz zestawienia"), tez bierzemy — awizo jest dowodem i je zastepuje;
+                // zaimportowane zostaje jak jest (komunikat nizej).
+                if (!k){
+                    const g = mkGdziePlik(jobs, 'rd', kwota, null, { bezDaty: true });
+                    if (g.stan === 'wiele'){
+                        say('Robert Dyas — wypłata ' + f2(kwota) + ' ' + (A.cur || 'GBP') + ' pasuje do kilku zleceń ('
+                            + mkOpisZlecen(jobs, g.lista) + '). Nie zgaduję, które to — usuń zbędne i wgraj awizo jeszcze raz.', '#c00');
+                        return;
+                    }
+                    k = g.k;
+                }
                 let nowe = false;
                 if (!k){
                     const d0 = new Date();
@@ -84335,6 +84881,10 @@
                              kwota: Math.abs(stare[nr].kwota), powod: stare[nr].powod };
                 }) }, rdWziete(jobs, k));
                 rdZastosuj(j, p);
+                // Awizo nie niesie daty przelewu — nowe zlecenie dostaje dzien wgrania. Ma to byc widac, zanim ktos
+                // zaksieguje: wiersz z arkusza z ta kwota dopnie sie do tego zlecenia i poda prawdziwa date wplywu.
+                if (nowe) j.note = '⚠ data zlecenia = dzień wgrania awiza (w awizie nie ma daty przelewu) — załóż wpłatę z arkusza '
+                                 + '(dopnie się do tego zlecenia z datą wpływu) albo popraw datę' + (j.note ? (' · ' + j.note) : '');
                 jobsSave(jobs); render();
                 const bezOrd = p.potracenia.filter(function (x){ return !RD_ORD.test(String(x.ord || '')); }).length;
                 say('Robert Dyas ' + (A.run || '') + ' — ' + (nowe ? 'nowe zlecenie z awiza' : 'awizo dopięte do zlecenia')
@@ -84476,10 +85026,22 @@
                 // Wplata czekajaca bez referencji (dodana recznie albo z arkusza) —
                 // rozliczenie dopisujemy DO NIEJ, zamiast zakladac drugie zlecenie
                 // na te same pieniadze.
+                // Od 30.11.2026 takze zlecenie tej wyplaty, ktore ma juz rozliczenie albo jest zaimportowane (mkGdziePlik) —
+                // Amazon ES 2688,41 poszedl dwa razy: z arkusza z 27.11 i z drugiego zlecenia z 28.11.
                 let dopisane = '';
                 if (!k){
-                    const kk = mkCzekajaceBezRef(jobs, 'amz', p.net, p.payDate);
-                    if (kk){ k = kk; jobs[k].ref = String(p.setId); dopisane = kk; }
+                    const g = mkGdziePlik(jobs, 'amz', p.net, p.payDate, { ref: String(p.setId), shop: p.shop });
+                    if (g.stan === 'wiele'){
+                        say(p.shop + ' · rozliczenie ' + p.setId + ' (' + f2(p.net) + ' ' + p.cur + ') pasuje do kilku zleceń ('
+                            + mkOpisZlecen(jobs, g.lista) + '). Nie zgaduję, które to — usuń zbędne i wgraj raport jeszcze raz.', '#c00');
+                        return;
+                    }
+                    if (g.stan === 'zaimportowane'){
+                        say(p.shop + ' · rozliczenie ' + p.setId + ' (' + f2(p.net) + ' ' + p.cur + ') — ta wypłata jest już zaimportowana w zleceniu '
+                            + mkOpisZlecen(jobs, g.lista) + '. Drugiego zlecenia z pliku nie zakładam.', '#c47f00');
+                        return;
+                    }
+                    if (g.k){ k = g.k; jobs[k].ref = String(p.setId); dopisane = g.k; }
                 }
                 let zalozone = false;
                 if (!k){
@@ -84532,7 +85094,8 @@
                             + 'podatek, a dotąd A-to-z przychodził bez niego; sprawdź, zanim zaksięgujesz') : '')
                        + (p.chargeback ? (' · Chargeback Refund ' + p.chargeback + ' zam. — jak zwykły zwrot') : '')
                        + (p.tylkoDE ? '' : ' · UWAGA: tabela kont dla tego kraju NIE była sprawdzona na żywych danych (sprawdzone: DE, IT)')
-                       + (p.goodwill ? (' · Goodwill ' + p.goodwill + ' poz.') : '')
+                       + (p.goodwill ? (' · Goodwill ' + p.goodwill + ' poz.'
+                            + (p.rsN ? (' — w tym ReturnShipping ' + p.rsN + ' (oddany koszt odesłania, jak Goodwill)') : '')) : '')
                        + (p.doWyj.length ? (' · do wyjaśnienia ' + p.doWyj.length + ' poz. na ' + f2(p.doWyjSum)
                             + ' — guzik „Do wyjaśnienia"') : '')
                        + (Object.keys(p.nieznane).length
@@ -94047,14 +94610,29 @@
     // zeby nowe konto albo nowy sprzedawca nie chowaly sie za wczorajszym cache'em.
     const onExportPage = /\/export\.php$/i.test(location.pathname);
     let EXP_DOC = onExportPage ? document : null;
-    async function expLoadDoc(){
-        if (EXP_DOC) return EXP_DOC;
-        const res = await fetch('/export.php', { credentials: 'same-origin' });
+    let EXP_DOC_T = onExportPage ? Date.now() : 0;
+    async function expFetchDoc(){
+        const res = await fetch('/export.php', { credentials: 'same-origin', cache: 'no-store' });
         if (!res.ok) throw new Error('nie mogę wczytać export.php (HTTP ' + res.status + ')');
         const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
         if (!doc.querySelector('select[name="account"]'))
             throw new Error('w odpowiedzi z export.php nie ma formularza — wygląda na stronę logowania');
-        EXP_DOC = doc;
+        return doc;
+    }
+    async function expLoadDoc(){
+        if (EXP_DOC) return EXP_DOC;
+        const doc = await expFetchDoc();
+        EXP_DOC = doc; EXP_DOC_T = Date.now();
+        return EXP_DOC;
+    }
+    // Swiezy formularz z prologistics (guzik „↻ z prologistics”, stara kopia w dlugo otwartej karcie,
+    // konto ze zlecenia Sage Enjoyera, ktorego kopia nie zna). Takze na samym export.php: zywy dokument
+    // jest sprzed dodania konta — nowe konto pojawia sie w nim dopiero po przeladowaniu strony.
+    // EXP_DOC podmieniamy dopiero po udanym pobraniu, w jednym kroku: rownolegly przelot czyta go
+    // miedzy await-ami i nie moze trafic na null.
+    async function expReloadDoc(){
+        const doc = await expFetchDoc();
+        EXP_DOC = doc; EXP_DOC_T = Date.now();
         return EXP_DOC;
     }
 
@@ -94489,7 +95067,8 @@
 
     // Waluty kont — przejrzana lista 648 pozycji z planu kont prologistics.
     // Zapis skrocony: „WALUTA:konto konto …" rozdzielone kreska pionowa.
-    const FX_MAP_RAW = 'EUR:1001 1008 1017 1021 1022 1035 1048 1050 1051 1052 1055 1059 1060 1061 1062 1100 1102 1103 1104 1107 1108 1110 1113 1114 1115 1117 1118 1119 1121 1123 1124 1125 1126 1127 1130 1131 1134 1135 1138 1139 1141 1142 1143 1144 1145 1147 1149 1150 1151 1152 1153 1154 1155 1156 1157 1162 1163 1168 1169 1208 1209 1210 1211 1218 1220 1223 1224 1231 1232 1239 1242 1243 1244 1245 1247 1249 1250 1251 1252 1253 1254 1255 1256 1258 1259 1260 1261 1262 1263 1264 1265 1266 1267 1268 1269 1271 1272 1275 1279 1280 1281 1285 1296 1297 1301 1303 1305 1306 1307 1310 1311 1312 1314 1316 1317 1318 1319 1320 1321 1323 1325 1327 1328 1329 1330 1331 1332 1334 1335 1337 1338 1341 1343 1344 1345 1346 1347 1348 1349 1351 1353 1354 1355 1356 1358 1360 1362 1363 1364 1366 1371 1376 1377 1404 1405 1406 1407 1408 1417 1418 1419 1420 1421 1422 1423 1424 1427 1428 1430 1432 1434 1435 1436 1437 1440 1441 1449 1451 1452 1455 1459 1503 1504 1510 1512 1513 1514 1515 1517 1519 1520 1521 1522 1525 1526 1527 1528 1529 1530 1531 1532 1533 1534 1770 1774 1775 1776 1801 1802 1803 1804 1805 1806 1807 1808 1809 1999 2023 2024 2026 2028 2029 2030 2032 2033 2034 2036 2037 2038 2040 2043 2106 2107 2108 2109 2110 2210 2220 2222 2223 2224 2225 2226 2230 2236 2237 2244 2245 2246 2247 2248 2249 2250 2251 2252 2253 2254 2255 2256 2257 2258 2259 2260 2261 2262 2263 2264 2265 2266 2267 2268 2279 2280 2281 2284 2285 2286 2287 2288 2289 3206 3207 3208 3210 3223 3228 3229 3230 3235 3236 3237 3241 3242 3243 3244 3245 3246 3247 3248 3249 3250 3251 3252 3253 3254 3255 3256 3257 3258 3259 3260 3261 3262 3263 3264 3265 3266 3267 3268 3269 3270 3271 3272 3273 3283 3290 3291 3293 3298 3300 3301 3302 3304 3305 3306 3307 3308 3309 4400 5201 8110|CHF:1002 1009 1010 1011 1016 1034 1036 1037 1038 1041 1043 1044 1046 1047 1053 1063 1064 1065 1066 1068 1074 1092 1122 1219 1273 1295 1300 1302 1304 1326 1369 1379 1380 1400 1402 1403 1756 2039 2051 2200 2204 2269 3200 3201 3202 3274 3275 4402 5200 8180|PLN:1000 1007 1012 1023 1024 1025 1026 1027 1028 1029 1030 1031 1032 1033 1042 1045 1067 1069 1071 1073 1081 1082 1099 1101 1116 1120 1165 1203 1359 1367 1401 1410 1500 1511 1518 1523 1535 2203 2208 2209 2283 3204 3209 3292 3294 3297 4401 5202 8170|GBP:1015 1019 1146 1164 1207 1230 1238 1241 1274 1276 1277 1282 1283 1289 1298 1299 1336 1374 1414 1433 1454 1524 2022 2201 2205 2206 2271 3203 3205 3276 3289 8160|CZK:1058 1072 1080 1084 1111 1128 1133 1136 1137 1148 1215 1342 1361 1415 1446 1450 1502 2025 2218 2219 2235 2243 3221 3222 3227 3234 3238 3287 8150|HUF:1056 1085 1086 1087 1214 1216 1257 1340 1368 1370 1372 1411 1445 1458 1509 1516 2031 2213 2214 2233 2239 3213 3215 3225 3232 3239 3286 8140|SEK:1039 1054 1083 1167 1212 1248 1333 1412 1413 1416 1443 1456 2035 2211 2212 2232 2238 3211 3214 3216 3224 3231 3284 8120|DKK:1040 1057 1166 1213 1246 1339 1425 1426 1429 1431 1444 1457 2027 2215 2216 2234 2242 3217 3218 3219 3226 3233 3285 8130|NOK:1014 1091 1129 1132 1158 1221 1352 1375 1438 1439 1447 1453 1501 2041 2217 2221 2270 3212 3220 3240 3310 8190|USD:1018 1049 1070 1201 1202 1206 1278 1284 1286 1287 1288 1294 1309 1313 1315 4001 4203 4717 6561|RON:1013 1095 1096 1097 1098 1159 1160 1161 1373 1378 1381 1448 2272 2282 3277 3278 3279 8105|CAD:1290 1291 1292 1293 1308 1322 1324 2207 2231 4002 4716|CNY:1003';
+    // 01.12.2026: 1453 (COD NO LIMIT Beliani PL) przeniesione z NOK do PLN — tak maja Sage i ustawienie importu 273.
+    const FX_MAP_RAW = 'EUR:1001 1008 1017 1021 1022 1035 1048 1050 1051 1052 1055 1059 1060 1061 1062 1100 1102 1103 1104 1107 1108 1110 1113 1114 1115 1117 1118 1119 1121 1123 1124 1125 1126 1127 1130 1131 1134 1135 1138 1139 1141 1142 1143 1144 1145 1147 1149 1150 1151 1152 1153 1154 1155 1156 1157 1162 1163 1168 1169 1208 1209 1210 1211 1218 1220 1223 1224 1231 1232 1239 1242 1243 1244 1245 1247 1249 1250 1251 1252 1253 1254 1255 1256 1258 1259 1260 1261 1262 1263 1264 1265 1266 1267 1268 1269 1271 1272 1275 1279 1280 1281 1285 1296 1297 1301 1303 1305 1306 1307 1310 1311 1312 1314 1316 1317 1318 1319 1320 1321 1323 1325 1327 1328 1329 1330 1331 1332 1334 1335 1337 1338 1341 1343 1344 1345 1346 1347 1348 1349 1351 1353 1354 1355 1356 1358 1360 1362 1363 1364 1366 1371 1376 1377 1404 1405 1406 1407 1408 1417 1418 1419 1420 1421 1422 1423 1424 1427 1428 1430 1432 1434 1435 1436 1437 1440 1441 1449 1451 1452 1455 1459 1503 1504 1510 1512 1513 1514 1515 1517 1519 1520 1521 1522 1525 1526 1527 1528 1529 1530 1531 1532 1533 1534 1770 1774 1775 1776 1801 1802 1803 1804 1805 1806 1807 1808 1809 1999 2023 2024 2026 2028 2029 2030 2032 2033 2034 2036 2037 2038 2040 2043 2106 2107 2108 2109 2110 2210 2220 2222 2223 2224 2225 2226 2230 2236 2237 2244 2245 2246 2247 2248 2249 2250 2251 2252 2253 2254 2255 2256 2257 2258 2259 2260 2261 2262 2263 2264 2265 2266 2267 2268 2279 2280 2281 2284 2285 2286 2287 2288 2289 3206 3207 3208 3210 3223 3228 3229 3230 3235 3236 3237 3241 3242 3243 3244 3245 3246 3247 3248 3249 3250 3251 3252 3253 3254 3255 3256 3257 3258 3259 3260 3261 3262 3263 3264 3265 3266 3267 3268 3269 3270 3271 3272 3273 3283 3290 3291 3293 3298 3300 3301 3302 3304 3305 3306 3307 3308 3309 4400 5201 8110|CHF:1002 1009 1010 1011 1016 1034 1036 1037 1038 1041 1043 1044 1046 1047 1053 1063 1064 1065 1066 1068 1074 1092 1122 1219 1273 1295 1300 1302 1304 1326 1369 1379 1380 1400 1402 1403 1756 2039 2051 2200 2204 2269 3200 3201 3202 3274 3275 4402 5200 8180|PLN:1000 1007 1012 1023 1024 1025 1026 1027 1028 1029 1030 1031 1032 1033 1042 1045 1067 1069 1071 1073 1081 1082 1099 1101 1116 1120 1165 1203 1359 1367 1401 1410 1453 1500 1511 1518 1523 1535 2203 2208 2209 2283 3204 3209 3292 3294 3297 4401 5202 8170|GBP:1015 1019 1146 1164 1207 1230 1238 1241 1274 1276 1277 1282 1283 1289 1298 1299 1336 1374 1414 1433 1454 1524 2022 2201 2205 2206 2271 3203 3205 3276 3289 8160|CZK:1058 1072 1080 1084 1111 1128 1133 1136 1137 1148 1215 1342 1361 1415 1446 1450 1502 2025 2218 2219 2235 2243 3221 3222 3227 3234 3238 3287 8150|HUF:1056 1085 1086 1087 1214 1216 1257 1340 1368 1370 1372 1411 1445 1458 1509 1516 2031 2213 2214 2233 2239 3213 3215 3225 3232 3239 3286 8140|SEK:1039 1054 1083 1167 1212 1248 1333 1412 1413 1416 1443 1456 2035 2211 2212 2232 2238 3211 3214 3216 3224 3231 3284 8120|DKK:1040 1057 1166 1213 1246 1339 1425 1426 1429 1431 1444 1457 2027 2215 2216 2234 2242 3217 3218 3219 3226 3233 3285 8130|NOK:1014 1091 1129 1132 1158 1221 1352 1375 1438 1439 1447 1501 2041 2217 2221 2270 3212 3220 3240 3310 8190|USD:1018 1049 1070 1201 1202 1206 1278 1284 1286 1287 1288 1294 1309 1313 1315 4001 4203 4717 6561|RON:1013 1095 1096 1097 1098 1159 1160 1161 1373 1378 1381 1448 2272 2282 3277 3278 3279 8105|CAD:1290 1291 1292 1293 1308 1322 1324 2207 2231 4002 4716|CNY:1003';
     let FX_MAP = null;
     function fxMap(){
         if (FX_MAP) return FX_MAP;
@@ -94520,21 +95099,159 @@
         POLSKA:'PLN', POLAND:'PLN', PL:'PLN', NORWAY:'NOK', NORGE:'NOK', NO:'NOK',
         CZ:'CZK', HU:'HUF', DK:'DKK', SE:'SEK', UK:'GBP', GB:'GBP', USA:'USD',
         CAN:'CAD', RO:'RON', DE:'EUR', AT:'EUR', FR:'EUR', IT:'EUR', ES:'EUR',
-        PT:'EUR', NL:'EUR', BE:'EUR', LU:'EUR', FI:'EUR', SK:'EUR', EU:'EUR' };
+        PT:'EUR', NL:'EUR', BE:'EUR', LU:'EUR', FI:'EUR', SK:'EUR', EU:'EUR',
+        HR:'EUR', SI:'EUR' };
     function fxGuess(acc, label){
         const fix = fxFix();
         if (fix[acc]) return { cur: fix[acc], src: 'Twoje ustawienie' };
-        const m = fxMap();
-        if (m[acc]) return { cur: m[acc], src: 'lista kont' };
-        const t = String(label || '').toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
-        const kod = t.filter(function (x){ return FX_CODES.indexOf(x) >= 0; });
-        if (kod.length) return { cur: kod[0], src: 'kod „' + kod[0] + '" w nazwie' };
-        const kraje = t.filter(function (x){ return FX_LAND[x]; });
-        const wal = kraje.map(function (x){ return FX_LAND[x]; })
-                         .filter(function (v, i, a){ return a.indexOf(v) === i; });
-        if (wal.length === 1) return { cur: wal[0], src: 'kraj ' + kraje.join('/') };
-        if (wal.length > 1) return { cur: '', src: 'sprzeczne kraje: ' + kraje.join(', ') };
+        return fxGuessBez(acc, label);
+    }
+    // Waluta bez recznego ustawienia. Zrodla (01.12.2026): lista wbudowana, ustawienie importu w prologistics, nazwa.
+    // Kazde potrafi sie mylic — 1453 bylo na liscie jako NOK (Sage i ustawienie 273: PLN), ustawienie 274 Vente NO ma
+    // DKK (Sage NOK), 232 Wayfair UK ma EUR (Sage GBP). Dlatego zadne nie nadpisuje drugiego po cichu:
+    //   lista jest  → porownujemy z ustawieniem importu; inna waluta = rozjazd (nazwy nie liczymy, liste ktos przejrzal);
+    //   listy nie ma → ustawienie importu wobec nazwy; inna waluta = rozjazd; jedno z nich = ono.
+    // Rozjazd to cur '' — przewalutowanie nie ruszy, dopoki ktos nie wybierze waluty (zapis jak „Twoje ustawienie”).
+    function fxGuessBez(acc, label){
+        const m = fxMap()[acc] || '';
+        const u = fxZUst(acc);
+        if (m){
+            if (!u.cur || u.cur === m) return { cur: m, src: 'lista kont' + (u.cur ? ' = ' + u.opis : '') };
+            return { cur: '', rozjazd: true, src: 'rozjazd: lista HUB-a ' + m + ', ' + u.opis + ' ' + u.cur };
+        }
+        const n = fxZNazwy(label);
+        if (u.cur){
+            if (!n.cur || n.cur === u.cur) return { cur: u.cur, src: u.opis + (n.cur ? ' = nazwa' : '') };
+            return { cur: '', rozjazd: true, src: 'rozjazd: ' + u.opis + ' ' + u.cur + ', nazwa ' + n.cur + ' (' + n.src + ')' };
+        }
+        if (u.wiele) return { cur: '', rozjazd: true, src: 'rozjazd: ' + u.opis + (n.cur ? ', nazwa ' + n.cur : '') };
+        return n;
+    }
+
+    // ---------- waluty z ustawien importu w prologistics (01.12.2026) ----------
+    // Kazde ustawienie importu (bank setting) ma walute i konto: GET /api/bankSettings/index/<id>/ →
+    // bank_setting_item[id].currency_code i account_name „1536: XXXLutz SE …”. Lista (ten sam adres bez id) oddaje
+    // tylko nazwy, wiec czytamy ustawienia po kolei, 4 naraz (271 sztuk = kilka sekund). Bierzemy tylko AKTYWNE
+    // i z wpisana waluta. Wynik lezy w GM (pamiec przegladarki); odswieza go „↻ z prologistics”, a panel sam w tle,
+    // gdy ma ponad dobe. Plan kont, wiersze export.php i strona auftragu waluty nie maja — sprawdzone 01.12.2026.
+    const FX_UST_KEY = 'expp_ustawienia_importu';
+    const FX_UST_WIEK = 24 * 3600000;
+    let FX_UST = null;
+    function fxUst(){
+        if (FX_UST) return FX_UST;
+        let o = null;
+        try { o = JSON.parse(GM_getValue(FX_UST_KEY, 'null')); } catch (e){}
+        FX_UST = (o && o.konta && typeof o.konta === 'object') ? o : { t: '', konta: {} };
+        return FX_UST;
+    }
+    function fxZUst(acc){
+        const l = fxUst().konta[acc] || [];
+        const wal = l.map(function (x){ return x.cur; }).filter(function (v, i, a){ return a.indexOf(v) === i; });
+        if (wal.length === 1)
+            return { cur: wal[0], opis: (l.length === 1 ? 'ustawienie importu ' + l[0].id + ' „' + l[0].n + '”'
+                                                       : 'ustawienia importu ' + l.map(function (x){ return x.id; }).join('/')) };
+        if (wal.length > 1)
+            return { cur: '', wiele: true, opis: 'ustawienia importu w różnych walutach: '
+                     + l.map(function (x){ return x.id + ' „' + x.n + '” ' + x.cur; }).join(', ') };
+        return { cur: '', opis: '' };
+    }
+    function fxUstStare(){ const t = Date.parse(fxUst().t || ''); return !t || Date.now() - t > FX_UST_WIEK; }
+    let FX_UST_TRWA = null;
+    function fxUstPobierz(){
+        if (FX_UST_TRWA) return FX_UST_TRWA;              // drugi guzik / panel w tle — to samo pobieranie
+        FX_UST_TRWA = (async function (){
+            const H = { credentials: 'same-origin', headers: { 'accept': '*/*', 'x-requested-with': 'XMLHttpRequest' } };
+            const r = await fetch('/api/bankSettings/index/', H);
+            if (!r.ok) throw new Error('lista ustawień importu: HTTP ' + r.status);
+            let j = null;
+            try { j = await r.json(); } catch (e){ throw new Error('lista ustawień importu: odpowiedź to nie JSON (wygasła sesja prologistics?)'); }
+            const ids = Object.keys((j && j.banks_list) || {});
+            if (!ids.length) throw new Error('prologistics nie oddał listy ustawień importu');
+            const konta = {};
+            let i = 0, czyt = 0, bledy = 0;
+            const praca = async function (){
+                while (i < ids.length){
+                    const id = ids[i++];
+                    try {
+                        const x = await (await fetch('/api/bankSettings/index/' + encodeURIComponent(id) + '/', H)).json();
+                        const it = x && x.bank_setting_item && x.bank_setting_item[id];
+                        if (!it){ bledy++; continue; }
+                        czyt++;
+                        if (String(it.inactive) === '1') continue;
+                        const cur = String(it.currency_code || '').trim().toUpperCase();
+                        const k = (String(it.account_name || '').match(/^\s*(\d{4,5})\s*:/) || [])[1];
+                        if (!k || !/^[A-Z]{3}$/.test(cur)) continue;
+                        (konta[k] = konta[k] || []).push({ id: String(id), n: String(it.name || '').replace(/\s+/g, ' ').trim(), cur: cur });
+                    } catch (e){ bledy++; }
+                }
+            };
+            await Promise.all([praca(), praca(), praca(), praca()]);
+            // Przy wiekszej liczbie bledow zostaje poprzedni zapis — niepelna lista udawalaby, ze ustawienia nie ma.
+            if (!czyt || bledy > ids.length / 10)
+                throw new Error('ustawienia importu: przeczytane ' + czyt + ' z ' + ids.length + ', błędów ' + bledy + ' — zostawiam poprzedni zapis');
+            const o = { t: new Date().toISOString(), konta: konta, ile: ids.length, bledy: bledy };
+            try { GM_setValue(FX_UST_KEY, JSON.stringify(o)); } catch (e){}
+            FX_UST = o;
+            return o;
+        })();
+        FX_UST_TRWA.then(function (){ FX_UST_TRWA = null; }, function (){ FX_UST_TRWA = null; });
+        return FX_UST_TRWA;
+    }
+    // Waluta z samej nazwy konta. Nowe konta rynkow nazywaja sie „<sklep> <KRAJ> Beliani (<spolka>) GmbH”,
+    // np. „XXXLutz CZ Beliani (DE) GmbH” — walute niesie kraj SKLEPU, a w nawiasie stoi kraj SPOLKI.
+    // Dlatego najpierw czytamy nazwe bez nawiasow, dopiero potem cala. Litery z ogonkami zostaja w slowie:
+    // dawny podzial po [^A-Z0-9] robil z „Erlöse” slowa „ERL” i „SE”, czyli korone szwedzka.
+    // Sprawdzone 30.11.2026 na 648 kontach listy wbudowanej (603 zgodne, 2 inne — te same co starym
+    // sposobem — reszta „nie wiem”) i na 16 nowych kontach 1460–1471, 1536–1541 wobec walut w Sage (16 z 16).
+    function fxZNazwy(label){
+        const caly = String(label || '');
+        const poza = caly.replace(/\([^)]*\)/g, ' ');
+        const slowa = function (s){ return s.toUpperCase().split(/[^A-Z0-9\u00C0-\u024F]+/).filter(Boolean); };
+        const warianty = [slowa(poza), slowa(caly)];
+        for (let i = 0; i < warianty.length; i++){
+            const kod = warianty[i].filter(function (x){ return FX_CODES.indexOf(x) >= 0; });
+            if (kod.length) return { cur: kod[0], src: 'kod „' + kod[0] + '" w nazwie' };
+        }
+        for (let i = 0; i < warianty.length; i++){
+            const kraje = warianty[i].filter(function (x){ return FX_LAND[x]; });
+            const wal = kraje.map(function (x){ return FX_LAND[x]; })
+                             .filter(function (v, j, a){ return a.indexOf(v) === j; });
+            if (wal.length === 1) return { cur: wal[0], src: 'kraj ' + kraje.join('/') };
+            if (wal.length > 1) return { cur: '', src: 'sprzeczne kraje: ' + kraje.join(', ') };
+        }
         return { cur: '', src: 'nie rozpoznaję z nazwy' };
+    }
+
+    // ---------- nowe konta z prologistics (30.11.2026) ----------
+    // „Znane” = konta, ktore ta przegladarka juz widziala i ktore ktos przyjal guzikiem w ramce „Nowe konta”.
+    // Bez zapisu (pierwszy raz) znane sa konta z listy walut wbudowanej w kod (plan kont z 06.08.2026) —
+    // wszystko inne doszlo w prologistics pozniej. Konta z recznie ustawiona waluta do znanych NIE wchodza:
+    // wybor waluty w ramce wyrzucalby wtedy konto z listy nowych, zanim ktos je przyjmie. Nowe konto jest
+    // na liscie „Konta” od razu (lista idzie z formularza), ramka tylko je wskazuje i pyta o walute.
+    const EXP_ZNANE_KEY = 'expp_konta_znane';
+    function expZnane(){
+        let o = null;
+        try { o = JSON.parse(GM_getValue(EXP_ZNANE_KEY, 'null')); } catch (e){}
+        if (o && o.konta && typeof o.konta === 'object') return o;
+        const k = {};
+        Object.keys(fxMap()).forEach(function (n){ k[n] = ''; });
+        return { t: '', konta: k, wbud: true };
+    }
+    function expNowe(z){
+        const kn = (z || expZnane()).konta;
+        return expAccounts().filter(function (a){ return !Object.prototype.hasOwnProperty.call(kn, a.v); });
+    }
+    // Konta, ktore byly przy ostatnim przyjeciu, a dzis ich w formularzu nie ma (tylko po pierwszym przyjeciu —
+    // lista wbudowana ma konta, ktorych formularz nigdy nie pokazywal).
+    function expZnikniete(z){
+        if (z.wbud) return [];
+        const jest = {}; expAccounts().forEach(function (a){ jest[a.v] = 1; });
+        return Object.keys(z.konta).filter(function (n){ return !jest[n]; })
+                     .map(function (n){ return { v: n, txt: z.konta[n] || n }; });
+    }
+    function expZnaneZapisz(){
+        const k = {}; expAccounts().forEach(function (a){ k[a.v] = a.txt; });
+        try { GM_setValue(EXP_ZNANE_KEY, JSON.stringify({ t: new Date().toISOString(), konta: k })); } catch (e){}
     }
 
     async function fxRates(rok, mies){
@@ -94742,16 +95459,32 @@
     btn.onclick = async function (){
         if (panel.style.display === 'block'){ panel.style.display = 'none'; return; }
         panel.style.display = 'block';
-        if (!EXP_DOC){
+        // Kopia formularza w karcie otwartej od godzin nie zna kont dodanych w miedzyczasie — po 30 min
+        // pobieramy go jeszcze raz. Gdy sie nie uda, zostaje stara kopia (lepsza niz pusty panel).
+        const stara = !!EXP_DOC && !onExportPage && !running && Date.now() - EXP_DOC_T > 30 * 60000;
+        if (!EXP_DOC || stara){
             panel.innerHTML = '<div style="padding:12px;color:#666">Wczytuję listy sprzedawców i kont z export.php…</div>';
-            try { await expLoadDoc(); }
+            try { if (stara) await expReloadDoc(); else await expLoadDoc(); }
             catch (e){
-                panel.innerHTML = '<div style="padding:12px;color:#c00">' + esc((e && e.message) || e)
-                                + '<div style="margin-top:6px;color:#666">Otwórz <b>Export payments</b> w menu po lewej i spróbuj stamtąd.</div></div>';
-                return;
+                if (!EXP_DOC){
+                    panel.innerHTML = '<div style="padding:12px;color:#c00">' + esc((e && e.message) || e)
+                                    + '<div style="margin-top:6px;color:#666">Otwórz <b>Export payments</b> w menu po lewej i spróbuj stamtąd.</div></div>';
+                    return;
+                }
             }
         }
         render();
+        // Waluty z ustawien importu starsze niz doba — pobieramy w tle, panel dziala w tym czasie normalnie.
+        if (!running && fxUstStare()){
+            fxUstPobierz().then(function (o){
+                // Otwarta tabela kursow albo przelot — nie przerysowujemy pod reka; nowe waluty wejda przy nastepnym otwarciu.
+                if (panel.style.display !== 'block' || running || EXP_FX) return;
+                render();
+                const rozj = expAccounts().filter(function (a){ return fxGuess(a.v, a.txt).rozjazd; }).length;
+                say('Waluty z ustawień importu w prologistics odświeżone (' + Object.keys(o.konta).length + ' kont)'
+                    + (rozj ? ' — rozjazd waluty: ' + rozj + ', wybierz w czerwonej ramce.' : '.'), rozj ? '#c47f00' : '#666');
+            }, function (){ /* bez sieci albo sesji — zostaje poprzedni zapis, ↻ pokaze blad */ });
+        }
     };
     // Escape zamyka panel — ale nie w trakcie przelotu, zeby przypadkowe
     // stukniecie nie schowalo tabelki z postepem.
@@ -94763,7 +95496,7 @@
     function say(t, c){ const e = $('#exp-status'); if (e){ e.textContent = t || ''; e.style.color = c || '#666'; } }
 
     let running = false;
-    let uiFirm = '', uiSellerQ = '', uiAccQ = '';
+    let uiFirm = '', uiSellerQ = '', uiAccQ = '', uiAccNowe = false;
 
     // Filtrowanie NIE przerysowuje panelu. Wczesniej kazdy znak w polu szukania
     // budowal panel od nowa i ustawial kursor na poczatku swiezego pola — przez co
@@ -94777,7 +95510,8 @@
             lab.style.display = (okF && okQ) ? 'block' : 'none';
         });
         panel.querySelectorAll('#exp-alist label').forEach(function (lab){
-            lab.style.display = (!qa || (lab.getAttribute('data-txt') || '').indexOf(qa) >= 0) ? 'block' : 'none';
+            const okN = !uiAccNowe || lab.getAttribute('data-nowe') === '1';
+            lab.style.display = (okN && (!qa || (lab.getAttribute('data-txt') || '').indexOf(qa) >= 0)) ? 'block' : 'none';
         });
         panel.querySelectorAll('.exp-firm').forEach(function (b){
             const on = b.getAttribute('data-f') === uiFirm;
@@ -94923,6 +95657,13 @@
         const chosen = {}; (p.users || []).forEach(function (u){ chosen[u] = 1; });
         const accSel = {}; (p.accounts || []).forEach(function (a){ accSel[a] = 1; });
         const r = expRange(p);
+        const znane = expZnane(), nowe = expNowe(znane), znikniete = expZnikniete(znane);
+        const noweSet = {}; nowe.forEach(function (a){ noweSet[a.v] = 1; });
+        if (!nowe.length) uiAccNowe = false;
+        // Rozjazdy walut na kontach juz znanych (nowe pokazuje ich wlasna tabela).
+        const rozjazdy = accounts.filter(function (a){ return !noweSet[a.v]; })
+                                 .map(function (a){ return { a: a, g: fxGuess(a.v, a.txt) }; })
+                                 .filter(function (x){ return x.g.rozjazd; });
 
         let h = '';
         h += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;border-bottom:1px solid #eee;padding-bottom:8px">'
@@ -94949,6 +95690,57 @@
            // pudelkiem oznaczania, bo to sie sprawdza RAZEM z plikiem, zanim wejdzie
            // do ksiegowosci — a pasek stanu znika przy nastepnej operacji.
            + '<div id="exp-tickrap" style="display:none;margin-bottom:10px;padding:7px 9px;border:1px solid #99f6e4;background:#f0fdfa;border-radius:6px"></div>';
+
+        // Nowe konta z prologistics: sa juz na liscie „Konta” (zolte, 🆕); tu tylko waluta i „przyjmij”.
+        const wierszWaluty = function (a, g){
+            return '<tr style="border-top:1px solid #fef3c7">'
+                 +   '<td style="padding:2px 5px">' + esc(a.txt) + '</td>'
+                 +   '<td style="padding:2px 5px"><select class="exp-nw-cur" data-acc="' + esc(a.v) + '" style="font-size:11px">'
+                 +     '<option value=""' + (g.cur ? '' : ' selected') + '>— nie wiem —</option>'
+                 +     FX_CODES.map(function (c){ return '<option' + (g.cur === c ? ' selected' : '') + '>' + c + '</option>'; }).join('')
+                 +   '</select></td>'
+                 +   '<td style="padding:2px 5px;color:' + (g.cur ? '#888' : '#c00') + '">' + esc(g.src) + '</td>'
+                 + '</tr>';
+        };
+        if (rozjazdy.length){
+            h += '<div id="exp-rozjazd" style="margin-bottom:10px;padding:7px 9px;border:1px solid #fca5a5;background:#fef2f2;border-radius:6px">'
+               + '<div style="font-weight:700">⚠ Rozjazd waluty: ' + rozjazdy.length + ' '
+               +   plural(rozjazdy.length, 'konto', 'konta', 'kont') + '</div>'
+               + '<div style="font-size:11px;color:#555;margin:2px 0 5px">Lista HUB-a, ustawienie importu w prologistics i nazwa konta mówią co innego. '
+               +   'Wybierz walutę — zapamiętam ją; bez wyboru przewalutowanie tych kont nie ruszy. Błędne ustawienie importu warto poprawić w prologistics.</div>'
+               + '<div style="max-height:150px;overflow:auto;border:1px solid #fecaca;border-radius:5px;background:#fff">'
+               + '<table style="width:100%;border-collapse:collapse;font-size:11px">'
+               + rozjazdy.map(function (x){ return wierszWaluty(x.a, x.g); }).join('')
+               + '</table></div></div>';
+        }
+        if (nowe.length || znikniete.length){
+            const odKiedy = znane.wbud ? 'od listy kont wbudowanej w HUB-a (06.08.2026)'
+                                       : 'od ' + expWhen(Date.parse(znane.t) || 0);
+            h += '<div id="exp-nowe" style="margin-bottom:10px;padding:7px 9px;border:1px solid #fde68a;background:#fffbeb;border-radius:6px">';
+            if (nowe.length){
+                h += '<div style="font-weight:700">🆕 Nowe konta w prologistics: ' + nowe.length
+                   +   ' <span style="font-weight:400;color:#555">— ' + esc(odKiedy) + '</span></div>'
+                   + '<div style="font-size:11px;color:#555;margin:2px 0 5px">Są już na liście „Konta” niżej (żółte) — zaznacz tam te, które mają wejść do profilu. '
+                   +   'Sprawdź walutę: przy przewalutowaniu na CHF HUB bierze ją stąd (zmiana zapisuje się od razu).</div>'
+                   + '<div style="max-height:170px;overflow:auto;border:1px solid #fde68a;border-radius:5px;background:#fff">'
+                   + '<table style="width:100%;border-collapse:collapse;font-size:11px">'
+                   + '<tr style="color:#888"><td style="padding:2px 5px">konto</td><td style="padding:2px 5px">waluta</td><td style="padding:2px 5px">skąd</td></tr>';
+                nowe.forEach(function (a){ h += wierszWaluty(a, fxGuess(a.v, a.txt)); });
+                h += '</table></div>';
+            }
+            if (znikniete.length)
+                h += '<div style="font-size:11px;color:#92400e;margin-top:5px">Nie ma już w formularzu ' + znikniete.length + ' '
+                   +   plural(znikniete.length, 'konta', 'kont', 'kont') + ' z ostatniego przyjęcia: '
+                   +   esc(znikniete.slice(0, 12).map(function (a){ return a.txt; }).join(' · '))
+                   +   (znikniete.length > 12 ? ' …' : '') + '</div>';
+            h += '<div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+               +   '<button id="exp-nw-ok" style="padding:4px 11px;border:none;border-radius:6px;background:#b45309;color:#fff;font-weight:700;cursor:pointer;font-size:11px">✓ Przyjmij listę</button>'
+               +   '<span style="font-size:11px;color:#777">Po przyjęciu te konta przestają być oznaczane jako nowe; kolejne nowe wyjdą przy następnym odświeżeniu.</span>'
+               + '</div>'
+               + '<div style="font-size:10px;color:#999;margin-top:4px">Ustawienia importu: '
+               +   (fxUst().t ? 'pobrane ' + esc(expWhen(Date.parse(fxUst().t))) : 'jeszcze nie pobrane — „↻ z prologistics”') + '</div>'
+               + '</div>';
+        }
 
         h += '<div style="display:flex;gap:10px;align-items:flex-start">';
 
@@ -94978,14 +95770,24 @@
            + '</div>';
 
         h += '<div style="flex:1;min-width:0">'
-           +   '<div style="font-weight:700;margin-bottom:4px">Konta <span id="exp-acount" style="color:#888;font-weight:400">(' + (p.accounts || []).length + ')</span><span style="color:#888;font-weight:400"> — przelot po kolei</span></div>'
+           +   '<div style="font-weight:700;margin-bottom:4px;display:flex;align-items:center;gap:4px">'
+           +     '<span>Konta <span id="exp-acount" style="color:#888;font-weight:400">(' + (p.accounts || []).length + ')</span><span style="color:#888;font-weight:400"> — przelot po kolei</span></span>'
+           +     '<button id="exp-aref" title="Pobiera świeżą listę kont z prologistics (export.php) i oznacza konta, które doszły od ostatniego przyjęcia. Formularz wczytany '
+           +       esc(expWhen(EXP_DOC_T || Date.now())) + '." style="margin-left:auto;font-size:10px;font-weight:400;padding:2px 7px;border:1px solid #ccc;border-radius:5px;background:#f9fafb;cursor:pointer">↻ z prologistics</button>'
+           +   '</div>'
            +   '<input id="exp-aq" value="' + esc(uiAccQ) + '" placeholder="szukaj konta, np. B2B Intra-comm…" style="width:100%;font-size:11px;padding:3px 5px;border:1px solid #ddd;border-radius:5px;margin-bottom:4px">'
            +   '<div style="margin-bottom:4px"><button id="exp-aon" style="font-size:10px;padding:2px 7px;border:1px solid #ccc;border-radius:5px;background:#f9fafb;cursor:pointer">zaznacz wszystkie</button> '
-           +     '<button id="exp-aoff" style="font-size:10px;padding:2px 7px;border:1px solid #ccc;border-radius:5px;background:#f9fafb;cursor:pointer">odznacz wszystkie</button></div>'
+           +     '<button id="exp-aoff" style="font-size:10px;padding:2px 7px;border:1px solid #ccc;border-radius:5px;background:#f9fafb;cursor:pointer">odznacz wszystkie</button>'
+           +     (nowe.length ? ' <button id="exp-anowe" title="pokaż tylko nowe konta (jeszcze raz — wszystkie)" style="font-size:10px;padding:2px 7px;border:1px solid '
+           +       (uiAccNowe ? '#b45309' : '#fcd34d') + ';border-radius:5px;background:' + (uiAccNowe ? '#fde68a' : '#fffbeb') + ';cursor:pointer">🆕 tylko nowe (' + nowe.length + ')</button>' : '')
+           +   '</div>'
            +   '<div id="exp-alist" style="max-height:190px;overflow:auto;border:1px solid #eee;border-radius:6px;padding:4px">'
            +     accounts.map(function (a){
-                     return '<label data-txt="' + esc(a.txt.toLowerCase()) + '" style="display:block;font-size:11px;line-height:1.6">'
-                          + '<input type="checkbox" class="exp-a" value="' + esc(a.v) + '"' + (accSel[a.v] ? ' checked' : '') + '> ' + esc(a.txt) + '</label>';
+                     const nw = !!noweSet[a.v];
+                     return '<label data-txt="' + esc(a.txt.toLowerCase()) + '"' + (nw ? ' data-nowe="1"' : '')
+                          + ' style="display:block;font-size:11px;line-height:1.6' + (nw ? ';background:#fef9c3' : '') + '">'
+                          + '<input type="checkbox" class="exp-a" value="' + esc(a.v) + '"' + (accSel[a.v] ? ' checked' : '') + '> '
+                          + (nw ? '🆕 ' : '') + esc(a.txt) + '</label>';
                  }).join('')
            +   '</div>'
            + '</div>';
@@ -95049,6 +95851,62 @@
         });
         $('#exp-sq').oninput = function (){ uiSellerQ = this.value; expFilter(); };
         $('#exp-aq').oninput = function (){ uiAccQ = this.value; expFilter(); };
+
+        // ---- nowe konta z prologistics ----
+        const anowe = $('#exp-anowe');
+        if (anowe) anowe.onclick = function (){ uiAccNowe = !uiAccNowe; render(); };
+        $('#exp-aref').onclick = async function (){
+            if (running){ say('Trwa przelot — odśwież listę kont, gdy się skończy.', '#c47f00'); return; }
+            const b = this, przed = expAccounts().length;
+            b.disabled = true; b.textContent = '↻ pobieram…';
+            try { await expReloadDoc(); }
+            catch (e){
+                b.disabled = false; b.textContent = '↻ z prologistics';
+                say('Nie odświeżyłem listy kont: ' + ((e && e.message) || e), '#c00');
+                return;
+            }
+            // Waluty z ustawien importu — po liscie kont; ich blad nie psuje odswiezonej listy.
+            b.textContent = '↻ ustawienia importu…';
+            let ust = null, ustBlad = '';
+            try { ust = await fxUstPobierz(); } catch (e){ ustBlad = (e && e.message) || String(e); }
+            EXP_FX = null;                              // waluty mogly sie zmienic — kursy liczymy od nowa
+            const po = expAccounts().length, n = expNowe().length;
+            if (n) uiAccNowe = true;
+            render();
+            const rozj = expAccounts().filter(function (a){ return fxGuess(a.v, a.txt).rozjazd; }).length;
+            say('Lista kont z prologistics odświeżona: ' + po + ' ' + plural(po, 'konto', 'konta', 'kont')
+                + (po !== przed ? ' (było ' + przed + ')' : '')
+                + (n ? ' — nowych ' + n + ', oznaczone 🆕 (w liście pokazane tylko one).' : ' — nic nowego.')
+                + (ust ? ' Ustawienia importu: ' + ust.ile + ', waluta dla ' + Object.keys(ust.konta).length + ' kont'
+                         + (ust.bledy ? ' (błędów odczytu ' + ust.bledy + ')' : '') + '.'
+                       : ' Ustawień importu nie odświeżyłem: ' + ustBlad + '.')
+                + (rozj ? ' Rozjazd waluty: ' + rozj + ' — wybierz w czerwonej ramce.' : ''),
+                ust ? (rozj ? '#c47f00' : '#0a7a2f') : '#c47f00');
+        };
+        panel.querySelectorAll('.exp-nw-cur').forEach(function (s){
+            s.onchange = function (){
+                const acc = s.getAttribute('data-acc'), v = s.value;
+                // Waluta zgodna z ta, ktora HUB i tak by wzial (lista / ustawienie importu / nazwa), nie potrzebuje
+                // zapisu; inna — albo wybrana przy rozjezdzie czy „nie wiem” — idzie do recznych ustawien, tych
+                // samych, co poprawka w tabeli kursow.
+                const sam = fxGuessBez(acc, expAccLabel(acc)).cur;
+                fxFixSet(acc, (v && v !== sam) ? v : '');
+                EXP_FX = null;                          // kursy policzone na stara walute sa juz niewazne
+                render();
+                say('Waluta konta ' + expAccLabel(acc) + ': ' + (fxGuess(acc, expAccLabel(acc)).cur || 'nie wiem') + ' — zapisane.', '#0a7a2f');
+            };
+        });
+        const nwok = $('#exp-nw-ok');
+        if (nwok) nwok.onclick = function (){
+            const bezWal = expNowe().filter(function (a){ return !fxGuess(a.v, a.txt).cur; });
+            if (bezWal.length && !confirm(bezWal.length + ' ' + plural(bezWal.length, 'nowe konto nie ma', 'nowe konta nie mają', 'nowych kont nie ma')
+                    + ' waluty (np. ' + bezWal.slice(0, 3).map(function (a){ return a.txt; }).join('; ') + ').\n\n'
+                    + 'Przy przewalutowaniu HUB i tak o nią zapyta. Przyjąć listę mimo to?')) return;
+            expZnaneZapisz();
+            uiAccNowe = false;
+            render();
+            say('Przyjęte — lista ' + expAccounts().length + ' kont zapamiętana w tej przeglądarce.', '#0a7a2f');
+        };
 
         const bulk = function (cls, key, on){
             return function (){
@@ -95411,7 +96269,7 @@
             const k = g.cur ? t.kursy[g.cur] : null;
             return { acc: a, label: expAccLabel(a), cur: g.cur, src: g.src,
                      kurs: k ? k.kurs : 0, jedn: k ? k.jedn : 1,
-                     brak: !g.cur ? 'nie znam waluty tego konta'
+                     brak: !g.cur ? (g.rozjazd ? g.src + ' — wpisz walutę' : 'nie znam waluty tego konta')
                                   : (!k ? 'BAZG nie podał kursu dla ' + g.cur : '') };
         });
         return { mies: t.mies, kursy: t.kursy, poz: poz, ok: false, sig: fxSig(accs, r) };
@@ -95990,7 +96848,10 @@
             throw new Error('zły okres ' + z.od + ' … ' + z.do);
         await expLoadDoc();
         const konto = String(z.konto);
-        if (!expAccounts().some(function (a){ return a.v === konto; }))
+        const jestKonto = function (){ return expAccounts().some(function (a){ return a.v === konto; }); };
+        // Konto dodane w prologistics po wczytaniu formularza w tej karcie — jeszcze raz, swiezo, zanim powiemy „nie ma”.
+        if (!jestKonto()) await expReloadDoc();
+        if (!jestKonto())
             throw new Error('konta ' + konto + ' nie ma w formularzu Export payments');
         const p = seProfil(z);
         if (!expOptions('select[name="system"]').some(function (o){ return o.v === p.system; }))
@@ -98127,14 +98988,72 @@
     // Typy operacji: t — wplata, c — zwrot, w — wyplata na rachunek, bc — korekta
     // rozliczenia („Billing correction after ifpp calculation", bez Trans ID).
     const PU_TYP = { t: 'wpłata', c: 'zwrot', w: 'wypłata', bc: 'korekta rozliczenia' };
+    // Drugi uklad z panelu PayU: LISTA TRANSAKCJI (dodane 01.12.2026, plik
+    // transactions_2026-11-26-2026-11-26.csv): „ID transakcji;Opis;Sklep;Data utworzenia;
+    // Data zakończenia;Typ płatności;Kwota;Waluta;Status", UTF-8 bez BOM, CRLF, kwota z przecinkiem.
+    // Same zamowienia: bez salda, prowizji, wyplat i — co najwazniejsze — bez ZWROTOW. „ID transakcji"
+    // to ten sam 10-cyfrowy numer co Trans ID raportu operacji (ten sam zakres numeracji).
+    // Liczymy tylko zakonczone; reszta statusow idzie do „pominiete" z licznikiem.
+    const PU_TR_KOL = { trans: 'ID transakcji', opis: 'Opis', sklep: 'Sklep', utw: 'Data utworzenia',
+                        zak: 'Data zakończenia', rodzaj: 'Typ płatności', kwota: 'Kwota', wal: 'Waluta', status: 'Status' };
+    const PU_TR_ZAKONCZONA = { 'zakończona': 1, 'zakonczona': 1, 'completed': 1 };
+    // Okres z nazwy pliku: „…_2026-10-01_-_2026-10-31.csv" (raport operacji)
+    // albo „transactions_2026-11-26-2026-11-26.csv" (lista transakcji).
+    function puOkresZNazwy(nazwa){
+        const m = String(nazwa).match(/(\d{4}-\d{2}-\d{2})(?:_-_|_|-)(\d{4}-\d{2}-\d{2})/);
+        return m ? { od: m[1], doo: m[2] } : null;
+    }
+    function puCzytajTransakcje(w, nag, nazwa){
+        const k = {};
+        Object.keys(PU_TR_KOL).forEach(function (x){ k[x] = nag.indexOf(PU_TR_KOL[x].toLowerCase()); });
+        const brak = ['trans', 'kwota', 'status'].filter(function (x){ return k[x] < 0; })
+            .map(function (x){ return PU_TR_KOL[x]; });
+        if (k.zak < 0 && k.utw < 0) brak.push(PU_TR_KOL.zak);
+        if (brak.length) throw new Error(nazwa + ': lista transakcji PayU bez kolumn: ' + brak.join(', '));
+        const op = [], zle = [], pominiete = {};
+        for (let i = 1; i < w.length; i++){
+            const r = w[i];
+            const v = function (x){ return k[x] >= 0 ? String(r[k[x]] == null ? '' : r[k[x]]).trim() : ''; };
+            const st = v('status').toLowerCase();
+            if (!PU_TR_ZAKONCZONA[st]){ const s = st || '(bez statusu)'; pominiete[s] = (pominiete[s] || 0) + 1; continue; }
+            const kw = puGr(v('kwota'));
+            const kiedy = v('zak') || v('utw');
+            let m = kiedy.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?/), data = m ? m[1] : '';
+            if (!m){
+                m = kiedy.match(/^(\d{2})\.(\d{2})\.(\d{4})[ T](\d{2}:\d{2})(:\d{2})?/);
+                if (m){ data = m[3] + '-' + m[2] + '-' + m[1]; m = [m[0], data, m[4], m[5]]; }
+            }
+            if (!m || kw == null || isNaN(kw) || !kw || !/^\d{6,}$/.test(v('trans'))){ zle.push(i + 1); continue; }
+            op.push({ plik: nazwa, wiersz: i + 1, typ: kw > 0 ? 't' : 'c', data: data,
+                      chwila: data + ' ' + m[2] + (m[3] || ':00'),
+                      trans: v('trans'), kw: kw, saldo: null, prow: 0, wal: v('wal').toUpperCase(),
+                      opis: v('opis'), konto: '', order: '', mail: '', osoba: '', sklep: v('sklep'), pos: '',
+                      rodzaj: v('rodzaj'), bezZw: true });
+        }
+        if (!op.length) throw new Error(nazwa + ': lista transakcji nie ma ani jednej zakończonej transakcji'
+            + (Object.keys(pominiete).length ? (' (pominięte: ' + Object.keys(pominiete).map(function (s){
+                return s + ' ' + pominiete[s]; }).join(', ') + ')') : '')
+            + (zle.length ? (' (nieczytelnych wierszy: ' + zle.length + ')') : ''));
+        // Kwota ujemna w liscie transakcji nie wystapila w zadnym widzianym pliku. Gdyby przyszla,
+        // plik niesie zwroty — wtedy porownujemy go jak raport operacji, a nie „tylko wplaty".
+        const zwroty = op.some(function (o){ return o.typ === 'c'; });
+        if (zwroty) op.forEach(function (o){ o.bezZw = false; });
+        const okr = puOkresZNazwy(nazwa);
+        const daty = op.map(function (o){ return o.data; }).sort();
+        const sklep = (op.filter(function (o){ return o.sklep; })[0] || {}).sklep || nazwa;
+        return { nazwa: nazwa, sklep: sklep, op: op, zle: zle, przerwy: 0, format: 'transakcje',
+                 bezZwrotow: !zwroty, pominiete: pominiete,
+                 od: okr ? okr.od : daty[0], doo: okr ? okr.doo : daty[daty.length - 1], start: null, koniec: null };
+    }
     function puCzytaj(tekst, nazwa){
-        const w = slCsvPodziel(String(tekst == null ? '' : tekst).replace(/^﻿/, ''));
+        const w = slCsvPodziel(String(tekst == null ? '' : tekst).replace(/^\uFEFF/, ''));
         const nag = (w[0] || []).map(function (x){ return String(x).trim().toLowerCase(); });
+        if (nag.indexOf('typ operacji') < 0 && nag.indexOf('id transakcji') >= 0) return puCzytajTransakcje(w, nag, nazwa);
         const k = {};
         Object.keys(PU_KOL).forEach(function (x){ k[x] = nag.indexOf(PU_KOL[x].toLowerCase()); });
         const brak = PU_MUSI.filter(function (x){ return k[x] < 0; }).map(function (x){ return PU_KOL[x]; });
-        if (brak.length) throw new Error(nazwa + ': to nie wygląda na raport operacji PayU — brak kolumn: '
-                                       + brak.join(', '));
+        if (brak.length) throw new Error(nazwa + ': to nie wygląda ani na raport operacji PayU (brak kolumn: '
+                                       + brak.join(', ') + '), ani na listę transakcji (ID transakcji, Kwota, Status)');
         const op = [], zle = [];
         for (let i = 1; i < w.length; i++){
             const r = w[i];
@@ -98160,11 +99079,12 @@
             if (!pierwsza) pierwsza = o;
             ostatnia = o; prev = o.saldo;
         });
-        const m = String(nazwa).match(/(\d{4}-\d{2}-\d{2})_-_(\d{4}-\d{2}-\d{2})/);
+        const okr = puOkresZNazwy(nazwa);
         const daty = op.map(function (o){ return o.data; }).sort();
         const sklep = (op.filter(function (o){ return o.sklep; })[0] || {}).sklep || nazwa;
-        return { nazwa: nazwa, sklep: sklep, op: op, zle: zle, przerwy: przerwy,
-                 od: m ? m[1] : daty[0], doo: m ? m[2] : daty[daty.length - 1],
+        return { nazwa: nazwa, sklep: sklep, op: op, zle: zle, przerwy: przerwy, format: 'operacje',
+                 bezZwrotow: false, pominiete: {},
+                 od: okr ? okr.od : daty[0], doo: okr ? okr.doo : daty[daty.length - 1],
                  start: pierwsza ? pierwsza.saldo - pierwsza.kw - pierwsza.prow : null,
                  koniec: ostatnia ? ostatnia.saldo : null };
     }
@@ -98222,6 +99142,16 @@
         return !!kl && ((kl.ticket && w.ticket === kl.ticket) || (kl.auf && w.auf && w.auf.nr === kl.auf));
     }
     function puMs(c){ return Date.parse(String(c).replace(' ', 'T') + 'Z') || 0; }
+    function puWn(pl){ return pl.reduce(function (a, w){ return a + (w.gr > 0 ? w.gr : 0); }, 0); }
+    // Czy numer sie zgadza. Raport operacji: saldo numeru po obu stronach (wplaty minus zwroty).
+    // Lista transakcji („tylko wplaty") zwrotow nie zna, wiec wystarczy, ze wplata stoi w ksiedze:
+    // suma Wn rowna wplacie, albo saldo rowne wplacie (storno i ponowne zaksiegowanie tej samej wplaty).
+    // Zwrot w ksiedze nie jest wtedy ani bledem, ani zgoda — tego pliku nie da sie nim sprawdzic.
+    function puZgoda(pu, pl, tylkoWpl){
+        const p = puSuma(pu, 'kw');
+        if (!tylkoWpl) return p === puSuma(pl, 'gr');
+        return puWn(pl) === p || puSuma(pl, 'gr') === p;
+    }
 
     function puUzgodnij(pliki, ksiega, od, doo){
         const OD = od + ' 00:00:00', DO = doo + ' 23:59:59';
@@ -98254,14 +99184,24 @@
             else grupa(w.nr).plPoza.push(w);
         });
 
-        const zgodne = [], daty = [], dobrane = [];
+        const zgodne = [], daty = [], dobrane = [], bezPliku = [];
         let rozne = [];
+        // Czy wsrod plikow jest lista transakcji bez zwrotow. Numer, ktorego PayU w plikach nie ma,
+        // nie mowi, z jakiego sklepu jest — przy takiej liscie jego zwrot nie jest bledem.
+        const tylkoWplaty = pliki.some(function (f){ return f.bezZwrotow; });
+        let zeZwrotem = 0;
         G.forEach(function (g){
             if (!g.pu.length && !g.pl.length) return;
-            g.sPu = puSuma(g.pu, 'kw'); g.sPl = puSuma(g.pl, 'gr');
-            if (g.sPu === g.sPl){ zgodne.push(g); return; }
+            const puWsz = g.pu.concat(g.puPoza);
+            g.tylkoWpl = puWsz.length ? puWsz.every(function (o){ return o.bezZw; }) : tylkoWplaty;
+            g.sPu = puSuma(g.pu, 'kw');
+            g.sPl = g.tylkoWpl ? puWn(g.pl) : puSuma(g.pl, 'gr');
+            // Lista transakcji: sam zwrot albo storno bez wplaty w pliku — poza zasiegiem tego pliku.
+            if (g.tylkoWpl && !puWsz.length && puSuma(g.pl, 'gr') <= 0){ bezPliku.push(g); return; }
+            if (g.tylkoWpl && g.pl.some(function (w){ return w.gr < 0; })) zeZwrotem++;
+            if (puZgoda(g.pu, g.pl, g.tylkoWpl)){ zgodne.push(g); return; }
             // Rozjazd dat: obie strony zgadzaja sie, gdy doliczyc dni tuz poza okresem.
-            if (g.sPu + puSuma(g.puPoza, 'kw') === g.sPl + puSuma(g.plPoza, 'gr')){ daty.push(g); return; }
+            if (puZgoda(puWsz, g.pl.concat(g.plPoza), g.tylkoWpl)){ daty.push(g); return; }
             rozne.push(g);
         });
 
@@ -98308,7 +99248,13 @@
             return true;
         });
         rozne.sort(function (a, b){ return Math.abs(b.sPu - b.sPl) - Math.abs(a.sPu - a.sPl); });
-        const bezPary = bezNr.filter(function (w){ return !uzyte.has(w); });
+        // Przy liscie transakcji zwrot bez numeru tez nie ma czego szukac w pliku — do wiadomosci.
+        const bezNrZwroty = [];
+        const bezPary = bezNr.filter(function (w){
+            if (uzyte.has(w)) return false;
+            if (tylkoWplaty && w.gr < 0){ bezNrZwroty.push(w); return false; }
+            return true;
+        });
 
         // Podsumowanie okresu po obu stronach.
         const wOkresie = op.filter(function (o){ return wOkr(o.chwila); });
@@ -98320,6 +99266,7 @@
         const plOkr = ksiega.filter(function (w){ return wOkr(w.chwila); });
         return { od: od, doo: doo, pokrycieDo: pokrycieDo, pliki: pliki.slice(),
                  nNum: zgodne.length + daty.length + dobrane.length + rozne.length,
+                 tylkoWplaty: tylkoWplaty, zeZwrotem: zeZwrotem, bezPliku: bezPliku, bezNrZwroty: bezNrZwroty,
                  zgodne: zgodne, daty: daty, dobrane: dobrane, rozne: rozne, bezPary: bezPary, puBezNr: puBezNr,
                  typy: typy, prow: puSuma(wOkresie, 'prow'),
                  puNetto: wOkresie.filter(function (o){ return o.typ !== 'w' && o.trans; })
@@ -98350,6 +99297,8 @@
                      + '" target="_blank" style="color:#750000">ticket ' + salEsc(kl.ticket) + '</a>') : salEsc(o.opis)));
         }
         if (o.osoba) h += ' · ' + salEsc(o.osoba);
+        // Lista transakcji nie ma nazwiska — zostaje forma platnosci („BLIK", „Nest Bank").
+        else if (o.bezZw !== undefined && o.rodzaj) h += ' · ' + salEsc(o.rodzaj);
         if (szukaj && o.typ === 't' && o.mail)
             h += ' · <a href="/search.php?express&amp;what=email&amp;email=' + encodeURIComponent(o.mail)
                + '" target="_blank" style="color:#750000" title="Szukaj zamówienia po mailu z PayU">szukaj po mailu</a>';
@@ -98380,6 +99329,8 @@
         if (g.granica)
             L.push('<span style="color:#b45309">raporty PayU kończą się ' + salEsc(String(r.pokrycieDo || '').slice(0, 16))
                  + ' — PayU mógł to wykonać później; wgraj raport PayU za kolejne dni</span>');
+        if (g.tylkoWpl && g.pl.concat(g.plPoza).some(function (w){ return w.gr < 0; }))
+            L.push('<span style="color:#888">lista transakcji PayU nie ma zwrotów — porównana sama wpłata (Wn), zwrot w księdze niesprawdzony</span>');
         return L.join('<br>');
     }
     function puRender(r){
@@ -98393,10 +99344,18 @@
              + ' · numerów transakcji ' + r.nNum + ', saldo zgodne ' + r.zgodne.length
              + (r.daty.length ? (', zgodne po dniach obok okresu ' + r.daty.length) : '')
              + (r.dobrane.length ? (', dobrane bez numeru ' + r.dobrane.length) : '')
-             + '<br>PayU: wpłat ' + t.n + ' (' + puZl(t.gr) + '), zwrotów ' + c.n + ' (' + puZl(c.gr) + '), netto <b>' + puZl(r.puNetto) + '</b>'
-             + ' · księga ' + PU_KONTO + ': ' + r.plN + ' wierszy, Wn ' + puZl(r.plWn) + ', Ma ' + puZl(r.plMa)
-             + ', netto <b>' + puZl(r.plWn + r.plMa) + '</b>'
-             + (r.puNetto !== r.plWn + r.plMa ? (' · różnica <b>' + puZl(r.puNetto - r.plWn - r.plMa) + '</b>') : '')
+             + (r.tylkoWplaty
+                 // Przy liscie transakcji saldo netto obu stron nie ma sensu: Ma w ksiedze to zwroty,
+                 // ktorych plik nie zna. Pokazujemy wplaty i Wn, a zwroty jako niesprawdzone.
+                 ? ('<br>PayU: wpłat ' + t.n + ' (<b>' + puZl(t.gr) + '</b>)' + (c.n ? (', zwrotów ' + c.n + ' (' + puZl(c.gr) + ')') : '')
+                    + ' · księga ' + PU_KONTO + ': ' + r.plN + ' wierszy, Wn <b>' + puZl(r.plWn) + '</b>, Ma ' + puZl(r.plMa)
+                    + '<br><span style="color:#b45309">Lista transakcji PayU nie ma zwrotów — sprawdzam, czy każda wpłata stoi w księdze; '
+                    + 'zwrotów z księgi tym plikiem nie da się sprawdzić (pełne porównanie: raport operacji CSV)'
+                    + (r.zeZwrotem ? ('. Numerów ze zwrotem w księdze: ' + r.zeZwrotem) : '') + '.</span>')
+                 : ('<br>PayU: wpłat ' + t.n + ' (' + puZl(t.gr) + '), zwrotów ' + c.n + ' (' + puZl(c.gr) + '), netto <b>' + puZl(r.puNetto) + '</b>'
+                    + ' · księga ' + PU_KONTO + ': ' + r.plN + ' wierszy, Wn ' + puZl(r.plWn) + ', Ma ' + puZl(r.plMa)
+                    + ', netto <b>' + puZl(r.plWn + r.plMa) + '</b>'
+                    + (r.puNetto !== r.plWn + r.plMa ? (' · różnica <b>' + puZl(r.puNetto - r.plWn - r.plMa) + '</b>') : '')))
              + '</div></div>');
         if ((r.zleKsiega || []).length)
             H.push('<div style="color:#c00;font-size:11px;margin-bottom:6px">Nieczytelne wiersze Export payments (bez kwoty albo daty): '
@@ -98422,7 +99381,8 @@
                  + kom(puGrupaHtml(g, r)) + '</tr>';
         };
         tab('Saldo numeru się nie zgadza (' + r.rozne.length + ')', '#c00',
-            'Suma wpłat i zwrotów pod tym numerem transakcji w PayU jest inna niż na koncie ' + PU_KONTO + ' w tym samym okresie.',
+            'Suma wpłat i zwrotów pod tym numerem transakcji w PayU jest inna niż na koncie ' + PU_KONTO + ' w tym samym okresie.'
+            + (r.tylkoWplaty ? ' Przy liście transakcji porównuję samą wpłatę z Wn księgi (albo z saldem numeru, gdy wpłata była stornowana i zaksięgowana ponownie).' : ''),
             ['Trans ID', 'PayU', 'Księga', 'Różnica', 'Wiersze'], r.rozne.map(wierszGrupy));
         tab('Operacje PayU bez Trans ID (' + r.puBezNr.length + ')', '#c00', '', ['Plik / wiersz', 'Operacja'],
             r.puBezNr.map(function (o){ return '<tr style="border-top:1px solid #f1f5f9">'
@@ -98439,6 +99399,22 @@
         tab('Rozjazd dat — zgodne po doliczeniu dni obok okresu (' + r.daty.length + ')', '#64748b',
             'W PayU i w księdze ta sama kwota, ale jedna ze stron ma ją tuż przed albo tuż po okresie. Do wiadomości — w kolejnym miesiącu wyrówna się sama.',
             ['Trans ID', 'PayU w okresie', 'Księga w okresie', 'Różnica', 'Wiersze'], r.daty.map(wierszGrupy));
+        // Lista transakcji: zwroty i storna z ksiegi, ktorych plik nie moze potwierdzic. Zwiniete —
+        // to nie robota, tylko informacja, ile zostalo poza kontrola.
+        const zwr = (r.bezPliku || []), zwrBez = (r.bezNrZwroty || []);
+        if (zwr.length || zwrBez.length){
+            const suma = zwr.reduce(function (a, g){ return a + puSuma(g.pl, 'gr'); }, 0) + puSuma(zwrBez, 'gr');
+            H.push('<details style="margin-top:10px;font-size:11px"><summary style="cursor:pointer;color:#64748b;font-weight:700">'
+                 + 'Zwroty i storna w księdze — poza listą transakcji (' + (zwr.length + zwrBez.length) + ', razem ' + puZl(suma) + ')</summary>'
+                 + '<div style="color:#666;margin:3px 0">Lista transakcji PayU nie zawiera zwrotów, więc tych wierszy nie ma z czym porównać. '
+                 + 'Sprawdzisz je raportem operacji CSV z panelu PayU za ten sam okres.</div>'
+                 + '<table style="border-collapse:collapse;font-size:11px;width:100%">'
+                 + zwr.map(function (g){ return '<tr style="border-top:1px solid #f1f5f9">' + kom('<code>' + salEsc(g.nr) + '</code>')
+                       + kwo(puZl(puSuma(g.pl, 'gr'))) + kom(g.pl.map(puWHtml).join('<br>')) + '</tr>'; }).join('')
+                 + zwrBez.map(function (w){ return '<tr style="border-top:1px solid #f1f5f9">' + kom('<span style="color:#888">bez numeru</span>')
+                       + kwo(puZl(w.gr)) + kom(puWHtml(w)) + '</tr>'; }).join('')
+                 + '</table></details>');
+        }
 
         // Saldo PayU z samego raportu.
         const wypl = [];
@@ -98448,6 +99424,14 @@
             const inne = f.op.filter(function (o){ return !(o.typ in { t: 1, c: 1, w: 1 }); })
                 .reduce(function (a, o){ return a + o.kw; }, 0);
             const prow = puSuma(f.op, 'prow');
+            const pom = Object.keys(f.pominiete || {}).map(function (k){ return k + ' ' + f.pominiete[k]; }).join(', ');
+            // Lista transakcji salda nie niesie — sama suma zakonczonych wplat i to, co pominieto.
+            if (f.format === 'transakcje')
+                return '<tr style="border-top:1px solid #f1f5f9">' + kom(salEsc(f.sklep) + '<br><span style="color:#888">'
+                         + salEsc(f.od + ' – ' + f.doo) + ' · lista transakcji</span>')
+                     + kwo('—') + kwo(puZl(s('t'))) + kwo('—') + kwo(s('c') ? puZl(s('c')) : '—') + kwo('—') + kwo('—') + kwo('—')
+                     + kom('<span style="color:#888">bez salda i prowizji' + (pom ? ('; pominięte: ' + salEsc(pom)) : '') + '</span>'
+                         + (f.zle.length ? ('<br><span style="color:#c00">nieczytelne wiersze: ' + f.zle.length + '</span>') : '')) + '</tr>';
             f.op.filter(function (o){ return o.typ === 'w'; }).forEach(function (o){ wypl.push(o); });
             const zgoda = f.start != null && f.koniec != null && f.start + puSuma(f.op, 'kw') + prow === f.koniec;
             const ok = zgoda && !f.przerwy && !f.zle.length;
@@ -98460,9 +99444,12 @@
                             f.zle.length ? ('nieczytelne wiersze: ' + f.zle.length) : '',
                             !zgoda ? 'początek + ruch ≠ koniec' : ''].filter(Boolean).join(', ') + '</span>')) + '</tr>';
         });
-        tab('Saldo PayU z raportów (' + r.pliki.length + ')', '#333',
-            'Z całego pliku, bez względu na wybrany okres. Prowizje PayU potrąca z salda przy każdej wpłacie — na koncie '
-            + PU_KONTO + ' ich nie ma, tak samo jak wypłat na rachunek. „Inne" to korekty rozliczenia.',
+        const sameListy = r.pliki.every(function (f){ return f.format === 'transakcje'; });
+        tab((sameListy ? 'Pliki PayU (' : 'Saldo PayU z raportów (') + r.pliki.length + ')', '#333',
+            sameListy ? 'Lista transakcji nie niesie salda, prowizji ani wypłat — tu tylko suma zakończonych wpłat z całego pliku. '
+                      + 'Saldo PayU policzę z raportu operacji CSV.'
+            : ('Z całego pliku, bez względu na wybrany okres. Prowizje PayU potrąca z salda przy każdej wpłacie — na koncie '
+            + PU_KONTO + ' ich nie ma, tak samo jak wypłat na rachunek. „Inne" to korekty rozliczenia.'),
             ['Raport', 'Początek', 'Wpłaty', 'Prowizje', 'Zwroty', 'Wypłaty', 'Inne', 'Koniec', 'Kontrola'], wierSaldo);
         if (wypl.length)
             H.push('<details style="margin-top:6px;font-size:11px"><summary style="cursor:pointer;color:#555">Wypłaty PayU na rachunek ('
@@ -98508,6 +99495,8 @@
         r.bezPary.forEach(function (x){ zW('księga bez numeru, bez pary', null, x, ''); });
         grupy('dobrane bez numeru', r.dobrane);
         grupy('rozjazd dat', r.daty);
+        grupy('zwrot/storno poza listą transakcji', r.bezPliku || []);
+        (r.bezNrZwroty || []).forEach(function (x){ zW('zwrot bez numeru poza listą transakcji', null, x, ''); });
         w.push([]);
         w.push(['Okres', r.od + ' – ' + r.doo]);
         w.push(['Numerów transakcji', r.nNum]);
@@ -98531,8 +99520,12 @@
         el.innerHTML = PU_PLIKI.length ? PU_PLIKI.map(function (f){
             const n = {};
             f.op.forEach(function (o){ n[o.typ] = (n[o.typ] || 0) + 1; });
-            return '<div>📄 <b>' + salEsc(f.sklep) + '</b> · ' + salEsc(f.od + ' – ' + f.doo) + ' · '
+            const pom = Object.keys(f.pominiete || {}).map(function (k){ return k + ' ' + f.pominiete[k]; }).join(', ');
+            return '<div>📄 <b>' + salEsc(f.sklep) + '</b> · '
+                 + (f.format === 'transakcje' ? '<span style="color:#b45309">lista transakcji (bez zwrotów)</span> · ' : '')
+                 + salEsc(f.od + ' – ' + f.doo) + ' · '
                  + Object.keys(n).map(function (k){ return (PU_TYP[k] || k) + ' ' + n[k]; }).join(', ')
+                 + (pom ? (' · pominięte: ' + salEsc(pom)) : '')
                  + ' <span style="color:#aaa">(' + salEsc(f.nazwa) + ')</span>'
                  + (f.zle.length ? (' <span style="color:#c00">· nieczytelnych wierszy ' + f.zle.length + '</span>') : '')
                  + '</div>';
@@ -98638,7 +99631,9 @@
             + '<div style="color:#555;margin-bottom:8px;font-size:11px">Sprawdzam konto <b>' + PU_KONTO + '</b> (PayU Beliani PL). '
             + 'Wpłaty sklepu i raty (PayU Installments) księgują się na nim razem, więc wczytaj <b>oba raporty operacji CSV</b> '
             + 'z panelu PayU za ten sam okres. Łączę po <b>Trans ID</b>: suma wpłat i zwrotów pod numerem po obu stronach '
-            + '(zwrot w PayU i w prologistics niesie numer pierwotnej wpłaty, a nota bywa rozbita na kilka linii).</div>'
+            + '(zwrot w PayU i w prologistics niesie numer pierwotnej wpłaty, a nota bywa rozbita na kilka linii). '
+            + 'Przyjmę też <b>listę transakcji CSV</b> (ID transakcji, Data zakończenia, Kwota, Status) — ona nie ma zwrotów ani salda, '
+            + 'więc sprawdzam z nią tylko, czy każda zakończona wpłata stoi w księdze.</div>'
             + '<div id="pu-drop" style="border:1px dashed #DBD9D7;border-radius:8px;padding:8px 10px;margin-bottom:8px">'
             + '<input id="pu-plik" type="file" accept=".csv,text/csv" multiple style="font-size:11px"> '
             + '<button id="pu-czysc" style="padding:3px 10px;border:1px solid #ddd;background:#fff;border-radius:6px;cursor:pointer;font-size:11px">Wyczyść</button>'
@@ -129372,7 +130367,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = 'a6fb0f0 · 30.11.2026 11:22';
+    const HUB_BUDOWA = '691df6f · 01.12.2026 09:38';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -129953,15 +130948,19 @@
 
     // ---------- dziennik ----------
     var COD_LOG = [];
-    function log(){
-        var t = Array.prototype.slice.call(arguments).map(function (v){
+    function log(){ codLog(arguments, true); }
+    // Tylko log modułu na ekranie, bez HUB Log: stan mostu „Mailiani nie działa na tym komputerze” / „połączono”.
+    // Na komputerach bez Mailiani to zwykły stan, a szedł do HUB Log jednym wierszem przy każdym wczytaniu strony (30.11.2026).
+    function logTu(){ codLog(arguments, false); }
+    function codLog(args, doDziennika){
+        var t = Array.prototype.slice.call(args).map(function (v){
             if (v == null) return '—';
             if (typeof v === 'object'){ try { return JSON.stringify(v); } catch (e){ return String(v); } }
             return String(v);
         }).join(' ');
         COD_LOG.push(new Date().toTimeString().slice(0, 8) + '  ' + t);
         if (COD_LOG.length > 3000) COD_LOG.splice(0, 1000);
-        hubDz('COD', '', t);
+        if (doDziennika) hubDz('COD', '', t);
     }
 
     // ---------- liczby, tekst, CSV ----------
@@ -130285,12 +131284,30 @@
             var r = aoa[k] || [], nr = String(r[2] == null ? '' : r[2]).trim(), kw = liczba(r[4]);
             if (!nr && kw == null) continue;
             if (!nr){ wyn.sumy.push({ opis: 'wiersz sumy (' + (k + 1) + ')', kwota: kw }); continue; }
+            // Tekst zamiast numeru (01.12.2026, wiersz 19: „Fizetendő”, paczka 3432165837, Evelin Császár) nie blokuje już całego
+            // zestawienia: wiersz idzie do importu (NOT FOUND), a HUB szuka auftragu po kwocie i nazwisku z adresu (szukNf).
+            if (!/\d/.test(nr) && kw != null){
+                var sz = glsHuSzuk(r, nr);
+                wyn.uwagi.push('wiersz ' + (k + 1) + ': zamiast numeru auftragu „' + nr + '” (paczka ' + (sz.paczka || '?') + ', '
+                               + (sz.nazwa || 'bez nazwiska') + ', ' + tys(kw) + ') — po imporcie HUB poszuka auftragu po kwocie i nazwisku');
+                wyn.poz.push({ opis: opisBezNumeru(nr), auf: '', txn: '', kwota: kw, szuk: sz });
+                continue;
+            }
             if (!/^\d{6,9}$/.test(nr)){ wyn.bledy.push('wiersz ' + (k + 1) + ': „' + nr + '” nie wygląda na numer auftragu'); continue; }
             if (kw == null){ wyn.bledy.push('wiersz ' + (k + 1) + ': nie odczytałem kwoty'); continue; }
             wyn.poz.push({ opis: nr, auf: nr.length >= 7 ? nr : '', txn: '3', kwota: kw });
         }
         return koniec(wyn);
     }
+    // Dane do szukania auftragu dla wiersza bez numeru. „Levelezési cím” (kolumna G): „Evelin Császár HU-9422 HARKA Nap-hegy …”
+    // → nazwisko przed kodem kraju i pocztowym, miasto zaraz za nim; paczka GLS z kolumny B (prologistics jej zwykle nie zna).
+    function glsHuSzuk(r, ref){
+        var adr = txt(r[6]), m = adr.match(/^(.*?)\s+[A-Z]{2}-\d{4}\s+(\S+)/);
+        return { ref: txt(ref), paczka: txt(r[1]), nazwa: m ? txt(m[1]) : adr.split(' ').slice(0, 2).join(' '), miasto: m ? m[2] : '' };
+    }
+    // Opis takiego wiersza w pliku importu: same litery bez ogonków („FIZETENDO”). Bez cyfr — import nie wyciągnie z niego
+    // przypadkowego numeru auftragu; ASCII — parowanie wiersza paczki z plikiem (klucz) nie zależy od kodowania pliku.
+    function opisBezNumeru(ref){ return bezOg(ref).replace(/[^a-z]+/g, '').toUpperCase() || 'BEZNUMERU'; }
     function toHdt(r){
         return (r || []).slice(0, 11).map(function (c){ return String(c == null ? '' : c).trim().toUpperCase(); }).join('|')
             === COD_HDT_NAGL.join('|');
@@ -130610,8 +131627,10 @@
                 var t = Date.parse(String(x.updated || '').replace(' ', 'T'));
                 return i < 6 || (isFinite(t) && t >= gr);
             }).slice(0, 20);
-            var moje = {};
-            wyn.poz.forEach(function (p){ moje[klucz(p.opis) + '|' + r2(p.kwota).toFixed(2)] = 1; });
+            // Wiersze bez numeru auftragu („FIZETENDO”, GLS HU) nie są dowodem dubla — ten sam napis i kwota trafi się w innym
+            // zestawieniu. Liczymy tylko pozycje z numerem (i od nich próg).
+            var moje = {}, nNum = 0;
+            wyn.poz.forEach(function (p){ if (p.szuk) return; nNum++; moje[klucz(p.opis) + '|' + r2(p.kwota).toFixed(2)] = 1; });
             var trafy = [];
             for (var i = 0; i < bierz.length; i++){
                 var d = await paczka(bierz[i].file_id), n = 0, byl = {};
@@ -130622,9 +131641,9 @@
                 if (n) trafy.push({ id: bierz[i].file_id, nazwa: bierz[i].filename, n: n });
             }
             trafy.sort(function (a, c){ return c.n - a.n; });
-            var prog = Math.max(1, Math.ceil(wyn.n / 2));
+            var prog = Math.max(1, Math.ceil(nNum / 2));
             trafy.forEach(function (t, j){
-                if (j === 0 && t.n >= prog) b.push('już jest w prologistics: paczka ' + t.id + ' („' + t.nazwa + '”) ma ' + t.n + ' z ' + wyn.n + ' pozycji tego pliku');
+                if (j === 0 && t.n >= prog) b.push('już jest w prologistics: paczka ' + t.id + ' („' + t.nazwa + '”) ma ' + t.n + ' z ' + nNum + ' pozycji tego pliku');
                 else u.push('paczka ' + t.id + ' („' + t.nazwa + '”) ma ' + t.n + ' pozycji z tą samą kwotą i opisem');
             });
         } catch (e){
@@ -130640,7 +131659,7 @@
         // reszta: wiersze JUŻ zaksięgowane, które prologistics pokazuje jako CHECK — na auftragu została reszta (open_amount
         // wiersza po zapisie, np. „Ft -2.00”). To nie jest robota „do ręcznego” — zamyka ją codPoKsiegowaniu (8100 albo CS).
         // czeka: wiersze bez statusu — prologistics jeszcze dopasowuje paczkę (2372613: statusy 14 s po imporcie).
-        var out = { ok: [], check: [], nf: [], zaks: [], niezgodne: [], zlyZaks: [], nfAuf: [], nfTrack: [], doKs: [], bezPliku: [], inne: [], inna: [],
+        var out = { ok: [], check: [], nf: [], zaks: [], niezgodne: [], zlyZaks: [], nfAuf: [], nfTrack: [], nfSzuk: [], doKs: [], bezPliku: [], inne: [], inna: [],
                     reszta: [], czeka: [] };
         var zp = zlecenie(z.id) || z, zt = zp.track || {}, zpp = zp.przep || {};
         // Auftrag PEWNY: ten sam co w pliku albo wskazany przez HUB jednoznacznie (wyszukiwarka po numerze przesyłki,
@@ -130662,7 +131681,12 @@
             else if (zly) out.niezgodne.push(w);
             if (st === 'OK') out.ok.push(w);
             else if (st === 'CHECK'){ if (zaksiegowany(x)) out.reszta.push(w); else out.check.push(w); }
-            else if (st === 'NOT FOUND'){ out.nf.push(w); if (fp.auf && !a) out.nfAuf.push(w); else if (P.track && !a && !fp.auf) out.nfTrack.push(w); }
+            else if (st === 'NOT FOUND'){
+                out.nf.push(w);
+                if (fp.auf && !a) out.nfAuf.push(w);
+                else if (fp.szuk && !a && !fp.auf) out.nfSzuk.push(w);          // w pliku bez numeru auftragu (GLS HU „Fizetendő”)
+                else if (P.track && !a && !fp.auf) out.nfTrack.push(w);
+            }
             else { out.inne.push(w); if (!st) out.czeka.push(w); }
             if (st === 'OK' && !zaksiegowany(x) && !zly) out.doKs.push(w);
             // Inna kwota niż open amount przy pewnym auftragu (decyzja 26.11.2026): księgujemy całość (status → OK),
@@ -130763,6 +131787,54 @@
         zapiszZ(zz);
         log('paczka', z.impId, 'tracking_number: NOT FOUND', todo.length + ',', 'jednoznacznie', przep.length);
         if (przep.length) return await przepnij(z, d, przep, 'NOT FOUND — auftrag z wyszukiwarki (numer przesyłki)');
+        return d;
+    }
+    // Wiersz bez numeru auftragu w pliku (GLS HU 01.12.2026: „Fizetendő”; paczki GLS 3432165837 prologistics nie zna). Szukamy
+    // wśród OTWARTYCH auftragów w walucie przewoźnika z open amount w tolerancji (HUF ±5 — gotówka zaokrąglana do 5 Ft;
+    // 16294936 miał open 11 729 przy 11 730 z pliku) i bierzemy te, w których wierszu wyników są WSZYSTKIE słowa nazwiska z adresu.
+    // Kilka trafień — zawężamy miastem. Oddaje listę numerów auftragów (jedno = pewne).
+    async function szukajKwotaNazwisko(kw, waluta, sz){
+        var tol = waluta === 'HUF' ? 5 : 1;
+        var u = '/search.php?what=open_amount&open_amount_mode=open&open_amount_from=' + encodeURIComponent(String(r2(kw - tol)))
+              + '&open_amount_to=' + encodeURIComponent(String(r2(kw + tol))) + '&open_amount_currency=' + encodeURIComponent(waluta || '');
+        var res = await fetch(u, { credentials: 'same-origin' });
+        if (!res.ok) throw new Error('HTTP ' + res.status + ' przy wyszukiwaniu po kwocie');
+        var doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+        var slowa = String((sz && sz.nazwa) || '').split(' ').map(bezOg).filter(function (s){ return s.length >= 2; });
+        if (!slowa.length) return [];
+        var miasto = bezOg((sz && sz.miasto) || ''), traf = [], wMiescie = [];
+        doc.querySelectorAll('tr').forEach(function (tr){
+            if (tr.querySelector('table')) return;
+            var a = tr.querySelector('a[href*="auction.php?number="]');
+            if (!a || (a.getAttribute('href') || '').indexOf('shipping_auction.php') >= 0) return;
+            var mm = (a.getAttribute('href') || '').match(/number=(\d+)/), t = bezOg(tr.textContent);
+            if (!mm || !slowa.every(function (s){ return t.indexOf(s) >= 0; })) return;
+            if (traf.indexOf(mm[1]) < 0) traf.push(mm[1]);
+            if (miasto && t.indexOf(miasto) >= 0 && wMiescie.indexOf(mm[1]) < 0) wMiescie.push(mm[1]);
+        });
+        return traf.length > 1 && wMiescie.length ? wMiescie : traf;
+    }
+    // Jak trackNf: do 2 prób na wiersz (ślad z.szuk), jednoznaczne trafienie idzie przez przepnij (zapis auction_number/3
+    // i kontrola odczytem). Po przepięciu auftrag jest „pewny” (ślad przep), więc różnica 1 Ft idzie zwykłą drogą: księgowanie
+    // całości i końcówka na 8100. Zero albo kilka trafień — wiersz zostaje NOT FOUND, w mailu z tym, co wyszukiwarka pokazała.
+    async function szukNf(z, d){
+        var P = COD_PRZEW[z.przew] || {}, zz = zlecenie(z.id) || z;
+        zz.szuk = zz.szuk || {};
+        var a = analiza(z, d);
+        var todo = a.nfSzuk.filter(function (w){ var e = zz.szuk[String(w.x.id)]; return !e || (e.proby || 0) < 2; });
+        if (!todo.length) return d;
+        var przep = [];
+        for (var i = 0; i < todo.length; i++){
+            var w = todo[i], id = String(w.x.id), prev = zz.szuk[id] || {}, kw = liczba(w.x.amount);
+            var e = zz.szuk[id] = { proby: (prev.proby || 0) + 1, czas: czas(), nazwa: w.fp.szuk.nazwa || '', paczka: w.fp.szuk.paczka || '' };
+            try { e.nums = kw == null ? [] : await szukajKwotaNazwisko(kw, P.waluta, w.fp.szuk); }
+            catch (ex){ e.nums = []; e.blad = (ex && ex.message) || String(ex); }
+            if (e.nums.length === 1){ w.cel = e.nums[0]; w.celTxn = '3'; przep.push(w); }
+        }
+        zapiszZ(zz);
+        log('paczka', z.impId, 'bez numeru w pliku: NOT FOUND', todo.length + ',', 'jednoznacznie', przep.length,
+            todo.map(function (w){ var e = zz.szuk[String(w.x.id)]; return (e.nazwa || '?') + ' → ' + ((e.nums || []).join('/') || 'brak'); }).join(', '));
+        if (przep.length) return await przepnij(z, d, przep, 'NOT FOUND bez numeru w pliku — auftrag z wyszukiwarki (kwota + nazwisko)');
         return d;
     }
 
@@ -131077,7 +132149,7 @@
             var zid = 'c' + Date.now().toString(36) + k;
             var z = { id: zid, przew: n.wyn.przew, plik: n.plik, hash: n.wyn.hash, hashBank: n.wyn.hashBank, n: n.wyn.n, suma: n.wyn.suma,
                       data: n.data, bank: P.bank, booking: u.booking, naglowek: n.wyn.naglowek, mailiani: n.mailiani || '',
-                      poz: n.wyn.poz.map(function (p){ return { opis: p.opis, auf: p.auf || '', txn: p.txn || '', kwota: p.kwota, nazwa: p.nazwa || '', w: p.w || null, kolKw: p.kolKw }; }),
+                      poz: n.wyn.poz.map(function (p){ return { opis: p.opis, auf: p.auf || '', txn: p.txn || '', kwota: p.kwota, nazwa: p.nazwa || '', w: p.w || null, kolKw: p.kolKw, szuk: p.szuk || null }; }),
                       stan: 'wysylka', czas: czas(), impId: '' };
             var plik = plikImportu(z, u);
             z.nazwa = plik.nazwa;
@@ -131141,6 +132213,13 @@
                     z = zlecenie(id) || z;
                     a = analiza(z, d);
                 }
+            }
+            // Wiersze bez numeru auftragu w pliku (GLS HU „Fizetendő”): auftrag po kwocie i nazwisku.
+            if (a.nfSzuk.filter(function (w){ var e = (z.szuk || {})[String(w.x.id)]; return !e || (e.proby || 0) < 2; }).length){
+                S.zajete[id] = 'szukam auftragów po kwocie i nazwisku…'; rysuj();
+                d = await szukNf(z, d);
+                z = zlecenie(id) || z;
+                a = analiza(z, d);
             }
             S.anal[id] = a; S.d[id] = d;
             codKoncPotwierdz(id, d); z = zlecenie(id) || z;
@@ -131501,6 +132580,10 @@
                 d = await przepnij(z, d, a.niezgodne.filter(function (w){ var e = ((zlecenie(id) || {}).przep || {})[String(w.x.id)]; return !e || (e.proby || 0) < 2; }), 'auftrag inny niż w pliku (przed księgowaniem)');
                 z = zlecenie(id) || z; a = analiza(z, d);
             }
+            if (a.nfSzuk.length){
+                d = await szukNf(z, d);
+                z = zlecenie(id) || z; a = analiza(z, d);
+            }
             S.anal[id] = a; S.d[id] = d;
             var P = COD_PRZEW[z.przew] || {};
             if (!a.doKs.length && !a.inna.length){
@@ -131794,8 +132877,8 @@
             var t = Date.parse(String(x.updated || '').replace(' ', 'T'));
             return i < 6 || (isFinite(t) && t >= gr);
         }).slice(0, 20);
-        var moje = {};
-        wyn.poz.forEach(function (p){ moje[klucz(p.opis) + '|' + r2(p.kwota).toFixed(2)] = 1; });
+        var moje = {}, nNum = 0;                // wiersze bez numeru („FIZETENDO”) nie dowodzą, że plik już jest (jak w duble)
+        wyn.poz.forEach(function (p){ if (p.szuk) return; nNum++; moje[klucz(p.opis) + '|' + r2(p.kwota).toFixed(2)] = 1; });
         var naj = null;
         for (var k = 0; k < bierz.length; k++){
             var rows = await mostWiersze(bierz[k].file_id), n = 0, byl = {};
@@ -131805,8 +132888,8 @@
             });
             if (n && (!naj || n > naj.n)) naj = { id: String(bierz[k].file_id), nazwa: bierz[k].filename, n: n };
         }
-        var prog = Math.max(1, Math.ceil(wyn.n / 2));
-        if (naj && naj.n >= prog) return { paczka: naj.id, n: naj.n, z: wyn.n, opis: 'paczka ' + naj.id + ' („' + naj.nazwa + '”) ma ' + naj.n + ' z ' + wyn.n + ' pozycji' };
+        var prog = Math.max(1, Math.ceil(nNum / 2));
+        if (naj && nNum && naj.n >= prog) return { paczka: naj.id, n: naj.n, z: wyn.n, opis: 'paczka ' + naj.id + ' („' + naj.nazwa + '”) ma ' + naj.n + ' z ' + nNum + ' pozycji' };
         // Bez paczki importu, a auftragi z pliku już opłacone → zespół zaksięgował zestawienie inną drogą (DHL od 09.2026: wprost
         // na auftragach, konto 1093). Wtedy nie importujemy — drugi import zaksięgowałby te same wpłaty jeszcze raz.
         if (P.auf){
@@ -131895,7 +132978,7 @@
         var licz = { imp: 0, jest: 0, wpl: 0, auto: 0, lista: 0, ks: 0 };
         try {
             var j = await mostReq('GET', '/most/zlecenia' + (szybki ? '?tylko=zlecenia' : ''));
-            if (MOST.brak){ MOST.brak = false; log('Mailiani: połączono'); }
+            if (MOST.brak){ MOST.brak = false; logTu('Mailiani: połączono'); }
             // Most obsługuje inna karta prologistics — tu nic: ani importu, ani wpłat, ani dogrywki księgowania
             if (j.inna_karta){ MOST.blad = ''; MOST.auto = j.auto || null; MOST.czas = czas(); MOST.stan = 'zlecenia Mailiani obsługuje inna karta prologistics — ta czeka'; return; }
             if (!szybki && j.konfig) await mostKonfig(j.konfig);
@@ -132025,8 +133108,9 @@
         } catch (e){
             var t = (e && e.message) || String(e);
             if (e && e.brak){
-                // na komputerze bez Mailiani to normalny stan, nie błąd: bez czerwonego komunikatu i bez wpisów co 2 min
-                if (!MOST.brak) log('Mailiani:', t);
+                // na komputerze bez Mailiani to normalny stan, nie błąd: bez czerwonego komunikatu, bez wpisów co 2 min
+                // i bez HUB Log (tylko log modułu na ekranie)
+                if (!MOST.brak) logTu('Mailiani:', t);
                 MOST.brak = true; MOST.blad = ''; MOST.stan = '';
             } else {
                 if (t !== MOST.blad) log('✖ Mailiani:', t);
@@ -132145,7 +133229,12 @@
             poz('open', w, 'zaksięgowane, na auftragu zostało ' + tys(r) + ' ' + (P.waluta || '') + ' (ponad 2 EUR) — do sprawdzenia', { open: r });
         });
         a.nf.forEach(function (w){
-            poz('notfound', w, 'NOT FOUND — prologistics nie znalazł auftragu ' + ((w.fp && w.fp.auf) || txt(w.x.payment_descr)));
+            var sz = w.fp && w.fp.szuk, e = sz ? ((zlecenie(zid) || {}).szuk || {})[String(w.x.id)] : null;
+            if (sz) poz('notfound', w, 'w pliku zamiast numeru auftragu „' + (sz.ref || '?') + '” (paczka ' + (sz.paczka || '?') + ', ' + (sz.nazwa || 'bez nazwiska')
+                        + (sz.miasto ? ', ' + sz.miasto : '') + ') — wyszukiwarka po kwocie i nazwisku: '
+                        + (!e ? 'jeszcze nie szukano' : (e.blad ? ('błąd: ' + e.blad) : ((e.nums || []).length ? ('kilka auftragów: ' + e.nums.join(', ')) : 'nic')))
+                        + ' — przypisz ręcznie');
+            else poz('notfound', w, 'NOT FOUND — prologistics nie znalazł auftragu ' + ((w.fp && w.fp.auf) || txt(w.x.payment_descr)));
         });
         // Inna kwota przy pewnym auftragu: zaksięgowana i odbita na CS — bez maila. Mail tylko, gdy odbicie nie wyszło.
         var inn = (zlecenie(zid) || {}).inna || {};
