@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.35
+// @version      5.63.36
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -190,6 +190,16 @@
     //  * „kto" bierze z linku „Logout <imie nazwisko>" w prologistics (inne hosty — ostatnia znana osoba).
     // Odbiornik: „Apps Script — HUB Log i zmiany.js" (poza gitem). Klucz musi byc ten sam po obu stronach.
     const HUB_DZ_URL    = 'https://script.google.com/macros/s/AKfycbzu4ZwWf8QRPvmAZU_3Lv-gFrhnB60eZK5tJTllkyUUAPstHDuIcY5Is89vf-m5bQEf/exec';
+    // ===== Most do Mailiani (program na tym komputerze, 127.0.0.1:47811) =====
+    // Wspólny dla modułu COD (zestawienia przewoźników, od 26.11.2026) i Marketplace (KuantoKusta, od 01.12.2026).
+    // Ten sam klucz stoi w Mailiani (mailiani.py, KLUCZ_MOSTU_WBUD); Mailiani słucha tylko na 127.0.0.1 tego komputera.
+    // Klucz wklejony w panelu COD (GM „cod_mailiani”) ma pierwszeństwo — patrz hubMailianiKlucz.
+    const HUB_MAILIANI_URL = 'http://127.0.0.1:47811';
+    const HUB_MAILIANI_KLUCZ = 'NoycmFUcrjIlCmUwGb1SX0tW_m6SzLtR';
+    function hubMailianiKlucz(){
+        try { const o = JSON.parse(GM_getValue('cod_mailiani', '{}') || '{}'); if (o && o.klucz) return String(o.klucz); } catch (e){}
+        return HUB_MAILIANI_KLUCZ;
+    }
     // ===== Jeden klucz do wszystkich Apps Scriptow =====
     // Do 5.60.17 kazdy z siedmiu kluczy byl wpisany w tym pliku, a plik lezal na PUBLICZNYM
     // repozytorium GitHub (29.10.2026: 115 klonow z 52 roznych zrodel w 14 dni). Klucz w kodzie
@@ -47582,8 +47592,10 @@
         'Mirakl (XXXLutz) · XXXLutz CZ': { bank: '265', booking: '9', acct: '1465' },   // 265 „xxx Lutz CZ", CZK
         'Mirakl (XXXLutz) · XXXLutz RO': { bank: '266', booking: '9', acct: '1462' },   // 266 „xxx Lutz RO", RON
         'Mirakl (XXXLutz) · XXXLutz HU': { bank: '270', booking: '9', acct: '1466' },   // 270 „xxx LUTZ HU", HUF (sklep 7163)
-        // SK (sklep 7195, EUR): konto 1467 jest, ustawienia importu 27.11.2026 brak (lista 271 ustawien, ostatnie 274) — bank pusty.
-        'Mirakl (XXXLutz) · XXXLutz SK': { bank: '', booking: '9', acct: '1467' },
+        // SK (sklep 7195, EUR): import 275 „xxx Lutz SK" zalozony 02.12.2026 jako duplikat 264 SI (strona Bank settings,
+        // guzik Duplicate), poprawione tylko konto (1467) i sprzedawca (Beliani SK). Odczyt /api/bankSettings/index/275/:
+        // EUR, booking 9, data kol. 3 (%d/%m/%Y), numer/FF kol. 5, kwota kol. 15 — domyslny uklad MK_HDR, jak SI/CZ/RO.
+        'Mirakl (XXXLutz) · XXXLutz SK': { bank: '275', booking: '9', acct: '1467' },
         // Vente DK, SE, UK — klucze to nazwy z panelu (jak DE i CH wyzej). Ustawienia (odczyt 27.11.2026): 271 „Vente Unique DK" DKK,
         // konto 1457, sprzedawca Beliani DK; 268 „Vente unique SE" SEK (poprawione z EUR 27.11), 1456, Beliani SE; 256 „VENTE UNIQUE UK"
         // GBP, 1454, Beliani UK + Design_UK. Booking 9, numer kol. 5, kwota kol. 15. Bez seeda 26.11 paczka DK poszla na 256 (UK) z
@@ -47751,6 +47763,16 @@
                 ['bank', 'acct', 'booking'].forEach(function (f){ if (!st[f] && sd[f]){ st[f] = sd[f]; add++; } });
             });
             migMark('importy-lutz-vente-2711');
+        }
+        // XXXLutz SK mial w seedzie pusty import od 27.11 (ustawienia w prologistics nie bylo); 275 zalozone 02.12.2026.
+        // Klucz SK mogl juz powstac z pustym bankiem — dogrywamy wylacznie puste pola, wpis czlowieka zostaje.
+        if (!migDone('import-lutz-sk-0212')){
+            (function (){
+                const k = 'Mirakl (XXXLutz) · XXXLutz SK', st = d[k], sd = MK_SET_SEED[k];
+                if (st && sd && skas.indexOf(k) < 0)
+                    ['bank', 'acct', 'booking'].forEach(function (f){ if (!st[f] && sd[f]){ st[f] = sd[f]; add++; } });
+            })();
+            migMark('import-lutz-sk-0212');
         }
         if (add) setSave(d);
         return d;
@@ -49891,6 +49913,517 @@
         return { wysylka: wysylka, bezSklepu: bezSklepu };
     }
 
+    // ================= KUANTOKUSTA PT — wplata z arkusza, zamowienia z maila (01.12.2026) =================
+    // KuantoKusta placi na konto, ktorego prologistics NIE importuje (w importach bankowych HVB, PostFinance, EuPago i PayPal
+    // z 20.11–01.12.2026 nie ma ani jednej wplaty KK). Dlatego wplate wpisuje czlowiek do arkusza marketplace — „Kuanto Kusta
+    // PT", kwota, data wplywu — i wybiera w Booked „Zaksięguj" (nowy stan, Apps Script „Markety" 01.12.2026). Zestawienie
+    // czyta z poczty Mailiani: po kazdej wyplacie KK przysyla fakture prowizji z CSV zamowien (markety.py w Mailiani).
+    // Ta karta co kilka minut:
+    //  1) bierze od Mailiani zestawienia KK (most /most/kk, wlasna dzierzawa — ksieguje jedna karta naraz),
+    //  2) czyta z arkusza wiersze Booked „Zaksięguj" (todo z polem booked — odbiornik od 2026-12-01),
+    //  3) laczy wiersz z zestawieniem po kwocie co do grosza (kwota wyplaty = „Total pago à loja"), mail najwyzej
+    //     KK_OKNO_DNI od dnia wplywu; gdy jednego nie ma — para dwoch zestawien z ta suma (wyplata za dwie faktury),
+    //  4) kazde zamowienie: auftrag po numerze zamowienia KK (search.php ff_number, jak „Ksiegowanie w auftragu"),
+    //     platnosc BRUTTO zamowienia (VALOR ENCOMENDA) na konto 1269 z data wplywu — tak, jak dotad recznie Teresa
+    //     (16007750: 309,99 przy wyplacie 286,74; prowizja KK nie idzie na auftrag). Zamowienie, ktore ma juz platnosc
+    //     1269 na te kwote, jest zrobione (recznie albo wczesniejszym przebiegiem) — to jest zapora przed dublem.
+    //     Open ≠ kwota zamowienia, brak albo kilka auftragow, skasowany auftrag → do czlowieka,
+    //  5) wszystko zaksiegowane → Booked „Tak" + When booked; brak maila → notatka „czekam" (po KK_BRAK_MAILA_DNI dniach
+    //     „brak maila — sprawdz"); problem → Booked „Nie" z notatka: czlowiek poprawia i znowu wybiera „Zaksięguj",
+    //     zrobionych zamowien HUB drugi raz nie ksieguje.
+    // Wynik idzie tez do Mailiani (zestawienie „Zaksięgowane", rejestr) i do HUB Log (mkLog 'kk').
+    // Inny market z „Zaksięguj" dostaje jedna notatke, ze ten stan dziala na razie tylko dla KuantoKusta.
+    const KK_KONTO = '1269';
+    const KK_STAN = 'Zaksięguj';
+    const KK_ETYKIETA = /kuanto\s*k[ua]s?ta/i;
+    const KK_SLAD_KEY = 'mkt_kk_slad';          // { klucz wiersza: { zest:[kopie zestawien], zam:{nr:{f,num,nPrzed,kiedy}}, notka, done, t } }
+    const KK_ZAMEK = 'mkt_kk_zamek';
+    const KK_START_MS = 60000;                  // pierwszy przebieg minute po otwarciu karty
+    const KK_CO_MS = 5 * 60000;                 // most do Mailiani
+    const KK_ARKUSZ_CO_MS = 10 * 60000;         // arkusz — czesciej tylko, gdy przyszlo nowe zestawienie
+    const KK_OKNO_DNI = 10;
+    const KK_BRAK_MAILA_DNI = 7;
+    const MK_SH_WERSJA_KK = '2026-12-01';
+    let kkBiegnie = false, kkArkuszOstatnio = 0, kkStareZgloszone = '', kkMostStan = '';
+    const kkZnane = {};
+
+    function kkSladLoad(){ try { return JSON.parse(GM_getValue(KK_SLAD_KEY, '{}')) || {}; } catch (e){ return {}; } }
+    function kkSladSave(o){
+        // Przycinamy: wiersze zamkniete albo nieruszane od 120 dni.
+        const gr = Date.now() - 120 * 86400000;
+        Object.keys(o).forEach(function (k){ if (!o[k] || !(Number(o[k].t) > gr)) delete o[k]; });
+        try { GM_setValue(KK_SLAD_KEY, JSON.stringify(o)); } catch (e){}
+    }
+    function kkKlucz(w){ return String(w.tab) + '|' + String(w.row) + '|' + r2(w.kwota).toFixed(2) + '|' + String(w.data); }
+    function kkDni(a, b){ return Math.round((Date.parse(String(a) + 'T12:00:00') - Date.parse(String(b) + 'T12:00:00')) / 86400000); }
+    function kkCzyKK(w){ return KK_ETYKIETA.test(String(w.marketplace || '')) || String(w.konto || '').trim() === KK_KONTO; }
+    function kkZestKopia(z){
+        return { id: String(z.id), faktura: String(z.faktura || ''), floa: !!z.floa, kwota: r2(z.kwota), data_maila: String(z.data_maila || ''),
+                 poz: (z.poz || []).map(function (p){ return { zam: String(p.zam), brutto: r2(p.brutto) }; }) };
+    }
+    function kkFaktury(zz){ return (zz || []).map(function (z){ return z.faktura || '?'; }).join(' + '); }
+
+    // Most do Mailiani (GM_xmlhttpRequest; zwykly fetch strony do 127.0.0.1 Chrome blokuje). Numer karty z przedrostkiem
+    // „mkt-", zeby Mailiani nie pomylil tej karty z jej modulem COD (osobne dzierzawy).
+    function kkMost(metoda, sciezka, cialo){
+        return new Promise(function (ok, nie){
+            if (typeof GM_xmlhttpRequest === 'undefined'){ nie(new Error('brak GM_xmlhttpRequest')); return; }
+            GM_xmlhttpRequest({
+                method: metoda, url: HUB_MAILIANI_URL + sciezka, timeout: 20000,
+                headers: { 'X-Mailiani-Klucz': hubMailianiKlucz(), 'X-Mailiani-Karta': 'mkt-' + MK_KARTA,
+                           'Content-Type': 'application/json' },
+                data: cialo ? JSON.stringify(cialo) : undefined,
+                onload: function (r){
+                    let j = null; try { j = JSON.parse(r.responseText); } catch (e){}
+                    if (r.status === 403) return nie(new Error('Mailiani odrzucił klucz mostu'));
+                    if (r.status !== 200 || !j) return nie(new Error('Mailiani odpowiedział HTTP ' + r.status));
+                    ok(j);
+                },
+                onerror: function (){ nie(new Error('Mailiani nie odpowiada (nie działa na tym komputerze?)')); },
+                ontimeout: function (){ nie(new Error('Mailiani nie odpowiedział w 20 s')); }
+            });
+        });
+    }
+    async function kkArkusz(){
+        const cfg = shCfg();
+        if (!cfg.on || !cfg.url || !cfg.secret) throw new Error('arkusz nie jest ustawiony (' + shWhy(cfg) + ')');
+        const r = await shReq('POST', cfg.url, JSON.stringify({ secret: cfg.secret, action: 'todo', months: 2, booked: [KK_STAN] }));
+        if (!r || !Array.isArray(r.result)) throw new Error('arkusz odpowiedział bez listy: ' + JSON.stringify(r || null).slice(0, 160));
+        // Starszy odbiornik nie zna pola booked i oddaje wiersze „Nie" — nie wolno ich wziac za „Zaksięguj".
+        if (String((r && r.wersja) || '') < MK_SH_WERSJA_KK) return { stare: String((r && r.wersja) || 'bez wersji'), rows: [] };
+        return { rows: r.result.filter(function (x){ return String(x.booked || '') === KK_STAN; })
+                               .map(function (x){ return Object.assign({}, x, { data: shData(x.data) }); }) };
+    }
+    async function kkCzytaj(num){
+        let html = '';
+        try {
+            const res = await fetch('/auction.php?number=' + encodeURIComponent(num) + '&txnid=3', { credentials: 'same-origin' });
+            if (!res.ok) return { ok: false, err: 'HTTP ' + res.status + ' przy odczycie auftragu ' + num };
+            html = await res.text();
+        } catch (e){ return { ok: false, err: 'nie otwarto auftragu ' + num }; }
+        const d = new DOMParser().parseFromString(html, 'text/html');
+        const usun = auftUsuniety(d, html);
+        if (!d.querySelector('form#book'))
+            return { ok: false, deleted: usun, err: usun ? ('auftrag ' + num + ' jest SKASOWANY')
+                                                         : ('na stronie auftragu ' + num + ' nie ma formularza płatności (sesja wygasła?)') };
+        let plat = [];
+        try { plat = allePlatnosci(d); } catch (e){ plat = []; }
+        return { ok: true, deleted: usun, open: crOpen(d), nPay: d.querySelectorAll('a[href*="delpay="]').length, plat: plat };
+    }
+    function kkMaPlatnosc(rr, kwota){
+        return (rr.plat || []).some(function (x){
+            return String(x.konto || '').trim() === KK_KONTO && x.kwota != null && Math.abs(x.kwota - kwota) < 0.005;
+        });
+    }
+    // Wiersze arkusza ↔ zestawienia z maila. Zestawienie raz przypisane wierszowi zostaje przy nim (slad) — takze gdy
+    // Mailiani juz go nie oddaje (zaksiegowane), zeby wiersz dalo sie domknac.
+    function kkDopasuj(wiersze, zest, slad){
+        const zajete = {};
+        const teraz = {};
+        wiersze.forEach(function (w){ teraz[kkKlucz(w)] = 1; });
+        Object.keys(slad).forEach(function (k){
+            const s = slad[k];
+            if (!s || !(s.done || teraz[k])) return;            // porzucony slad (np. poprawiona kwota) nie trzyma zestawien
+            (s.zest || []).forEach(function (z){ zajete[z.id] = k; });
+        });
+        const out = [];
+        wiersze.slice().sort(function (a, b){ return String(a.data).localeCompare(String(b.data)) || (Number(a.row) - Number(b.row)); })
+            .forEach(function (w){
+                const k = kkKlucz(w), s = slad[k] || {};
+                if (s.zest && s.zest.length){ out.push({ w: w, k: k, zz: s.zest }); return; }
+                const odl = function (z){ return Math.abs(kkDni(z.data_maila, w.data)); };
+                const wolne = zest.filter(function (z){
+                    if (zajete[z.id]) return false;
+                    if (z.arkusz && z.arkusz.tab && (String(z.arkusz.tab) + '|' + String(z.arkusz.row)) !== (String(w.tab) + '|' + String(w.row))) return false;
+                    return !!w.data && odl(z) <= KK_OKNO_DNI;
+                });
+                let zz = null, niejasne = '';
+                const jedno = wolne.filter(function (z){ return eq(r2(z.kwota), r2(w.kwota)); })
+                                   .sort(function (a, b){ return odl(a) - odl(b); });
+                if (jedno.length) zz = [jedno[0]];
+                else {
+                    const pary = [];
+                    for (let i = 0; i < wolne.length; i++)
+                        for (let j = i + 1; j < wolne.length; j++)
+                            if (eq(r2(Number(wolne[i].kwota) + Number(wolne[j].kwota)), r2(w.kwota))) pary.push([wolne[i], wolne[j]]);
+                    if (pary.length === 1) zz = pary[0];
+                    else if (pary.length > 1) niejasne = 'kwota ' + f2(w.kwota) + ' to suma ' + pary.length + ' różnych par zestawień z maila — nie zgaduję';
+                }
+                if (zz){
+                    zz.forEach(function (z){ zajete[z.id] = k; });
+                    out.push({ w: w, k: k, zz: zz.map(kkZestKopia), nowe: true });
+                } else out.push({ w: w, k: k, zz: null, niejasne: niejasne });
+            });
+        return out;
+    }
+    // Ksiegowanie zamowien jednego wiersza. Zwraca { zrobione, juzBylo, problemy[], niepewne[] }.
+    async function kkKsiegujWiersz(x, slad){
+        const w = x.w, s = slad[x.k], data = w.data;
+        const wyn = { zrobione: 0, juzBylo: 0, problemy: [], niepewne: [], wszystkie: 0 };
+        const zapisz = function (){ s.t = Date.now(); kkSladSave(slad); };
+        for (let zi = 0; zi < x.zz.length; zi++){
+            const z = x.zz[zi];
+            for (let pi = 0; pi < z.poz.length; pi++){
+                const p = z.poz[pi];
+                wyn.wszystkie++;
+                const zs = s.zam[p.zam] || (s.zam[p.zam] = {});
+                if (zs.f === 'ok'){ wyn.juzBylo++; continue; }
+                if (mkPrzelotTrwa() || mkKsiegBieg || mkImpBieg){ wyn.niepewne.push('przerwane: ruszył import, księgowanie albo pobieranie'); return wyn; }
+                let num = zs.num || '';
+                if (!num){
+                    const f = await crFind(p.zam);
+                    // „pusto" = wyszukiwarka odpowiedziala bez trafien (wynik, nie awaria) — crFind daje wtedy tez err.
+                    if (f.pusto){ wyn.problemy.push(p.zam + ': w prologistics nie ma auftragu z tym numerem zamówienia (ff)'); continue; }
+                    if (f.err){ wyn.problemy.push(p.zam + ': ' + f.err); continue; }
+                    const zywe = f.nums.filter(function (n){ return !(f.skreslone || {})[n]; });
+                    const lista = zywe.length ? zywe : f.nums;
+                    if (!lista.length){ wyn.problemy.push(p.zam + ': w prologistics nie ma auftragu z tym numerem zamówienia (ff)'); continue; }
+                    if (lista.length > 1){ wyn.problemy.push(p.zam + ': kilka auftragów (' + lista.join(', ') + ') — zaksięguj ręcznie'); continue; }
+                    num = lista[0];
+                }
+                const rr = await kkCzytaj(num);
+                if (!rr.ok){ wyn.problemy.push(p.zam + ' → ' + num + ': ' + rr.err); continue; }
+                if (kkMaPlatnosc(rr, p.brutto)){
+                    s.zam[p.zam] = { f: 'ok', num: String(num), juz: zs.f !== 'wysl', kiedy: mkNfaTeraz() }; zapisz();
+                    if (zs.f === 'wysl'){ wyn.zrobione++; mkLog('kk', '✔ ' + p.zam + ' → ' + num + ': wcześniejszy zapis potwierdzony odczytem'); }
+                    else { wyn.juzBylo++; mkLog('kk', '· ' + p.zam + ' → ' + num + ': płatność ' + KK_KONTO + ' na ' + f2(p.brutto) + ' już jest — pomijam'); }
+                    continue;
+                }
+                if (zs.f === 'wysl' && !mkNfaMoznaRozstrzygnac({ kiedy: zs.kiedy })){
+                    wyn.niepewne.push(p.zam + ' → ' + num + ': zapis sprzed chwili jeszcze niewidoczny — sprawdzę po ' + mkNfaRozstrzygnijPo({ kiedy: zs.kiedy }));
+                    continue;
+                }
+                if (rr.deleted){ wyn.problemy.push(p.zam + ' → ' + num + ': auftrag jest SKASOWANY'); continue; }
+                if (rr.open == null){ wyn.problemy.push(p.zam + ' → ' + num + ': nie odczytałem open amount'); continue; }
+                if (Math.abs(rr.open - p.brutto) >= 0.005){
+                    wyn.problemy.push(p.zam + ' → ' + num + ': open ' + f2(rr.open) + ' ≠ kwota zamówienia ' + f2(p.brutto)); continue;
+                }
+                s.zam[p.zam] = { f: 'wysl', num: String(num), nPrzed: rr.nPay, kiedy: mkNfaTeraz() }; zapisz();
+                mkLog('kk', '▶ ' + p.zam + ' → auftrag ' + num + ': ' + f2(p.brutto) + ' · konto ' + KK_KONTO + ' · data ' + data
+                      + ' · ' + (z.faktura || '?'));
+                const r = await crBook(num, data, KK_KONTO, p.brutto,
+                                       'KuantoKusta ' + (z.faktura || '') + ', order ' + p.zam + ', payout ' + data);
+                if (!r.ok && (r.nieWyslane || r.odmowa)){
+                    delete s.zam[p.zam]; zapisz();
+                    wyn.problemy.push(p.zam + ' → ' + num + ': prologistics odrzucił zapis (' + (r.err || '?') + ')');
+                    mkLog('kk', '✖ ' + p.zam + ' → ' + num + ': zapis odrzucony (' + (r.err || '?') + ')');
+                    continue;
+                }
+                const po = await kkCzytaj(num);
+                if (po.ok && (po.nPay > rr.nPay || kkMaPlatnosc(po, p.brutto))){
+                    s.zam[p.zam] = { f: 'ok', num: String(num), kiedy: mkNfaTeraz() }; zapisz();
+                    wyn.zrobione++;
+                    mkLog('kk', '✔ ' + p.zam + ' → ' + num + ': płatności ' + rr.nPay + ' → ' + po.nPay + ', open ' + f2(po.open));
+                } else {
+                    wyn.niepewne.push(p.zam + ' → ' + num + ': ' + (r.ok ? 'wysłane, ale' : ('błąd wysyłki (' + (r.err || '?') + '),'))
+                                      + ' płatności jeszcze nie widać — NIE księguj ręcznie, HUB sprawdzi przy następnym przebiegu');
+                    mkLog('kk', '⚠ ' + p.zam + ' → ' + num + ': zapis bez potwierdzenia (' + (r.ok ? 'HTTP OK' : (r.err || '?')) + ')');
+                }
+            }
+        }
+        return wyn;
+    }
+    // Notatka HUB-a w Comments (sekcja KSIĘGOWANIE) — tylko gdy tresc sie zmienila, zeby nie pisac co przebieg.
+    async function kkNotka(w, s, tekst, booked){
+        if (s.notka === tekst && !booked) return;
+        const row = { tab: w.tab, row: w.row, problem: { rodzaj: 'ksiegowanie', tekst: tekst } };
+        if (booked) row.booked = booked;
+        await shTodoSet([row]);
+        s.notka = tekst;
+    }
+    async function kkMeldujMailiani(zz, cialo){
+        for (let i = 0; i < (zz || []).length; i++){
+            try { await kkMost('POST', '/most/kk/wynik', Object.assign({ id: zz[i].id }, cialo)); } catch (e){}
+        }
+    }
+    async function kkPrzebieg(){
+        if (!onProlo || kkBiegnie) return;
+        if (mkPrzelotTrwa() || mkKsiegBieg || mkImpBieg) return;
+        if (mkZamekInny(KK_ZAMEK)) return;
+        kkBiegnie = true;
+        let oddaj = null;
+        try {
+            let m;
+            try { m = await kkMost('GET', '/most/kk'); }
+            catch (e){ kkMostStan = String((e && e.message) || e); return; }      // bez Mailiani na tym komputerze — nic do roboty
+            if (!m || !m.ok || m.inna_karta){ kkMostStan = m && m.inna_karta ? 'KuantoKusta księguje inna karta' : 'Mailiani bez listy'; return; }
+            kkMostStan = 'ok';
+            const zest = (m.zestawienia || []).filter(function (z){ return z && z.id && z.kwota != null && Array.isArray(z.poz); });
+            let nowe = false;
+            zest.forEach(function (z){ if (!kkZnane[z.id]){ kkZnane[z.id] = 1; nowe = true; } });
+            const slad0 = kkSladLoad();
+            const otwarte = Object.keys(slad0).some(function (k){ return slad0[k] && !slad0[k].done && slad0[k].zest; });
+            if (!nowe && !otwarte && Date.now() - kkArkuszOstatnio < KK_ARKUSZ_CO_MS) return;
+            if (!nowe && Date.now() - kkArkuszOstatnio < 2 * 60000) return;
+            oddaj = mkZamekTrzymaj(KK_ZAMEK, 120000);
+            kkArkuszOstatnio = Date.now();
+            const ark = await kkArkusz();
+            if (ark.stare){
+                if (kkStareZgloszone !== ark.stare){
+                    kkStareZgloszone = ark.stare;
+                    mkLog('kk', '⚠ odbiornik arkusza (' + ark.stare + ') nie zna stanu „' + KK_STAN + '” — wdróż nową wersję Apps Scriptu (od '
+                          + MK_SH_WERSJA_KK + '); KuantoKusta czeka');
+                }
+                return;
+            }
+            const slad = kkSladLoad();
+            // Inne markety ze stanem „Zaksięguj" — jedna notatka, bez ruszania wiersza.
+            const inne = ark.rows.filter(function (w){ return !kkCzyKK(w); });
+            for (let i = 0; i < inne.length; i++){
+                const w = inne[i], k = kkKlucz(w), s = slad[k] || (slad[k] = { zest: null, zam: {}, t: Date.now() });
+                try { await kkNotka(w, s, '„' + KK_STAN + '” działa na razie tylko dla KuantoKusta — ten wiersz HUB pomija. '
+                                         + 'Wybierz „Nie”, a zaksięguj jak dotąd.'); s.t = Date.now(); } catch (e){}
+            }
+            const pary = kkDopasuj(ark.rows.filter(kkCzyKK), zest, slad);
+            for (let i = 0; i < pary.length; i++){
+                const x = pary[i], w = x.w;
+                const s = slad[x.k] || (slad[x.k] = { zest: null, zam: {}, t: Date.now() });
+                s.t = Date.now();
+                if (!w.data){
+                    await kkNotka(w, s, 'KuantoKusta: wiersz bez daty wpływu — uzupełnij kolumnę Data, wtedy zaksięguję.');
+                    continue;
+                }
+                if (!x.zz){
+                    const dni = kkDni(shDzisYmd(), w.data);
+                    const t = x.niejasne ? ('KuantoKusta: ' + x.niejasne + ' — zaksięguj ręcznie albo napisz, które to faktury.')
+                            : (dni > KK_BRAK_MAILA_DNI
+                               ? ('KuantoKusta: brak maila z zestawieniem na ' + f2(w.kwota) + ' EUR ponad ' + KK_BRAK_MAILA_DNI
+                                  + ' dni po wpływie — sprawdź skrzynkę invoices@ (folder „kuanto kusta”) i kwotę w arkuszu.')
+                               : ('KuantoKusta: czekam na zestawienie z maila na ' + f2(w.kwota) + ' EUR (faktura KK przychodzi '
+                                  + 'w dniu wypłaty albo do 3 dni po niej) — zaksięguję sam, gdy przyjdzie.'));
+                    await kkNotka(w, s, t);
+                    continue;
+                }
+                if (x.nowe){
+                    s.zest = x.zz;
+                    mkLog('kk', 'wiersz ' + w.tab + ' w. ' + w.row + ' (' + w.data + ', ' + f2(w.kwota) + ' EUR) ↔ ' + kkFaktury(x.zz)
+                          + ' · zamówień ' + x.zz.reduce(function (a, z){ return a + z.poz.length; }, 0));
+                    await kkMeldujMailiani(x.zz, { opis: 'arkusz ' + w.tab + ' w. ' + w.row + ' — księguję', arkusz: { tab: w.tab, row: w.row, data: w.data } });
+                }
+                kkSladSave(slad);
+                const wyn = await kkKsiegujWiersz(x, slad);
+                const ile = wyn.zrobione + wyn.juzBylo;
+                if (!wyn.problemy.length && !wyn.niepewne.length && ile === wyn.wszystkie){
+                    const brutto = r2(x.zz.reduce(function (a, z){ return a + z.poz.reduce(function (b, p){ return b + p.brutto; }, 0); }, 0));
+                    const opis = '✔ zaksięgowane: ' + wyn.wszystkie + ' zamówień, brutto ' + f2(brutto) + ' EUR na konto ' + KK_KONTO
+                               + (wyn.juzBylo ? (' (' + wyn.juzBylo + ' było już wcześniej)') : '') + ' — arkusz ' + w.tab + ' w. ' + w.row;
+                    await shTodoSet([{ tab: w.tab, row: w.row, booked: 'Tak', zaksiegowano: shDzisYmd(), problemUsun: 'ksiegowanie',
+                                       comments: 'KK ' + kkFaktury(x.zz) }]);
+                    s.done = true; s.notka = ''; s.t = Date.now(); kkSladSave(slad);
+                    mkLog('kk', opis);
+                    await kkMeldujMailiani(x.zz, { opis: opis, zaksiegowane: true, arkusz: { tab: w.tab, row: w.row, data: w.data } });
+                } else if (wyn.problemy.length){
+                    const t = 'KuantoKusta ' + kkFaktury(x.zz) + ': zaksięgowane ' + ile + ' z ' + wyn.wszystkie + '. Do poprawy: '
+                            + wyn.problemy.join(' · ') + (wyn.niepewne.length ? (' · niepewne: ' + wyn.niepewne.join(' · ')) : '')
+                            + '. Po poprawce wybierz znowu „' + KK_STAN + '” — zrobionych zamówień nie zaksięguję drugi raz.';
+                    await kkNotka(w, s, t, 'Nie');
+                    kkSladSave(slad);
+                    mkLog('kk', '✖ ' + w.tab + ' w. ' + w.row + ': ' + wyn.problemy.join(' · '));
+                    await kkMeldujMailiani(x.zz, { opis: 'do poprawy: ' + wyn.problemy.join(' · ').slice(0, 240), problem: true,
+                                                   arkusz: { tab: w.tab, row: w.row, data: w.data } });
+                } else {
+                    await kkNotka(w, s, 'KuantoKusta ' + kkFaktury(x.zz) + ': zaksięgowane ' + ile + ' z ' + wyn.wszystkie
+                                        + '; reszta w toku — ' + wyn.niepewne.join(' · '));
+                    kkSladSave(slad);
+                }
+            }
+            kkSladSave(slad);
+        } catch (e){
+            mkLog('kk', '✖ KuantoKusta: ' + ((e && e.message) || e));
+        } finally {
+            if (oddaj) oddaj();
+            kkBiegnie = false;
+        }
+    }
+    // ================= OBI CH z maila (01.12.2026) =================
+    // Wplata OBI CH zaklada zlecenie z wyciagu PostFinance (Bank Import → ten modul), awizo do niego trzeba bylo dotad sciagnac
+    // z poczty i wgrac recznie, a przy kazdym zwrocie wpisac numer fulfilmentu „z poczty". Mailiani czyta oba rodzaje maili OBI:
+    //  * „OBI_AVIS dd.mm.rrrr" — PDF awiza; ta karta doczepia go do zlecenia TA SAMA DROGA co reczne „📎 Dodaj pliki"
+    //    (pole #mk-any): te same trzy kontrole sum, numer przelewu, sporne pozycje — nic nie jest omijane,
+    //  * „Elektronischer Ausgangsbeleg OBI" — PDF zwrotu („Rechnung aus Warenretoure": korekta 15… + Referenz = numer
+    //    fulfilmentu); numer trafia do tej samej pamieci, co wpisany recznie (OBI_FF_KEY), i zlecenia z ta korekta sie
+    //    przeliczaja (obiChZwrotyRef). Numeru wpisanego recznie INNEGO niz w mailu nie nadpisujemy — tylko melduje rozjazd.
+    // Import i ksiegowanie paczki oraz zwroty do ticketow zostaja jak dotad (guziki modulu).
+    let obiBiegnie = false;
+    const obiProby = {};              // id awiza w Mailiani → kiedy ostatnio probowalismy doczepic (najwyzej co 30 min)
+    const obiImpSpr = {};             // id awiza w Mailiani → kiedy ostatnio szukalismy go w paczkach importu (co 30 min)
+    const obiFfZgl = {};              // „nr|ff" rozjazdu numeru fulfilmentu juz zgloszone w tej karcie — raz, nie co 5 minut
+    // CZY TO AWIZO JEST JUZ W IMPORCIE (pytanie uzytkownika 01.12.2026: „a to sprawdza, czy juz nie jest zaksiegowane w imporcie?").
+    // Do tej pory HUB patrzyl tylko na WLASNA liste zlecen — awizo 20.11 i 27.11, ktorych zlecen juz w HUB-ie nie bylo, dostaly
+    // „czeka na wpłatę", choc paczki 2361208 i 2390820 (ustawienie 204) staly zaimportowane i zaksiegowane w calosci. Szukamy
+    // po NUMERACH FAKTUR z awiza (opis wiersza paczki = numer faktury, sprawdzone na zywo) w ostatnich paczkach ustawienia OBI CH:
+    // paczki maja import_datetime_from = 1970-01-01, wiec okna dat nie da sie uzyc — bierzemy 12 najnowszych (tygodniowe wplaty,
+    // ok. 3 miesiace), najpierw te z kwota przelewu w nazwie pliku. Polowa faktur awiza w jednej paczce = to awizo jest w imporcie.
+    async function obiAwizoFaktury(a){
+        try {
+            const bin = atob(String(a.pdf_b64 || ''));
+            const u8 = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+            const o = obiChParse(String(await c24PdfTekst(u8)).split(/\r?\n/));
+            if (!o || o.err) return null;
+            const nry = {};
+            let n = 0;
+            (o.doImportu || []).forEach(function (p){ const k = String(p.nr || '').trim(); if (k && !nry[k]){ nry[k] = 1; n++; } });
+            return n ? { nry: nry, n: n } : null;
+        } catch (e){ return null; }
+    }
+    async function obiWImporcie(a, f){
+        if (!f) return null;
+        const c = setLoad()[setKey('OBI CH', 'OBI CH')] || {};
+        const bank = String(c.bank || '204');
+        const L = await impListaBanku(bank);
+        const kw = r2(a.kwota).toFixed(2);
+        const zKwota = function (p){ return String((p && p.filename) || '').indexOf(kw) >= 0 ? 1 : 0; };
+        const lista = L.lista.slice(0, 12).sort(function (x, y){ return zKwota(y) - zKwota(x); });
+        for (let i = 0; i < lista.length; i++){
+            const p = lista[i];
+            const rows = (await impRows(p.file_id)).rows;
+            const traf = rows.filter(function (x){ return f.nry[String((x && x.payment_descr) || '').trim()]; });
+            if (traf.length >= Math.max(1, Math.ceil(f.n / 2)))
+                return { paczka: String(p.file_id), plik: String(p.filename || ''), trafien: traf.length, z: f.n,
+                         zaks: traf.filter(mkKsWierszZaks).length, bank: bank };
+        }
+        return null;
+    }
+    function obiStatusTekst(){
+        const e = document.getElementById('mk-status');
+        return e ? String(e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240) : '';
+    }
+    async function obiDoczepPdf(a){
+        const inp = document.getElementById('mk-any');
+        if (!inp || typeof inp.onchange !== 'function') return 'w tej karcie nie ma pola „📎 Dodaj pliki” modułu Marketplace';
+        let u8;
+        try {
+            const bin = atob(String(a.pdf_b64 || ''));
+            u8 = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        } catch (e){ return 'PDF z Mailiani jest uszkodzony'; }
+        const dt = new DataTransfer();
+        dt.items.add(new File([u8], String(a.plik || ('OBI_AVIS ' + a.beleg + '.PDF')), { type: 'application/pdf' }));
+        inp.files = dt.files;
+        await inp.onchange.call(inp);
+        return '';
+    }
+    async function obiPrzebieg(){
+        if (!onProlo || obiBiegnie) return;
+        if (MK_PULLING || mkPrzelotTrwa() || mkKsiegBieg || mkImpBieg) return;
+        obiBiegnie = true;
+        try {
+            let m;
+            try { m = await kkMost('GET', '/most/obi'); } catch (e){ return; }      // bez Mailiani — nic do roboty
+            if (!m || !m.ok || m.inna_karta) return;
+            // 1) numery fulfilmentu zwrotow z dokumentow OBI
+            const ffy = (m.ff || []).filter(function (x){ return x && x.nr && x.ff; });
+            if (ffy.length){
+                const mapa = obiFfLoad(), nowe = [], rozjazd = [];
+                ffy.forEach(function (x){
+                    const nr = String(x.nr), ff = String(x.ff).replace(/\s+/g, '');
+                    if (obiChZlyFf(ff)) { rozjazd.push(nr + ': „' + ff + '” to nie numer fulfilmentu'); return; }
+                    const byl = String(mapa[nr] || '').trim();
+                    if (byl === ff) return;
+                    if (byl){ rozjazd.push(nr + ': w HUB-ie wpisany ręcznie ' + byl + ', w mailu OBI ' + ff + ' — zostawiam wpisany'); return; }
+                    mapa[nr] = ff; nowe.push(nr);
+                });
+                if (nowe.length){
+                    obiFfSave(mapa);
+                    const jobs = jobsLoad();
+                    let ile = 0;
+                    Object.keys(jobs).forEach(function (k){
+                        const jj = jobs[k];
+                        if (!jj || jj.kind !== 'obich' || !jj.data || !jj.data.obich) return;
+                        if (!(jj.data.obich.zwroty || []).some(function (z){ return nowe.indexOf(String(z.nr)) >= 0; })) return;
+                        obiChZwrotyRef(jj); ile++;
+                    });
+                    if (ile){ jobsSave(jobs); try { render(); renderRef(); } catch (e){} }
+                    mkLog('obich', 'numery fulfilmentu z maila OBI (Mailiani): '
+                          + nowe.map(function (nr){ return nr + ' → ' + mapa[nr]; }).join(', ')
+                          + (ile ? (' · przeliczone zlecenia: ' + ile) : ''));
+                }
+                const rozjazdNowy = rozjazd.filter(function (t){ return !obiFfZgl[t]; });
+                rozjazdNowy.forEach(function (t){ obiFfZgl[t] = 1; });
+                if (rozjazdNowy.length) mkLog('obich', '⚠ numery fulfilmentu z maila OBI: ' + rozjazdNowy.join(' · '));
+                for (let i = 0; i < ffy.length; i++){
+                    const x = ffy[i], nr = String(x.nr);
+                    const r = rozjazd.filter(function (t){ return t.indexOf(nr + ':') === 0; })[0];
+                    if (r && rozjazdNowy.indexOf(r) < 0) continue;       // ten rozjazd Mailiani juz zna
+                    try {
+                        await kkMost('POST', '/most/obi/wynik', r ? { id: x.id, opis: r, problem: true }
+                                                                 : { id: x.id, opis: 'numer fulfilmentu ' + x.ff + ' w HUB-ie — zwrot ' + nr + ' znajdzie auftrag', gotowe: true });
+                    } catch (e){}
+                }
+            }
+            // 2) awiza do doczepienia
+            const aw = (m.awiza || []).filter(function (a){ return a && a.id && a.pdf_b64; });
+            for (let i = 0; i < aw.length; i++){
+                const a = aw[i];
+                if (MK_PULLING || mkPrzelotTrwa() || mkKsiegBieg || mkImpBieg) break;
+                const jobs = jobsLoad();
+                const czek = Object.keys(jobs).filter(function (k){ return jobs[k] && jobs[k].kind === 'obich'; });
+                let hit = czek.filter(function (k){ return a.beleg && String(jobs[k].ref || '').indexOf(String(a.beleg)) >= 0; });
+                if (!hit.length) hit = czek.filter(function (k){ return !jobs[k].data && jobs[k].status !== 'done' && eq(r2(jobs[k].amount), r2(a.kwota)); });
+                let opis = '', gotowe = false, problem = false;
+                const j0 = hit.length === 1 ? jobs[hit[0]] : null;
+                const juzDoczepione = !!(j0 && j0.data && j0.data.obich && String(j0.data.obich.beleg) === String(a.beleg));
+                // Najpierw paczki importu — chyba ze zlecenie HUB-a samo mowi, ze jest zaimportowane albo ma juz to awizo.
+                let imp = null;
+                if (!juzDoczepione && !(j0 && j0.status === 'done')){
+                    if (obiImpSpr[a.id] && Date.now() - obiImpSpr[a.id] < 30 * 60000 && !j0) continue;
+                    obiImpSpr[a.id] = Date.now();
+                    try { imp = await obiWImporcie(a, await obiAwizoFaktury(a)); }
+                    catch (e){ mkLog('obich', '⚠ awizo ' + a.beleg + ': nie sprawdziłem paczek importu (' + ((e && e.message) || e) + ')'); }
+                }
+                if (imp){
+                    gotowe = true;
+                    opis = 'już w imporcie — paczka ' + imp.paczka + ' („' + imp.plik.slice(0, 60) + '”, ustawienie ' + imp.bank + '): faktur '
+                         + imp.trafien + ' z ' + imp.z + ', zaksięgowane ' + imp.zaks
+                         + (j0 && j0.status !== 'done' ? (' · zlecenie OBI CH ' + f2(j0.amount) + ' w HUB-ie to pewnie powtórzony wyciąg — awiza NIE doczepiam') : '');
+                    if (j0 && j0.status !== 'done') problem = true;
+                    mkLog('obich', (problem ? '⚠ ' : '') + 'awizo ' + a.beleg + ' z maila: ' + opis);
+                }
+                else if (!hit.length)
+                    opis = 'czeka na wpłatę ' + f2(a.kwota) + ' CHF (' + (a.data || '?') + ') — zlecenie OBI CH powstaje z wyciągu PostFinance w Bank Imporcie'
+                         + ' (w ostatnich paczkach importu tego awiza nie ma)';
+                else if (hit.length > 1){ opis = 'przelew ' + a.beleg + ' pasuje do ' + hit.length + ' zleceń OBI CH — doczep awizo ręcznie'; problem = true; }
+                else {
+                    const j = j0;
+                    if (juzDoczepione){ opis = 'awizo było już doczepione (ręcznie) do zlecenia OBI CH ' + f2(j.amount); gotowe = true; }
+                    else if (j.status === 'done'){ opis = 'zlecenie OBI CH ' + f2(j.amount) + ' jest już zaimportowane — awiza nie podmieniam'; gotowe = true; }
+                    else if (obiProby[a.id] && Date.now() - obiProby[a.id] < 30 * 60000) continue;
+                    else {
+                        obiProby[a.id] = Date.now();
+                        const blad = await obiDoczepPdf(a);
+                        const j2 = jobsLoad()[hit[0]];
+                        const o2 = j2 && j2.data && j2.data.obich;
+                        if (!blad && o2 && String(o2.beleg) === String(a.beleg)){
+                            gotowe = true;
+                            opis = '✔ doczepione do zlecenia OBI CH ' + f2(j2.amount) + ' CHF — '
+                                 + (j2.status === 'ready' ? 'gotowe do importu' : ('stan: ' + j2.status))
+                                 + ((o2.zwroty || []).length ? (' · zwrotów ' + o2.zwroty.length) : '');
+                            mkLog('obich', 'awizo ' + a.beleg + ' z maila (Mailiani) doczepione do zlecenia ' + f2(j2.amount) + ' CHF');
+                        } else {
+                            problem = true;
+                            opis = 'nie doczepiłem: ' + (blad || obiStatusTekst() || 'HUB nie przyjął awiza');
+                            mkLog('obich', '⚠ awizo ' + a.beleg + ' z maila — ' + opis);
+                        }
+                    }
+                }
+                try { await kkMost('POST', '/most/obi/wynik', { id: a.id, opis: opis, gotowe: gotowe, problem: problem }); } catch (e){}
+            }
+        } catch (e){
+            mkLog('obich', '✖ OBI CH z maila: ' + ((e && e.message) || e));
+        } finally {
+            obiBiegnie = false;
+        }
+    }
+    async function mkMailianiPrzebieg(){
+        try { await obiPrzebieg(); } catch (e){}
+        try { await kkPrzebieg(); } catch (e){}
+    }
+    if (onProlo) setTimeout(function (){
+        mkMailianiPrzebieg();
+        setInterval(mkMailianiPrzebieg, KK_CO_MS);
+    }, KK_START_MS);
+
     // ===================== Lekkie zamki miedzy kartami (5.53) =====================
     // Kilka kart prologistics (i karty paneli przy przelocie) pracuje na JEDNYM magazynie
     // zlecen. Flaga w pamieci karty nie widzi drugiej karty, wiec trzymamy ja takze w GM:
@@ -50553,6 +51086,8 @@
         // Odczytane 27.11.2026 z /api/bankSettings/index/<id>/ — XXXLutz SE/CZ/RO/HU i Vente DK/SE/UK (waluty, konta: MK_SET_SEED).
         "263": "XXX Lutz SE", "265": "xxx Lutz CZ", "266": "xxx Lutz RO", "270": "xxx LUTZ HU",
         "271": "Vente Unique DK", "268": "Vente unique SE", "256": "VENTE UNIQUE UK", "274": "Vente Unique NO",
+        // 275 „xxx Lutz SK" — zalozone 02.12.2026 jako duplikat 264 SI (EUR, konto 1467, sprzedawca Beliani SK).
+        "275": "xxx Lutz SK",
         // 254 „Limango DE NEW" — panel Mirakla. Osobne ustawienie od 200 „Limango DE" (stary dashboard),
         // bo pliki maja inny uklad: 200 czyta numer z kol. 1 i kwote z 8, a 254 numer z 5, kwote z 14, date z 3.
         // Odczytane 26.10.2026 z /api/bankSettings/index/254/ (EUR, konto 1515, booking 9).
@@ -50936,9 +51471,17 @@
         { mp: 'Mirakl (XXXLutz)', ok: true, payer: /LESNINA|LES[\s-]*MMS/i,
           ref: MK_RE_INVOICE,
           brand: 'XXXLutz', short: 'XXXLutz', host: 'marketplace.xxxlgroup.com' },
+        // XXXLutz SK placi przez lokalna spolke grupy „XLSK Nabytok s.r.o." (sklep 7195) —
+        // ten sam wzorzec co HR/SI (Lesnina). Tytul zwyczajny: „XLSK Nabytok s.r.o. Payout
+        // for invoice 276340 f or shop 7195 KUNDENREFERENZ Invoice276340" (wyciag Postbank
+        // 47770467, 01.12.2026, pierwsza wplata SK). NABYTOK jako druga szansa, gdyby bank
+        // zlamal „XLSK" spacja w srodku (opisy lamie co kilkadziesiat znakow).
+        { mp: 'Mirakl (XXXLutz)', ok: true, payer: /\bXLSK\b|NABYTOK/i,
+          ref: MK_RE_INVOICE,
+          brand: 'XXXLutz', short: 'XXXLutz', host: 'marketplace.xxxlgroup.com' },
         // Bez numeru faktury wiersz ma zostac chociaz NAZWANY — mkDetect pomija regule,
         // ktorej wzorzec referencji nie trafil.
-        { mp: 'XXXLutz',          ok: false, payer: /XXX\s*LUTZ|XXXL[- ]?GROUP|M(?:O|Ö|OE)MAX|\bBDSK\b|LESNINA|LES[\s-]*MMS/i },
+        { mp: 'XXXLutz',          ok: false, payer: /XXX\s*LUTZ|XXXL[- ]?GROUP|M(?:O|Ö|OE)MAX|\bBDSK\b|LESNINA|LES[\s-]*MMS|\bXLSK\b|NABYTOK/i },
         // Conforama to DWIE osobne instalacje Mirakla i dwie rozne spolki. Hiszpanska
         // placi za oba sklepy iberyjskie — w wyciagu „Conforama Espana S.A. Payout for
         // invoice 238285 f or shop 3406" i to samo dla 3404. Dlatego regula od Espany
@@ -52485,7 +53028,7 @@
         '7163': { mp: 'Mirakl (XXXLutz)', brand: 'XXXLutz', short: 'XXXLutz',
                   host: 'marketplace.xxxlgroup.com', shop: 'XXXLutz HU', cur: 'HUF' },
         // XXXLutz SK dopisane 27.11.2026: /_menu 7195 „Beliani SK" (Open), shops/current EUR. Konto 1467 „XXXLutz SK Beliani (DE) GmbH"
-        // (/accounts.php). Ustawienia importu dla SK w prologistics jeszcze NIE MA — seed z pustym bankiem, numer do wyboru w ⚙ Konta.
+        // (/accounts.php). Import 275 „xxx Lutz SK" zalozony 02.12.2026 (duplikat 264 SI; EUR, konto 1467, sprzedawca Beliani SK) — w seedzie.
         '7195': { mp: 'Mirakl (XXXLutz)', brand: 'XXXLutz', short: 'XXXLutz',
                   host: 'marketplace.xxxlgroup.com', shop: 'XXXLutz SK', cur: 'EUR' },
         // Conforama: 3404 i 3406 to panel iberyjski (oba z tytulow przelewow, 3404
@@ -54688,6 +55231,14 @@
         const prinOrd = {}, taxOrd = {}, skuOrd = {}, dataOrd = {};   // v3.91
         const gw = [], rekomp = {}, chgOrd = {}, mktCnt = {}, doWyj = [], nieznane = {};
         const atoz = {};                                   // v5.60: A-to-z Guarantee Refund po numerze
+        // ReturnShipping przy zwrocie: kandydaci do rozstrzygniecia po petli (rsKand) i zdarzenia
+        // zwrotu z wierszem Principal (refPrin). Grupa zdarzenia = zamowienie + adjustment-id
+        // + dzien posted-date — wiersze jednego zdarzenia zwrotu nosza ten sam adjustment-id.
+        const rsKand = [], refPrin = {};
+        const adjKl = function (rr, nr){
+            return nr + '|' + String(rr[C.adj] == null ? '' : rr[C.adj]).trim()
+                      + '|' + String(rr[C.post] == null ? '' : rr[C.post]).slice(0, 10);
+        };
         let gross = 0, refund = 0, nOrd = 0, nRef = 0, sumAll = 0, gwKolizja = 0, rekompN = 0, atozW = 0;
         let eprN = 0, eprSum = 0, cofN = 0, cofSum = 0;   // v3.84
 
@@ -54761,13 +55312,13 @@
                 // nie ma promotion-amount przy dozwolonym price-type, wiec te dwa zrodla
                 // nigdy sie nie nakladaja. Wymaganie dozwolonego typu dla calego wiersza
                 // zgubiloby wszystkie rabaty i kazde promowane zamowienie poszloby zawyzone.
-                // 5.63.35: RETURNSHIPPING wypadl z listy zwrotu. Oddany klientowi koszt odeslania
-                // to osobna decyzja Amazona, jak Goodwill — w rozliczeniu NL 28210484912 stal
-                // w osobnym adjustmencie obok Goodwilla (404-4157572-4200358: zwrot 319.99,
-                // potem ReturnShipping 10.00 + Goodwill 15.85). Doliczony do zwrotu zawyzal note
-                // do 329.99; reczna poprawka na tickecie 716857: nota 319.99 + JEDNA nota 25.85.
-                // Wiersz trafia nizej do gw[] z rodzajem Goodwill, wiec modul ticketa sumuje go
-                // z Goodwillem zamowienia w jedna note (klucz numer|rodzaj w parseExcel).
+                // 5.63.35: RETURNSHIPPING nie wchodzi tu do zwrotu — czeka w rsKand i jest
+                // rozstrzygany PO przejrzeniu calego pliku (patrz za petla): wiersz z adjustmentu,
+                // w ktorym jest tez Principal zwrotu, wraca do zwrotu (groszowe wyrownania),
+                // a wiersz z OSOBNEGO adjustmentu idzie jak Goodwill. NL 28210484912: zwrot 319.99
+                // z 11.11, osobno ReturnShipping 10.00 + Goodwill 15.85 z 18.11 — reczna poprawka
+                // na tickecie 716857 to nota 319.99 + JEDNA nota 25.85 (rodzaj Goodwill, wiec modul
+                // ticketa sumuje pozycje jednego numeru w jedna note po kluczu numer|rodzaj).
                 const okPt = isOrd
                     ? (pt === 'PRINCIPAL' || pt === 'TAX' || pt === 'SHIPPING' || pt === 'SHIPPINGTAX')
                     : (pt === 'PRINCIPAL' || pt === 'TAX' || pt === 'SHIPPINGTAX' || pt === 'SHIPPING');
@@ -54792,6 +55343,7 @@
                     if (dOrd && (!dataOrd[on] || dOrd < dataOrd[on])) dataOrd[on] = dOrd;
                 } else {
                     ref[on] = r2((ref[on] || 0) + v); refund = r2(refund + v); nRef++;
+                    if (pt === 'PRINCIPAL') refPrin[adjKl(r, on)] = 1;   // zdarzenie zwrotu — kotwica dla rsKand
                     if (!ptRef[on]) ptRef[on] = {};
                     if (pt && pt !== 'NAN') ptRef[on][pt] = 1;
                     if (kraj && kraj !== 'nan') ctryR[on] = kraj;
@@ -54832,14 +55384,33 @@
             // ani jednego Goodwill, wiec ta sciezka jest NIESPRAWDZONA na zywych danych.
             // Licznik kolizji nizej pilnuje jedynego realnego ryzyka tej reguly: gdyby ten
             // sam wiersz zostal juz policzony wyzej, kwota trafilaby dwa razy.
-            // ReturnShipping przy zwrocie idzie ta sama sciezka co Goodwill; rs zostaje tylko
-            // do opisow (adnotacja zlecenia, komentarz pozycji) — rodzaj i tak jest „Goodwill".
-            const rsJakGw = isRef && pt === 'RETURNSHIPPING';
-            if ((/goodwill/i.test(L) || rsJakGw) && y !== 0){
-                gw.push({ order: on, amt: y, ctry: kraj, ord: isOrd, ref: isRef, rs: rsJakGw });
+            // ReturnShipping przy zwrocie czeka w rsKand do konca pliku: dopiero wtedy wiadomo,
+            // czy jego adjustment ma Principal (czesc zwrotu) czy nie (osobna decyzja = Goodwill).
+            if (isRef && pt === 'RETURNSHIPPING' && y !== 0)
+                rsKand.push({ order: on, amt: y, ctry: kraj, kl: adjKl(r, on), v: v });
+            if (/goodwill/i.test(L) && y !== 0){
+                gw.push({ order: on, amt: y, ctry: kraj, ord: isOrd, ref: isRef });
                 if (v !== 0) gwKolizja++;
             }
         }
+
+        // ReturnShipping po przejrzeniu calego pliku. Dubel 01.12.2026: przebieg 5.63.35 na
+        // zaksiegowanej wyplacie DE z 27.11 zdublowal 5 zwrotow na 657.51 EUR (tickety 739312,
+        // 734844, 738714, 736866, 722341) — RS −0.01 wyjety ze zwrotu przesunal kwote o grosz,
+        // nota 160.00 z 30.11 nie pasowala ani do zwrotu 159.99, ani do claimu 0.01, wiec
+        // bezpieczniki (dokladne kwoty; sumy wymagaja ≥2 not) przepuscily oba drugi raz.
+        // Dlatego: RS z adjustmentu, w ktorym jest tez Principal zwrotu, to groszowe wyrownanie
+        // tego zwrotu i WRACA do niego (kwoty jak przed 5.63.35, stare noty pasuja); RS z osobnego
+        // adjustmentu (NL: koszt odeslania oddany pozniej) idzie jak Goodwill.
+        rsKand.forEach(function (x){
+            if (refPrin[x.kl]){
+                ref[x.order] = r2((ref[x.order] || 0) + x.amt);
+                refund = r2(refund + x.amt);
+            } else {
+                gw.push({ order: x.order, amt: x.amt, ctry: x.ctry, ord: false, ref: true, rs: true });
+                if (x.v !== 0) gwKolizja++;
+            }
+        });
 
         if (!setId) return { err: 'nie znalazłem wiersza nagłówka wypłaty (settlement-id bez transaction-type)' };
         if (total == null) return { err: 'nagłówek wypłaty nie ma total-amount' };
@@ -80898,7 +81469,8 @@
                      err: usun ? ('auftrag ' + num + ' jest SKASOWANY (bez formularza płatności)')
                                : ('na stronie auftragu ' + num + ' nie ma formularza płatności') };
         return { ok: true, open: crOpen(d), nPay: d.querySelectorAll('a[href*="delpay="]').length,
-                 deleted: usun, ffy: ffy, tickety: auftTickety(d), platnosci: auftPlatnosciOpis(d), platKw: auftPlatnosciKwoty(d) };
+                 deleted: usun, ffy: ffy, tickety: auftTickety(d), platnosci: auftPlatnosciOpis(d), platKw: auftPlatnosciKwoty(d),
+                 oddania: auftOddaniaWf(d) };
     }
     // Kwoty platnosci stojacych na auftragu — do kontroli „jest juz platnosc o tej kwocie" przy ksiegowaniu z listy „Do wyjasnienia"
     // (przeglad 22.10.2026). Najpierw tabela Payments (allePlatnosci); gdy jej uklad sie nie zgadza — kazda komorka liczbowa wiersza
@@ -80942,6 +81514,31 @@
         });
         // Okno potwierdzenia ma pokazac, ze wierszy jest wiecej niz widac (wiecej niz 8 platnosci to auftrag do przemyslenia).
         if (reszta) out.push('… i ' + reszta + ' więcej (pełna lista na stronie auftragu)');
+        return out;
+    }
+    // Oddane potracenia Wayfaira („Deduction Payback") stojace na auftragu jako WPLATA — do ostrzezenia i twardej bramki przy
+    // ksiegowaniu z listy „Do wyjasnienia" (01.12.2026). Auftrag 16106195 (UK689287079): oddanie 118,04 poszlo na auftrag 24.11
+    // (regula sprzed 7279745), faktura 127,62 z importu dostala CHECK za nadplate, a z listy przeszla jednym „OK" — open −118,04.
+    // Rozpoznanie po komentarzu platnosci, ktory crBook pisze z tekstu pozycji rozliczenia: „CreditID: <nr>" albo „Deduction Payback".
+    // Komentarz czytamy w CALOSCI — auftPlatnosciOpis i allePlatnosci tna go do 140 znakow, a „Deduction Payback" stoi dalej.
+    // Kwota: pierwsza komorka wiersza wygladajaca na kwote z groszami (data i konto 1223 nie pasuja; kolumna Amount stoi przed VAT %).
+    function auftOddaniaWf(d){
+        const out = [];
+        if (!d) return out;
+        d.querySelectorAll('a[href*="delpay="]').forEach(function (a){
+            const tr = a.closest ? a.closest('tr') : null;
+            if (!tr) return;
+            const tds = Array.prototype.slice.call(tr.querySelectorAll('td'));
+            const kom = tds.map(function (td){ return String(td.textContent || '').replace(/\s+/g, ' ').trim(); });
+            const t = kom.join(' · ');
+            if (!/Deduction\s+Payback|CreditID:\s*\d+/i.test(t)) return;
+            let kw = null;
+            for (let i = 0; i < kom.length && kw == null; i++){
+                if (/^-?[\d\s.,']+$/.test(kom[i]) && /[.,]\d{2}$/.test(kom[i])){ const v = mkNum(kom[i]); if (v != null) kw = r2(v); }
+            }
+            const cr = t.match(/CreditID:\s*(\d+)/i), dt = t.match(/(\d{4}-\d{2}-\d{2})/);
+            out.push({ kwota: kw, credit: cr ? cr[1] : '', data: dt ? dt[1] : '' });
+        });
         return out;
     }
     // Formularz #book nie ma tokenu CSRF ani onsubmit, wiec POST z osmioma polami
@@ -81030,6 +81627,9 @@
         if (crdLoad()[x.k]){ render(); say('To oddane potrącenie jest już odhaczone.', '#c47f00'); return; }
         st.wToku = true; b.disabled = true;
         let kom = null;
+        // Do 01.12.2026 ta droga nie zostawiala nic w „HUB Log" — oddanie 118,04 na auftragu 16106195 (UK689287079, 24.11)
+        // bylo widac tylko w komentarzu auftragu. Teraz: linia przy wysylce i linia z wynikiem (tylko gdy zapis poszedl).
+        let wyslane = false;
         try {
             // Odczyt PRZED zapisem. Stan w `st` pochodzi ze „Sprawdz auftragi" i mogl sie
             // zestarzec: skasowana platnosc, import paczki, drugie oddanie na tym samym
@@ -81066,6 +81666,11 @@
             // a odczytem kontrolnym, platnosc bylaby na auftragu, a pozycja wygladalaby na
             // nietknieta — z czynnym guzikiem. Tak zostaje „wyslane, do rozstrzygniecia".
             crdMark(x, 'auftrag', { num: st.num, sure: false, nPrzed: przed.nPay });
+            wyslane = true;
+            mkLog('wayfair', '⚠ oddane potracenie ' + x.ff + ' ' + f2(x.amt) + ' (' + x.date + '): księguję NA AUFTRAGU ' + st.num
+                  + ' — wyjście awaryjne, potwierdzone w oknie (zasada: do ticketu na minus); open ' + (st.open == null ? '?' : f2(st.open))
+                  + ', konto ' + x.acct + ', ticket ' + (st.tickety.join('/') || 'brak')
+                  + (st.nPay ? (', płatności na auftragu przed zapisem: ' + st.nPay) : '') + (st.deleted ? ', auftrag DELETED' : ''));
             say('Księguję na auftragu ' + st.num + '…');
             const r = await crBook(st.num, x.date, x.acct, x.amt, x.text);
             // Potwierdzamy odczytem, a nie samym HTTP 200 — strona oddaje 200 takze wtedy,
@@ -81108,6 +81713,10 @@
             b.disabled = false;
             render();
             if (kom) say(kom[0], kom[1]);
+            if (wyslane){
+                const zn = kom ? ({ '#c00': '✖ ', '#c47f00': '⚠ ', '#0a7a2f': '✔ ' }[kom[1]] || '') : '⚠ ';
+                try { mkLog('wayfair', zn + 'oddane potracenie ' + x.ff + ' ' + f2(x.amt) + ': ' + (kom ? kom[0] : 'zapis przerwany, wynik nieznany')); } catch (e){}
+            }
             wfbPoSladzie(kom ? kom[0] : '');
         }
     }
@@ -92371,6 +92980,15 @@
                 else if (op + 0.005 < kw) ostrz.push('open amount ' + f2(op) + ' jest mniejszy niż wpłata ' + f2(kw) + ' — nadpłata ' + f2(r2(kw - op)));
             }
             if (rr && (rr.nPay || 0) > 0) ostrz.push('na auftragu stoją już płatności (' + rr.nPay + ') — sprawdź, czy tej wpłaty nie zaksięgowano ręcznie');
+            // Oddane potracenie Wayfaira zaksiegowane jako wplata na auftragu (01.12.2026, 16106195): faktura z importu robi wtedy
+            // nadplate dokladnie o oddanie. Ostrzezenie zawsze; gdy ta wplata da nadplate — twarda bramka nizej (slowo).
+            const oddWf = (rr && rr.ok) ? (rr.oddania || []) : [];
+            const oddOpis = oddWf.map(function (o){
+                return (o.kwota == null ? '?' : f2(o.kwota)) + (o.data ? (' z ' + o.data) : '') + (o.credit ? (', CreditID ' + o.credit) : '');
+            }).join('; ');
+            const oddNadpl = oddWf.length > 0 && op != null && kw != null && op + 0.005 < kw;
+            if (oddWf.length) ostrz.push('na auftragu stoi ODDANE POTRĄCENIE Wayfaira (Deduction Payback) zaksięgowane jako wpłata: ' + oddOpis
+                + ' — oddanie należy do ticketu na minus, w parze z potrąceniem; najpierw zdejmij je z auftragu (Unbook), dopiero potem ta wpłata');
             const znanaPl = String(x.already_imported) === '1' || String(x.already_imported_flag) === '1';
             if (znanaPl) ostrz.push('prologistics zna już tę płatność (była wczytana wcześniej)');
             if (String(x.payment_deleted) === '1') ostrz.push('ten wiersz miał już płatność, którą ktoś cofnął (Unbook) — sprawdź, czy cofnięcie było zamierzone');
@@ -92389,6 +93007,8 @@
             {
                 const ryz = [];
                 if (rr && rr.ok && rr.open != null && rr.open < -0.005) ryz.push('auftrag jest już NADPŁACONY (open ' + f2(rr.open) + ')');
+                if (oddNadpl) ryz.push('na auftragu stoi oddane potrącenie Wayfaira jako wpłata (' + oddOpis + ') — ta wpłata da NADPŁATĘ '
+                    + f2(r2(kw - op)) + '; zdejmij oddanie z auftragu (Unbook) i zaksięguj je w tickecie na minus');
                 if (rr && rr.ok && kw != null && nfPlatnoscRowna(rr, kw)) ryz.push('na auftragu stoi już płatność o kwocie ' + f2(kw) + ' — możliwy DUPLIKAT' + (dok ? ' (zapis z listy mógł jednak wejść)' : ''));
                 if (znanaPl) ryz.push('prologistics zna już tę płatność (była wczytana wcześniej)');
                 if (String(x.payment_deleted) === '1') ryz.push('płatność tego wiersza została wcześniej cofnięta (Unbook)');
@@ -130367,7 +130987,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '691df6f · 01.12.2026 09:38';
+    const HUB_BUDOWA = 'c6fba54 · 02.12.2026 11:26';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -131241,6 +131861,21 @@
                 continue;
             }
             var a = aufZ(r[c.kom]) || aufZ(c.ref >= 0 ? r[c.ref] : '') || aufZ(c.com >= 0 ? r[c.com] : '');
+            if (!a){
+                // 17.11.2026 (Confirmari_plati_COD_120929): „16084604 RETUR CĂTRE EXPED. CU AWB NOU NR.: 59001887066” — numer auftragu
+                // z dopiskiem PTT. Kwota byla w przelewie, zespol zaksiegowal ja na 16084604 (paczka 2340584). Numer z poczatku pola,
+                // dopisek do uwag. Ta sama regula co w Mailiani (cod.py, czytaj_ptt).
+                var kolDop = [['Comentarii', c.kom], ['Referință', c.ref]];
+                for (var q = 0; q < kolDop.length && !a; q++){
+                    if (kolDop[q][1] < 0) continue;
+                    var md = txt(r[kolDop[q][1]]).match(/^\s*(\d{7,9})(?:\s*\/\s*(\d{1,2}))?\s+(\D.*)$/);
+                    if (md){
+                        a = { auf: md[1], txn: md[2] || '3' };
+                        wyn.uwagi.push('wiersz ' + (k + 1) + ' (AWB ' + awb + '): w „' + kolDop[q][0] + '” po numerze ' + md[1] + ' jest dopisek „'
+                            + md[3].trim().slice(0, 80) + '” — kwota jest w przelewie, idzie do importu jak zwykle; zajrzyj w auftrag');
+                    }
+                }
+            }
             if (!a){ wyn.bledy.push('wiersz ' + (k + 1) + ' (AWB ' + awb + '): ani w „Comentarii”, ani w „Referință” nie ma numeru auftragu'); continue; }
             if (kw == null || kw <= 0){ wyn.bledy.push('wiersz ' + (k + 1) + ': nie odczytałem kwoty „Suma”'); continue; }
             var di = dataIso(r[c.data]); if (di) daty[di] = 1;
@@ -131316,13 +131951,20 @@
         wyn.przew = 'hdt'; wyn.rodzaj = zXlsx ? 'HDT — „COD REPORT” (xlsx z maila)' : 'HDT — CSV z Excela';
         if (!toHdt(aoa[0])){ wyn.bledy.push('nagłówek jest inny niż ' + COD_HDT_NAGL.join(';')); return koniec(wyn); }
         wyn.naglowek = COD_HDT_NAGL.slice();
-        var daty = {};
+        var daty = {}, zapas = [];
         for (var k = 1; k < aoa.length; k++){
-            var r = aoa[k] || [];
+            var r = (aoa[k] || []).slice();
             if (pusty(r)) continue;
             var fid = String(r[2] == null ? '' : r[2]).trim(), kw = liczba(r[6]), dt = String(r[0] == null ? '' : r[0]).trim();
             if (!fid && !dt){ if (kw != null) wyn.sumy.push({ opis: 'wiersz sumy (' + (k + 1) + ')', kwota: kw }); continue; }
-            if (!/^\d{6,9}(\/\d+)?$/.test(fid)){ wyn.bledy.push('wiersz ' + (k + 1) + ': FOREIGN_ID „' + fid + '” nie wygląda na numer auftragu'); continue; }
+            if (!/^\d{6,9}(\/\d+)?$/.test(fid)){
+                // 01.12.2026 HDT wyslal raport z „299” w FOREIGN_ID kazdego wiersza, a 18 min pozniej poprawiony. Numer auftragu stal
+                // w obu w FOREIGN_BILL_NUMBER — zapas stamtad. Podmieniamy tez kolumne FOREIGN_ID w wierszu pliku importu (import 221
+                // bierze z niej auftrag), wiec plik i odcisk sa takie same jak z poprawionego raportu. Ta sama regula co w Mailiani.
+                var fb = String(r[9] == null ? '' : r[9]).trim();
+                if (/^\d{6,9}(\/\d+)?$/.test(fb)){ zapas.push(fid); fid = fb; r[2] = fb; }
+                else { wyn.bledy.push('wiersz ' + (k + 1) + ': FOREIGN_ID „' + fid + '” nie wygląda na numer auftragu'); continue; }
+            }
             if (kw == null){ wyn.bledy.push('wiersz ' + (k + 1) + ': nie odczytałem kwoty CASH'); continue; }
             var wal = String(r[7] == null ? '' : r[7]).trim().toUpperCase();
             if (wal && wal !== 'HUF') wyn.bledy.push('wiersz ' + (k + 1) + ': waluta ' + wal + ' zamiast HUF');
@@ -131332,6 +131974,11 @@
             for (var c = 0; c < 11; c++) out.push(huKom(r[c]));
             var a = aufZ(fid);
             wyn.poz.push({ opis: fid, auf: a ? a.auf : '', txn: a ? a.txn : '', kwota: kw, w: out, kolKw: 6 });
+        }
+        if (zapas.length){
+            var przyk = zapas.filter(function (v, i){ return zapas.indexOf(v) === i; }).sort().slice(0, 3);
+            wyn.uwagi.push('w ' + zapas.length + ' wierszach FOREIGN_ID nie był numerem auftragu ('
+                + przyk.map(function (v){ return '„' + v + '”'; }).join(', ') + ') — numer wzięty z FOREIGN_BILL_NUMBER');
         }
         var dk = Object.keys(daty);
         if (dk.length === 1){ wyn.data = dk[0]; wyn.dataZrodlo = 'DATE'; }
@@ -132741,10 +133388,10 @@
     //     duble() nic nie znalazło, plik jest bez błędów, a ustawienie importu przechodzi kontrolę ustawienie().
     //     Data paczki = dzień wpływu. Księgowanie zostaje ręczne („Zaksięguj OK”).
     // Mailiani wyłączony albo bez klucza — moduł działa jak dotąd, most milczy.
-    var MOST_URL = 'http://127.0.0.1:47811';
+    var MOST_URL = HUB_MAILIANI_URL;
     // Klucz wbudowany — ten sam stoi w Mailiani (mailiani.py, KLUCZ_MOSTU_WBUD). Most działa bez wklejania klucza;
     // klucz wklejony w panelu ma pierwszeństwo. Mailiani słucha tylko na 127.0.0.1 tego komputera.
-    var MOST_KLUCZ_WBUD = 'NoycmFUcrjIlCmUwGb1SX0tW_m6SzLtR';
+    var MOST_KLUCZ_WBUD = HUB_MAILIANI_KLUCZ;
     var MOST_KEY = 'cod_mailiani';                 // { klucz, wl }
     var MOST_LOCK = 'cod_mailiani_karta';          // { karta, t } — pyta jedna karta naraz
     var MOST = { trwa: false, czas: '', stan: '', blad: '', auto: null };
