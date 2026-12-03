@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.36
+// @version      5.63.37
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -196,6 +196,16 @@
     // Klucz wklejony w panelu COD (GM „cod_mailiani”) ma pierwszeństwo — patrz hubMailianiKlucz.
     const HUB_MAILIANI_URL = 'http://127.0.0.1:47811';
     const HUB_MAILIANI_KLUCZ = 'NoycmFUcrjIlCmUwGb1SX0tW_m6SzLtR';
+    // Kolejnosc kopii HUB-a dla mostu do Mailiani (02.12.2026): data budowy ze znacznika kopii (HUB_BUDOWA, „c6fba54 · 02.12.2026
+    // 11:26”) jako „rrrrmmddggmm”; plik prosto z repo albo bez znacznika = „0”. Mailiani oddaje most karcie z NAJNOWSZA kopia —
+    // 02.12.2026 karta otwarta przed wklejeniem 5.63.36 (kod 2de3d0d) trzymala most i awiza OBI wisialy na „czeka na wplate”,
+    // choc nowa kopia umiala juz sprawdzic paczki importu.
+    function hubBudowaKlucz(){
+        try {
+            const m = /(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2})/.exec(String(HUB_BUDOWA));
+            return m ? (m[3] + m[2] + m[1] + m[4] + m[5]) : '0';
+        } catch (e){ return '0'; }
+    }
     function hubMailianiKlucz(){
         try { const o = JSON.parse(GM_getValue('cod_mailiani', '{}') || '{}'); if (o && o.klucz) return String(o.klucz); } catch (e){}
         return HUB_MAILIANI_KLUCZ;
@@ -49614,11 +49624,13 @@
         if (m) return m[3] + '-' + pad2(m[2]) + '-' + pad2(m[1]);
         return '';
     }
-    async function shTodo(miesiecy){
+    // booked — stany kolumny E do oddania (odbiornik od 2026-12-01); bez niego tylko „Nie", jak dotad.
+    async function shTodo(miesiecy, booked){
         const cfg = shCfg();
         if (!cfg.on || !cfg.url || !cfg.secret) throw new Error('arkusz nie jest ustawiony (' + shWhy(cfg) + ')');
-        const r = await shReq('POST', cfg.url,
-            JSON.stringify({ secret: cfg.secret, action: 'todo', months: miesiecy || 12 }));
+        const zap = { secret: cfg.secret, action: 'todo', months: miesiecy || 12 };
+        if (booked) zap.booked = booked;
+        const r = await shReq('POST', cfg.url, JSON.stringify(zap));
         if (!r || !Array.isArray(r.result)){
             // Stare wdrozenie NIE odrzuca nieznanej akcji — puszcza ja do galezi
             // dopisywania, a ta przy pustych rows odpowiada „dodano 0". To sukces,
@@ -49728,6 +49740,8 @@
     // Refunded wiersza arkusza tuz przed odhaczeniem — z listy „do zrobienia" (akcja todo), bo wiersz ma jeszcze Booked
     // „Nie". Odczyt trzymamy 2 minuty: „▶ Zaksięguj paczki" odhacza kilka wierszy pod rzad, a todo czyta wszystkie zakladki
     // miesiaca. Oddaje stan malymi literami albo null (nie wiem — wtedy nic nie nadpisujemy).
+    // Takze wiersze z Booked „Zaksięguj” (Galaxus CH, KuantoKusta): do 03.12.2026 todo oddawalo tylko „Nie”, wiec przy wyplacie
+    // bez zwrotow Refunded „Nie” wpisane przez zespol zostawalo (prosba uzytkownika: „jak nie ma zwrotów, niech zmienia na Brak”).
     let shRefPamiec = null;                // { mies, kiedy, wynik }
     async function shRefundedTeraz(a){
         const m = String((a && a.tab) || '').match(/^(\d{2})\/(\d{4})/);
@@ -49738,7 +49752,7 @@
         if (shRefPamiec && shRefPamiec.mies >= mies && Date.now() - shRefPamiec.kiedy < 120000) wynik = shRefPamiec.wynik;
         else {
             try {
-                const r = await shTodo(mies);
+                const r = await shTodo(mies, ['Nie', KK_STAN]);
                 wynik = r.result;
                 shRefPamiec = { mies: mies, kiedy: Date.now(), wynik: wynik };
             } catch (e){ return null; }
@@ -49971,7 +49985,7 @@
             GM_xmlhttpRequest({
                 method: metoda, url: HUB_MAILIANI_URL + sciezka, timeout: 20000,
                 headers: { 'X-Mailiani-Klucz': hubMailianiKlucz(), 'X-Mailiani-Karta': 'mkt-' + MK_KARTA,
-                           'Content-Type': 'application/json' },
+                           'X-Mailiani-Budowa': hubBudowaKlucz(), 'Content-Type': 'application/json' },
                 data: cialo ? JSON.stringify(cialo) : undefined,
                 onload: function (r){
                     let j = null; try { j = JSON.parse(r.responseText); } catch (e){}
@@ -50168,7 +50182,8 @@
             }
             const slad = kkSladLoad();
             // Inne markety ze stanem „Zaksięguj" — jedna notatka, bez ruszania wiersza.
-            const inne = ark.rows.filter(function (w){ return !kkCzyKK(w); });
+            // Galaxus CH ma wlasna obsluge „Zaksięguj” (galxPrzebieg, 02.12.2026) — bez tej notatki.
+            const inne = ark.rows.filter(function (w){ return !kkCzyKK(w) && !galxCzyGalx(w); });
             for (let i = 0; i < inne.length; i++){
                 const w = inne[i], k = kkKlucz(w), s = slad[k] || (slad[k] = { zest: null, zam: {}, t: Date.now() });
                 try { await kkNotka(w, s, '„' + KK_STAN + '” działa na razie tylko dla KuantoKusta — ten wiersz HUB pomija. '
@@ -50233,6 +50248,326 @@
         } finally {
             if (oddaj) oddaj();
             kkBiegnie = false;
+        }
+    }
+    // ================= Galaxus CH z maila (02.12.2026) =================
+    // Wyplata Galaxusa wplywa na UBS, ktorego prologistics nie importuje — jak KuantoKusta (decyzja uzytkownika 02.12.2026):
+    // czlowiek wpisuje wplyw w arkuszu („Galaxus CH”, konto 1034, data wplywu = dzien roboczy po wyplacie) i wybiera Booked
+    // „Zaksięguj”. Mailiani czyta maile „Marktplatzauszahlung <nr> am <data>” z raportem Payout_….xlsx (ten sam co „Payout
+    // overview” w portalu — portal i logowanie na partner.galaxus.ch nie sa potrzebne). Co 5 minut (mkMailianiPrzebieg):
+    //  1) wiersze „Zaksięguj” Galaxusa (kkArkusz) ↔ wyplaty z Mailiani (/most/galx): kwota „Amount paid out” co do grosza,
+    //     wyplata od 0 do GALX_OKNO_DNI dni przed wplywem (pt/sob/nd → pn); slad wiersz → wyplata w GM (mkt_galx_slad),
+    //  2) zlecenie: to, ktore juz trzyma wiersz; z wyciagu/reczne na te kwote (manDuplikat) — dostaje wiersz; inaczej nowe „SH_…”
+    //     w ksztalcie „⬇ Z arkusza” (shZaloz),
+    //  3) dane zlecenia z pliku z maila (galxXlsx → mkParseGalx, jak galxPass), import do ustawienia 199 (sendImport — bez okna),
+    //  4) gdy wiersze paczki maja status: ksiegowanie pozycji OK (impBook z potwierdzeniem odczytem), jak „▶ Zaksięguj paczki”;
+    //     CHECK / NOT FOUND zostaja jak przy recznym (problem 'ksiegowanie'), zwroty — guzikiem „Zwroty” jak dotad,
+    //  5) arkusz „Tak” + When booked (shAfterBook), Mailiani dostaje wynik z data wplywu — Kasia dostaje dokument do Sage.
+    // Bez maila: notatka „czekam na zestawienie z maila”, po GALX_BRAK_MAILA_DNI dniach — „brak maila, sprawdź”. Problem → Booked
+    // „Nie” z notatka; czlowiek poprawia i znowu wybiera „Zaksięguj” (zaksiegowanej paczki HUB drugi raz nie wgra — status zlecenia).
+    const GALX_SLAD_KEY = 'mkt_galx_slad';      // { klucz wiersza: { wyp:{id,wyplata,data_wyplaty,kwota}, k, notka, done, t } }
+    const GALX_ZAMEK = 'mkt_galx_zamek';
+    const GALX_ETYKIETA = /galaxus\s*ch/i;
+    const GALX_KONTO = '1034';
+    const GALX_OKNO_DNI = 5;
+    const GALX_BRAK_MAILA_DNI = 4;
+    const GALX_ARKUSZ_CO_MS = 10 * 60000;
+    let galxBiegnie = false, galxArkOstatnio = 0, galxMostStan = '';
+    const galxZnane = {};
+    // Slad w HUB Log (03.12.2026): przebieg Galaxusa konczyl sie po cichu, a wiersze „Zaksięguj” staly — nie bylo widac
+    // dlaczego. Kazde pominiecie i stan odczytu arkusza idzie do logu, ale ten sam tekst najwyzej raz na 30 minut.
+    let galxDiagOst = '', galxDiagT = 0;
+    function galxDiag(tekst){
+        if (tekst === galxDiagOst && Date.now() - galxDiagT < 30 * 60000) return;
+        galxDiagOst = tekst; galxDiagT = Date.now();
+        mkLog('galx', tekst);
+    }
+    // Link do paczki importu w Comments wiersza (prosba uzytkownika 03.12.2026) — dopisek przez „notatki” odbiornika arkusza
+    // (dopiszDoKomorki_: niczego nie kasuje, ten sam tekst drugi raz nie wchodzi).
+    function galxNotatkaPaczki(impId){
+        const nr = String(impId || '').replace(/\D/g, '');
+        if (!nr) return null;
+        return { tekst: 'Import ' + nr, linki: [{ fragment: nr, url: 'https://www.prologistics.info/react/settings_page/import_payments/' + nr + '/' }] };
+    }
+
+    function galxSladLoad(){ try { return JSON.parse(GM_getValue(GALX_SLAD_KEY, '{}')) || {}; } catch (e){ return {}; } }
+    function galxSladSave(o){
+        const gr = Date.now() - 120 * 86400000;
+        Object.keys(o).forEach(function (k){ if (!o[k] || !(Number(o[k].t) > gr)) delete o[k]; });
+        try { GM_setValue(GALX_SLAD_KEY, JSON.stringify(o)); } catch (e){}
+    }
+    function galxCzyGalx(w){ return GALX_ETYKIETA.test(String(w.marketplace || '')) || String(w.konto || '').trim() === GALX_KONTO; }
+    function galxB64(b64){
+        const s = atob(String(b64 || ''));
+        const u = new Uint8Array(s.length);
+        for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+        return u.buffer;
+    }
+    async function galxMeldujMailiani(id, cialo){
+        if (!id) return;
+        try { await kkMost('POST', '/most/galx/wynik', Object.assign({ id: id }, cialo)); } catch (e){}
+    }
+    // Wiersze arkusza ↔ wyplaty z maila. Wyplata raz przypisana wierszowi zostaje przy nim (slad) — takze gdy Mailiani juz jej
+    // nie oddaje (zaksiegowana). Dwie wyplaty na te sama kwote z tego samego dnia — do czlowieka.
+    function galxDopasuj(wiersze, wyp, slad){
+        const zajete = {}, teraz = {};
+        wiersze.forEach(function (w){ teraz[kkKlucz(w)] = 1; });
+        Object.keys(slad).forEach(function (k){
+            const s = slad[k];
+            if (s && s.wyp && s.wyp.id && (s.done || teraz[k])) zajete[s.wyp.id] = k;
+        });
+        return wiersze.slice().sort(function (a, b){ return String(a.data).localeCompare(String(b.data)) || (Number(a.row) - Number(b.row)); })
+            .map(function (w){
+                const k = kkKlucz(w), s = slad[k] || {};
+                if (s.wyp) return { w: w, k: k, p: s.wyp };
+                if (!w.data) return { w: w, k: k, p: null };
+                const kand = wyp.filter(function (p){
+                    if (zajete[p.id] || !p.data_wyplaty || !eq(r2(p.kwota), r2(w.kwota))) return false;
+                    const d = kkDni(w.data, p.data_wyplaty);
+                    return d >= 0 && d <= GALX_OKNO_DNI;
+                }).sort(function (a, b){ return kkDni(w.data, a.data_wyplaty) - kkDni(w.data, b.data_wyplaty); });
+                if (!kand.length) return { w: w, k: k, p: null };
+                if (kand.length > 1 && kkDni(w.data, kand[0].data_wyplaty) === kkDni(w.data, kand[1].data_wyplaty))
+                    return { w: w, k: k, p: null, niejasne: 'dwie wypłaty z maila na ' + f2(w.kwota) + ' CHF z tego samego dnia ('
+                             + kand[0].wyplata + ', ' + kand[1].wyplata + ') — zaksięguj ręcznie' };
+                zajete[kand[0].id] = k;
+                const p = kand[0];
+                return { w: w, k: k, nowe: true,
+                         p: { id: String(p.id), wyplata: String(p.wyplata || ''), data_wyplaty: String(p.data_wyplaty || ''), kwota: r2(p.kwota) } };
+            });
+    }
+    // Zlecenie Galaxusa dla wiersza (klucz albo '' = do czlowieka).
+    function galxZlecenie(jobs, w){
+        let k = mkZlecenieWiersza(jobs, w.tab, w.row, '');
+        if (k) return k;
+        const d = mkDopasuj(mkCele(), w.marketplace || 'Galaxus CH', w.konto);
+        const cel = d && d.cel;
+        if (!cel || cel.kind !== 'galx') return '';
+        k = manDuplikat(jobs, cel, r2(Number(w.kwota)), w.data);
+        if (k){
+            if (jobs[k].zArkusza) return '';            // zlecenie na te kwote trzyma inny wiersz arkusza
+            jobs[k].zArkusza = { tab: w.tab, row: w.row, konto: w.konto, market: w.marketplace || '' };
+            return k;
+        }
+        k = 'SH_' + (cel.short || cel.mp) + '_' + w.data + '_' + Number(w.kwota).toFixed(2);
+        if (jobs[k]) return '';
+        jobs[k] = { ref: '', date: w.data, amount: r2(Number(w.kwota)), cur: cel.cur || 'CHF', mp: cel.mp, brand: cel.brand || '',
+                    short: cel.short || '', host: cel.host || '', kind: cel.kind, shop: cel.shop, label: cel.label || '', docs: null,
+                    payer: '', txId: '', hosty: null, status: 'new', msg: '', manual: true, manualAt: new Date().toISOString().slice(0, 10),
+                    zArkusza: { tab: w.tab, row: w.row, konto: w.konto, market: w.marketplace || '' } };
+        return k;
+    }
+    // Dane zlecenia z raportu z maila — to samo, co galxPass robi z raportem z portalu. true = „ready”.
+    async function galxDaneZMaila(j, p){
+        const f = await kkMost('GET', '/most/galx/plik?id=' + encodeURIComponent(p.id));
+        if (!f || !f.ok || !f.b64) throw new Error('Mailiani nie oddał pliku wypłaty ' + p.wyplata + (f && f.blad ? (' (' + f.blad + ')') : ''));
+        const rows = await galxXlsx(galxB64(f.b64));
+        const pr = mkParseGalx(rows, j.shop || 'Galaxus CH');
+        if (pr.err) throw new Error('raport wypłaty ' + p.wyplata + ': ' + pr.err);
+        const both = Object.keys(pr.ord).filter(function (o){ return pr.ref[o] != null; });
+        j.data = { galx: pr, shop: j.shop || 'Galaxus CH', gross: pr.gross, refund: pr.refund, net: pr.net, netOk: eq(pr.net, j.amount),
+                   ord: pr.ord, ref: pr.ref, unknown: {}, skipped: {}, full: true, both: both, pays: 1, split: false,
+                   rows: pr.rows.length, total: pr.rows.length, pages: 1, how: 'mail Galaxusa — ' + (f.nazwa || ('wypłata ' + p.wyplata)) };
+        j.note = 'VAT ' + (galxVat(j.shop || 'Galaxus CH') * 100).toFixed(1).replace('.', ',') + '% w kolumnie N'
+               + (pr.ded ? (' · potrącenia za obsługę zwrotów ' + f2(pr.ded) + ' — już w wypłacie') : '') + ' · raport z maila (Mailiani)';
+        j.status = eq(pr.net, j.amount) ? 'ready' : 'partial';
+        j.msg = eq(pr.net, j.amount) ? '' : ('suma z raportu ' + f2(pr.net) + ' ≠ ' + f2(j.amount) + ' z arkusza');
+        return j.status === 'ready';
+    }
+    // Import do 199 — sendImport (bez okna „confirm”), z ta sama kontrola duplikatu pliku co „Importuj”.
+    async function galxImport(k){
+        const jobs = jobsLoad(), j = jobs[k];
+        const c = setLoad()[setKey(j.mp, (j.data && j.data.shop) || j.shop)];
+        if (!c || !c.bank) return 'brak ustawienia importu dla ' + setKey(j.mp, j.shop);
+        const f = await impSameFile(j);
+        if (f && (f.exact || f.niesprawdzone))
+            return f.exact ? ('ta wypłata już stoi w paczce ' + (f.file_id || '?') + ' („' + (f.filename || '') + '”) — sprawdź ręcznie')
+                           : ('nie sprawdziłem duplikatu pliku (' + (f.opis || '?') + ') — spróbuję później');
+        j.__k = k;
+        mkWid.imp = true; mkKsiegZamekSync();
+        try { return await sendImport(j, c); }
+        finally { mkWid.imp = false; mkKsiegZamekSync(); }
+    }
+    // Ksiegowanie paczki — jak „▶ Zaksięguj paczki” (bookAllPackages): pozycje OK; CHECK i NOT FOUND zostaja (problem 'ksiegowanie').
+    async function galxKsieguj(k){
+        const j0 = jobsLoad()[k];
+        const impId = j0.impId;
+        let d = null;
+        for (let pr = 0; pr < 4; pr++){                 // prologistics dopasowuje wiersze chwile po imporcie
+            d = await impRows(impId);
+            if (d.rows.length && !d.rows.some(function (x){ return !String(x.state || '').trim(); })) break;
+            d = null;
+            await new Promise(function (r){ setTimeout(r, 5000); });
+        }
+        if (!d) return { czekaj: 'prologistics jeszcze dopasowuje wiersze paczki ' + impId };
+        const dup = d.rows.filter(function (x){ return String(x.already_imported) === '1' || String(x.already_imported_flag) === '1'; }).length;
+        if (dup) return { blad: 'w paczce ' + impId + ' ' + dup + ' wierszy już znanych systemowi — zaksięguj ręcznie po sprawdzeniu' };
+        const stop = mkTypBlokada(j0);
+        if (stop) return { blad: 'paczka ' + impId + ' wstrzymana: ' + stop };
+        const ok = d.rows.filter(function (x){ return String(x.state) === 'OK'; });
+        const chk = d.rows.filter(function (x){ return String(x.state) === 'CHECK'; }).length;
+        const nfRows = d.rows.filter(function (x){ return String(x.state) === 'NOT FOUND'; });
+        if (!ok.length) return { blad: 'w paczce ' + impId + ' nie ma pozycji OK (CHECK ' + chk + ', NOT FOUND ' + nfRows.length + ')' };
+        mkLog('galx', '▶ księguję paczkę ' + impId + ': OK ' + ok.length + (chk ? (', CHECK ' + chk) : '') + (nfRows.length ? (', NOT FOUND ' + nfRows.length) : ''));
+        mkImpBieg++; mkKsiegBieg++; mkKsiegZamekSync();
+        try { await impBook(impId, ok.map(function (x){ return x.id; }), mkKsBookOpcje(j0)); }
+        finally { mkImpBieg--; mkKsiegBieg--; mkKsiegZamekSync(); }
+        const jobs = jobsLoad();
+        const j = jobs[k];
+        j.booked = true;
+        j.checked = true;
+        j.msg = impMsgPoKsieg(j.msg) + ' · zaksięgowane ' + ok.length + ' poz.';
+        const nfZ = impNfZostaje(j, nfRows);
+        if (chk || nfZ)
+            mkProblemUstawW(j, 'ksiegowanie', 'księgowanie paczki ' + impId, 'zaksięgowane ' + ok.length + ' poz., ale zostały w paczce: '
+                + [chk ? ('CHECK ' + chk) : '', nfZ ? ('NOT FOUND ' + nfZ) : ''].filter(Boolean).join(', ') + ' — te pozycje nie weszły');
+        else mkProblemZdejmijZ(j, 'ksiegowanie');
+        jobsSave(jobs);
+        await shAfterBook(jobs, k);
+        try {
+            await mkPoKsiegowaniu([{ j: Object.assign({}, jobsLoad()[k], { __k: k }), rows: d.rows, nZaks: ok.length, nfRows: nfRows }]);
+        } catch (e){ mkLog('galx', '✖ po księgowaniu paczki ' + impId + ': ' + ((e && e.message) || e)); }
+        return { ok: true, nZaks: ok.length };
+    }
+    async function galxWiersz(x, slad){
+        const w = x.w, s = slad[x.k] || (slad[x.k] = { t: Date.now() });
+        s.t = Date.now();
+        if (s.done) return;
+        if (!w.data){ await kkNotka(w, s, 'Galaxus CH: wiersz bez daty wpływu — uzupełnij kolumnę Data, wtedy zaksięguję.'); return; }
+        if (!x.p){
+            const dni = kkDni(shDzisYmd(), w.data);
+            if (!s.notka) galxDiag('· ' + w.tab + ' w. ' + w.row + ' (' + w.data + ', ' + f2(w.kwota) + ' CHF): bez wypłaty z maila'
+                                   + (x.niejasne ? (' — ' + x.niejasne) : ''));
+            await kkNotka(w, s, x.niejasne ? ('Galaxus CH: ' + x.niejasne + '.')
+                : (dni > GALX_BRAK_MAILA_DNI
+                   ? ('Galaxus CH: brak maila z wypłatą na ' + f2(w.kwota) + ' CHF z ' + GALX_OKNO_DNI + ' dni przed wpływem — sprawdź kwotę '
+                      + 'w arkuszu i skrzynkę invoices@ (folder „Payments › Galaxus”) albo pobierz zestawienie z portalu („⬇ Pobierz zestawienia”).')
+                   : ('Galaxus CH: czekam na zestawienie z maila na ' + f2(w.kwota) + ' CHF (wypłata przychodzi mailem w dzień roboczy przed '
+                      + 'wpływem) — zaksięguję sam, gdy przyjdzie.')));
+            return;
+        }
+        const p = x.p;
+        if (x.nowe){
+            s.wyp = p;
+            mkLog('galx', 'wiersz ' + w.tab + ' w. ' + w.row + ' (' + w.data + ', ' + f2(w.kwota) + ' CHF) ↔ wypłata ' + p.wyplata + ' z ' + p.data_wyplaty);
+            galxSladSave(slad);
+            await galxMeldujMailiani(p.id, { opis: 'arkusz ' + w.tab + ' w. ' + w.row + ' — księguję', arkusz: { tab: w.tab, row: w.row, data: w.data } });
+        }
+        let jobs = jobsLoad();
+        let k = (s.k && jobs[s.k]) ? s.k : galxZlecenie(jobs, w);
+        if (!k){
+            await kkNotka(w, s, 'Galaxus CH: na ' + f2(w.kwota) + ' CHF jest już zlecenie w HUB-ie powiązane z innym wierszem arkusza — '
+                                + 'sprawdź w module Marketplace i zaksięguj ręcznie.', 'Nie');
+            return;
+        }
+        if (s.k !== k){ s.k = k; galxSladSave(slad); }
+        let j = jobs[k];
+        if (j.status !== 'done'){
+            // Poprawiona w arkuszu kwota albo data trafia do zlecenia (wiersz jest ten sam, slad nowy — klucz zawiera kwote i date).
+            j.amount = r2(Number(w.kwota)); j.date = w.data;
+            if (!(j.status === 'ready' && j.data && j.data.galx && eq(j.data.net, j.amount))){
+                let gotowe = false;
+                try { gotowe = await galxDaneZMaila(j, p); }
+                catch (e){ jobsSave(jobs); await kkNotka(w, s, 'Galaxus CH wypłata ' + p.wyplata + ': ' + ((e && e.message) || e)); return; }
+                jobsSave(jobs);
+                if (!gotowe){
+                    await kkNotka(w, s, 'Galaxus CH wypłata ' + p.wyplata + ': ' + j.msg + ' — popraw kwotę w arkuszu i wybierz znowu „' + KK_STAN + '”.', 'Nie');
+                    return;
+                }
+            } else jobsSave(jobs);
+            mkLog('galx', '▶ import wypłaty ' + p.wyplata + ' (' + f2(j.amount) + ' CHF, data ' + j.date + ')');
+            const r = await galxImport(k);
+            if (r !== true){
+                const t = String(r || '?');
+                if (t.charAt(0) === '⏳' || /spróbuję później/.test(t)){ mkLog('galx', '… ' + t); return; }
+                try { mkUstawProblem(k, 'import', 'import do prologistics', t); } catch (e){}
+                mkLog('galx', '✖ import wypłaty ' + p.wyplata + ': ' + t);
+                await kkNotka(w, s, 'Galaxus CH wypłata ' + p.wyplata + ': import nie poszedł — ' + t, 'Nie');
+                await galxMeldujMailiani(p.id, { opis: 'import nie poszedł: ' + t.slice(0, 200), problem: true });
+                return;
+            }
+            jobs = jobsLoad(); j = jobs[k];
+            mkLog('galx', '✔ wypłata ' + p.wyplata + ' zaimportowana — paczka ' + j.impId);
+            await galxMeldujMailiani(p.id, { opis: 'zaimportowane — paczka ' + j.impId + ', księguję', paczka: j.impId });
+        }
+        if (!j.booked){
+            if (!j.impId){ await kkNotka(w, s, 'Galaxus CH wypłata ' + p.wyplata + ': zlecenie bez numeru paczki — sprawdź w module Marketplace.', 'Nie'); return; }
+            let wyn;
+            try { wyn = await galxKsieguj(k); }
+            catch (e){ wyn = { blad: (e && e.message) || String(e) }; }
+            if (wyn.czekaj){ await kkNotka(w, s, 'Galaxus CH wypłata ' + p.wyplata + ': ' + wyn.czekaj + ' — zaksięguję przy następnym przebiegu.'); return; }
+            if (wyn.blad){
+                try { mkUstawProblem(k, 'ksiegowanie', 'księgowanie paczki ' + j.impId, wyn.blad); } catch (e){}
+                mkLog('galx', '✖ ' + wyn.blad);
+                await kkNotka(w, s, 'Galaxus CH wypłata ' + p.wyplata + ': ' + wyn.blad + '. Po poprawce wybierz znowu „' + KK_STAN + '”.', 'Nie');
+                await galxMeldujMailiani(p.id, { opis: 'do poprawy: ' + wyn.blad.slice(0, 240), problem: true, paczka: j.impId });
+                return;
+            }
+        } else await shAfterBook(jobsLoad(), k);          // zaksiegowane wczesniej (recznie) — arkusz jeszcze na „Zaksięguj”
+        const fin = jobsLoad()[k];
+        const prob = fin.problemy && fin.problemy.ksiegowanie;
+        // Comments: „Import <nr>” z linkiem do paczki (03.12.2026); bez problemu — zdjęta notatka HUB-a („czekam …”).
+        const npacz = galxNotatkaPaczki(fin.impId);
+        const zapisW = { tab: w.tab, row: w.row };
+        if (npacz) zapisW.notatki = [npacz];
+        if (!prob) zapisW.problemUsun = 'ksiegowanie';
+        if (npacz || !prob){ try { await shTodoSet([zapisW]); } catch (e){ mkLog('galx', '⚠ link do paczki w Comments: ' + ((e && e.message) || e)); } }
+        s.done = true; s.notka = ''; s.t = Date.now(); galxSladSave(slad);
+        const opis = '✔ zaksięgowane: wypłata ' + p.wyplata + ' z ' + p.data_wyplaty + ', ' + f2(w.kwota) + ' CHF, paczka ' + fin.impId
+                   + ' — arkusz ' + w.tab + ' w. ' + w.row + (prob ? (' · ' + prob.tekst) : '');
+        mkLog('galx', opis);
+        await galxMeldujMailiani(p.id, { opis: opis, zaksiegowane: true, paczka: fin.impId, arkusz: { tab: w.tab, row: w.row, data: w.data } });
+    }
+    async function galxPrzebieg(){
+        if (!onProlo) return;
+        if (galxBiegnie){ galxDiag('· pomijam: poprzedni przebieg Galaxusa jeszcze trwa'); return; }
+        const zajete = [MK_PULLING ? 'pobieranie list kont' : '', mkPrzelotTrwa() ? 'pobieranie zestawień' : '', mkBrakiTrwa() ? 'dopis braków do arkusza' : '',
+                        mkKsiegTuTrwa() ? 'księgowanie/import w tej karcie' : '', (mkImpBieg || mkKsiegBieg) ? 'zapis z widoku paczki' : '',
+                        refBusy ? 'księgowanie zwrotów' : '', mkZamekInny(MK_KSIEG_ZAMEK) ? 'księgowanie/import w innej karcie' : '',
+                        mkZamekInny(GALX_ZAMEK) ? 'Galaxus w innej karcie' : ''].filter(Boolean);
+        if (zajete.length){ galxDiag('· pomijam przebieg: trwa ' + zajete.join(', ')); return; }
+        galxBiegnie = true;
+        let oddaj = null;
+        try {
+            let m;
+            try { m = await kkMost('GET', '/most/galx'); }
+            catch (e){ galxMostStan = String((e && e.message) || e); galxDiag('· Mailiani: ' + galxMostStan); return; }   // bez Mailiani — nic do roboty
+            if (!m || !m.ok || m.inna_karta){
+                galxMostStan = m && m.inna_karta ? 'Galaxusa księguje inna karta' : 'Mailiani bez listy';
+                galxDiag('· ' + galxMostStan);
+                return;
+            }
+            galxMostStan = 'ok';
+            const wyp = (m.wyplaty || []).filter(function (p){ return p && p.id && p.kwota != null && p.data_wyplaty; });
+            let nowe = false;
+            wyp.forEach(function (p){ if (!galxZnane[p.id]){ galxZnane[p.id] = 1; nowe = true; } });
+            const slad0 = galxSladLoad();
+            const otwarte = Object.keys(slad0).some(function (k){ return slad0[k] && !slad0[k].done; });
+            // Wyplaty z maila czekaja na „Zaksięguj” → arkusz co przebieg (5 min, nie rzadziej niz co 2 min); bez wyplat — co 10 min.
+            if (!nowe && !otwarte && !wyp.length && Date.now() - galxArkOstatnio < GALX_ARKUSZ_CO_MS) return;
+            if (!nowe && Date.now() - galxArkOstatnio < 2 * 60000) return;
+            oddaj = mkZamekTrzymaj(GALX_ZAMEK, 180000);
+            galxArkOstatnio = Date.now();
+            const ark = await kkArkusz();
+            if (ark.stare){ galxDiag('· odbiornik arkusza (' + ark.stare + ') nie zna stanu „' + KK_STAN + '” — wdróż nową wersję Apps Scriptu'); return; }
+            const slad = galxSladLoad();
+            const wGalx = ark.rows.filter(galxCzyGalx);
+            const pary = galxDopasuj(wGalx, wyp, slad);
+            galxDiag('· arkusz: wierszy „' + KK_STAN + '” ' + ark.rows.length + ', z tego Galaxus ' + wGalx.length
+                     + (wGalx.length ? (' (' + wGalx.map(function (w){ return w.tab + ' w. ' + w.row + ' ' + w.data + ' ' + f2(w.kwota); }).join('; ') + ')') : '')
+                     + ' · wypłat z maila ' + wyp.length + ' · połączonych ' + pary.filter(function (x){ return x.p; }).length);
+            for (let i = 0; i < pary.length; i++){
+                if (mkPrzelotTrwa() || mkBrakiTrwa()) break;    // przelot albo dopis braków ruszyl w innej karcie — dokonczymy pozniej
+                try { await galxWiersz(pary[i], slad); }
+                catch (e){ mkLog('galx', '✖ wiersz ' + pary[i].w.tab + ' w. ' + pary[i].w.row + ': ' + ((e && e.message) || e)); }
+                galxSladSave(slad);
+            }
+            if (pary.length) render();
+        } catch (e){
+            mkLog('galx', '✖ Galaxus CH: ' + ((e && e.message) || e));
+        } finally {
+            if (oddaj) oddaj();
+            galxBiegnie = false;
         }
     }
     // ================= OBI CH z maila (01.12.2026) =================
@@ -50417,6 +50752,7 @@
     }
     async function mkMailianiPrzebieg(){
         try { await obiPrzebieg(); } catch (e){}
+        try { await galxPrzebieg(); } catch (e){}
         try { await kkPrzebieg(); } catch (e){}
     }
     if (onProlo) setTimeout(function (){
@@ -51534,6 +51870,22 @@
         { mp: 'Wayfair',        ok: true,  payer: /WAYFAIR/i,
           ref: /reason\s*for\s*payment:\s*((?:[A-Z]{2})?\d{6,})/i,
           brand: 'Wayfair', short: 'Wayfair', host: 'partners.wayfair.com', kind: 'wayf', shop: 'Wayfair DE' },
+        // bol.com placi raz w miesiacu jako „BOLCOM BV", tytul: „Payment bol.com <faktura>
+        // and <reklama>. Refer to sales account (1745859) for the invoice." (wyciag Postbank
+        // 36476036, wplata 102 763,62 z 02.12.2026 — pierwszy wgrany wyciag tego konta; dotad
+        // zlecenie bol szlo tylko z arkusza albo z „+ Dodaj wpłatę", decyzja 08.10.2026, i te
+        // drogi zostaja). Rozliczenie i tak dobieramy po KWOCIE (bolPass) — referencja jest
+        // kluczem zlecenia i trafia do Comments arkusza. To numer faktury ALL_IN_ONE, ten sam,
+        // ktory portal oddaje jako id na liscie faktur. Wyciag lamie go spacja w srodku
+        // („39168670714 42"), wiec wzorzec wymaga po numerze „and" albo kropki — surowy tekst
+        // wtedy nie trafia i numer sklada dopiero przebieg po sklejeniu (mkDetect probuje obu).
+        // Bez „\b" po „and": po sklejeniu za „and" stoi od razu cyfra, a miedzy literka
+        // i cyfra granicy slowa nie ma. Przed 08.2025 tytul bywal bez reklamy — wtedy numer
+        // konczy kropka. Platnik z granicami slow: /BOL\s*COM/ bez nich trafialby w srodek
+        // „SYMBOL COMPANY".
+        { mp: 'Bol',            ok: true,  payer: /\bBOLCOM\b|\bBOL\s*\.?\s*COM\b/i,
+          ref: /Payment\s*bol\s*\.?\s*com\s*(\d{6,}?)\s*(?:and|[.,])/i,
+          brand: 'Bol', short: 'Bol', host: 'partner.bol.com', kind: 'bol', shop: 'Bol NL', cur: 'EUR' },
         // Joybuy wchodzi do banku jako „JINGDONG RETAIL GERMANY GMBH". To sprzedaz
         // hurtowa: jeden przelew = jedna faktura = jeden auftrag, wiec NIE MA zadnego
         // rozliczenia do pobrania ani paczki importu. Numer z tytulu przelewu to numer
@@ -51784,6 +52136,9 @@
         // „ark" = etykieta w arkuszu marketplace. Wplata bez zlecenia i tak ma tam stac —
         // dopisuje ja „Dociągnij braki" (i automat po wgraniu wyciagu).
         { mp: 'Wayfair',        ok: false, payer: /WAYFAIR/i, ark: 'Wayfair DE' },
+        // bol z tytulem bez numeru faktury (inny ksztalt przelewu) — wplata ma chociaz
+        // zostac nazwana i trafic do arkusza („Bol NL", konto 1329).
+        { mp: 'Bol',            ok: false, payer: /\bBOLCOM\b|\bBOL\s*\.?\s*COM\b/i, ark: 'Bol NL' },
         // Shöpping AT — wyplaty z portalu wplywaja na HVB DE (22889389) od „Oesterreichische Post AG" z tytulem
         // „SHOEPPING automatische Ausz ahlung von Konto BA329S9223…" (25 wplat 02–07.2026, 48 874,02). Zlecenie Shöpping
         // powstaje TYLKO z wiersza arkusza (kind 'shoep' w MK_MAN) — z wyciagu go nie zakladamy (decyzja 26.10.2026),
@@ -121932,13 +122287,28 @@
             var limit = ile || 60000;
             // `do` = do kiedy czekamy. Karta eupago nie wezmie zlecenia, ktorego termin minal albo zaraz minie —
             // dotad brala zlecenia do 5 minut wstecz, takze takie, na ktore modul juz nie czekal.
-            var z = { id: id, op: op, kiedy: Date.now(), do: Date.now() + limit };
+            // `ver` — karta eupago (init_zwrop) odmawia zlecenia z innej wersji ZANIM cokolwiek zrobi (03.12.2026).
+            var z = { id: id, op: op, kiedy: Date.now(), do: Date.now() + limit, ver: ZW_VER };
             Object.keys(dane || {}).forEach(function (k){ z[k] = dane[k]; });
             // ADRES: karta eupago z ostatniego pulsu (puls co 0,7 s) — wykona tylko ona, choc otwartych kart jest kilka.
             // Bez swiezego pulsu zlecenie idzie bez adresu; wezmie je karta otwarta w trakcie czekania (init_zwrop).
             var p0 = puls();
             pulsObserwuj(p0);
             if (p0 && p0.karta && p0.czas && Date.now() - p0.czas < 5000) z.karta = p0.karta;
+            // WERSJA PRZED WYSLANIEM (03.12.2026). Rozjazd wersji wychodzil dotad dopiero w ODPOWIEDZI — gdy karta eupago
+            // polecenie juz wykonala. 02.12 karta prologistics na 5.63.35 kazala karcie na 5.63.36 wyjac z archiwum piec
+            // platnosci: karta je wyjela, modul uznal to za blad i przerwal; po odswiezeniu zwroty poszly, ale platnosci
+            // zostaly poza archiwum i wrocily w imporcie eupago. Swiezy puls z inna wersja = nic nie wysylamy.
+            if (p0 && p0.czas && Date.now() - p0.czas < 5000 && p0.ver && ZW_VER !== '?' && String(p0.ver) !== String(ZW_VER)){
+                var ow = 'karta clientes.eupago.pt pracuje na wersji ' + p0.ver + ', a ta karta prologistics na ' + ZW_VER
+                       + ' — NIC NIE WYSŁAŁEM („' + (OP_NAZWY[op] || op) + '”). Odśwież obie karty, żeby miały tę samą wersję '
+                       + 'HUB-a, i spróbuj ponownie.';
+                dz('MOST ✋ wstrzymane — rozjazd wersji', op, pulsOpis(), 'refid=' + (dane && dane.refid || '—'));
+                var ew = new Error(ow);
+                ew.nicNieWyslane = true; ew.wersja = true;
+                zle(ew);
+                return;
+            }
             if (op === 'refund'){
                 // ZWROT tylko z adresem i tylko wtedy, gdy zadna karta eupago nie liczy starym kodem. Bez slowa „IBAN"
                 // w tresci: wolajacy rozpoznaje po nim odmowe „trzeba przelewu" i ponawia zwrot przelewem.
@@ -121980,9 +122350,12 @@
                         zle(bw);
                         return;
                     }
-                    zle(new Error('karta panelu eupago pracuje na wersji ' + o2.ver
+                    // `wykonane` — karta zglosila wykonanie (np. odarchiwizowanie): stan platnosci JUZ sie zmienil.
+                    var em = new Error('karta panelu eupago pracuje na wersji ' + o2.ver
                                 + ', a moduł na ' + ZW_VER
-                                + ' — ODŚWIEŻ kartę clientes.eupago.pt i spróbuj ponownie'));
+                                + ' — ODŚWIEŻ kartę clientes.eupago.pt i spróbuj ponownie');
+                    em.wersja = true; em.wykonane = !!o2.ok;
+                    zle(em);
                     return;
                 }
                 dz('MOST ←', op, o2.ok ? 'OK' : ('BŁĄD: ' + (o2.err || '?')),
@@ -123474,6 +123847,38 @@
     // Zwrot o NIEZNANYM skutku: karta eupago wziela zlecenie, a odpowiedz nie przyszla na czas. Bez ponowienia,
     // bez archiwizacji i bez zapisu skutkow — kazdy z tych krokow zaklada wiedze, ktorej nie mamy. Stan „fail"
     // nie pozwala zwrocic jeszcze raz bez „Sprawdź", a ta kontrola (euZwroty) widzi zwroty z eupago.
+    // SLAD „WYJETA Z ARCHIWUM PRZEZ HUB" (03.12.2026). Zasada „nie my ja wyjelismy — nie nam ja chowac" chroni platnosc,
+    // ktora nigdy nie byla w archiwum (np. jeszcze niezaimportowana — archiwizacja ukrylaby ja przed importem). Ale
+    // „my" znaczylo dotad „w TYM przebiegu": 02.12 przerwany przebieg wyjal piec platnosci, nastepny zastal je poza
+    // archiwum, zrobil zwroty i ich nie odlozyl — wrocily w imporcie eupago 03.12. Teraz slad (refid -> czas, numer)
+    // zapisujemy PRZED wyslaniem odarchiwizowania (wynik bywa nieznany), zdejmujemy po udanej archiwizacji; platnosc
+    // poza archiwum ze sladem traktujemy jak wyjeta przez nas.
+    var ODARCH_SLAD = 'zwr_odarch_slad';
+    var ODARCH_TRZYMAJ_MS = 30 * 24 * 3600 * 1000;
+    function odarchCzytaj(){
+        var o = null;
+        try { o = JSON.parse(gmGet(ODARCH_SLAD, '') || 'null'); } catch (e){ o = null; }
+        if (!o || typeof o !== 'object') o = {};
+        var t = Date.now();
+        Object.keys(o).forEach(function (k){ if (!o[k] || !o[k].t || t - o[k].t > ODARCH_TRZYMAJ_MS) delete o[k]; });
+        return o;
+    }
+    function odarchUstaw(refid, nr){
+        if (!refid) return;
+        var o = odarchCzytaj();
+        o[String(refid)] = { t: Date.now(), nr: String(nr || '') };
+        gmSet(ODARCH_SLAD, JSON.stringify(o));
+    }
+    function odarchUsun(refid){
+        var o = odarchCzytaj();
+        if (o[String(refid)]){ delete o[String(refid)]; gmSet(ODARCH_SLAD, JSON.stringify(o)); }
+    }
+    function odarchWez(refid){ return refid ? (odarchCzytaj()[String(refid)] || null) : null; }
+    // Odlozenie do archiwum zawsze ta droga — udane zdejmuje slad.
+    async function archiwizuj(r){
+        await mostem('archive', { refid: r.refid });
+        odarchUsun(r.refid);
+    }
     function zwrotNiepewny(r, msg){
         r.st = 'fail';
         r.zwrotNiepewny = true;
@@ -123541,17 +123946,36 @@
         // biezacej jest juz dostepna — proba wyjecia jej stamtad tylko by odbila.
         if (r.archiwum){
             r.krok = 'odarchiwizowuję'; render();
+            odarchUstaw(r.refid, r.nr);                 // slad PRZED wyslaniem — wynik bywa nieznany
             try {
                 await mostem('unarchive', { refid: r.refid });
                 odarch = true;
             } catch (e){
+                // Rozjazd wersji kart: dalej nie idziemy (kazde nastepne polecenie odbije sie tak samo). Gdy karta eupago
+                // zdazyla wyjac platnosc (wykonane), slad zostaje — po odswiezeniu kart nastepne podejscie ja odlozy.
+                if (e && (e.nicNieWyslane || e.wersja)){
+                    r.st = 'fail';
+                    if (e.nicNieWyslane) odarchUsun(r.refid);
+                    dopisz(r, String(e.message || e) + (e.wykonane
+                        ? ' Płatność ZOSTAŁA wyjęta z archiwum — po odświeżeniu kart zwróć ją jeszcze raz przez HUB (odłoży ją do archiwum) '
+                          + 'albo zarchiwizuj ją ręcznie w panelu.'
+                        : ''));
+                    return;
+                }
                 // „erro" to najczesciej „juz odarchiwizowana" — resztka po wczesniejszej
                 // nieudanej probie. Zwrot idzie na trid i stan archiwum go nie blokuje,
                 // wiec przerywanie tutaj kosztowaloby cale podejscie bez powodu.
-                // odarch zostaje FALSE: skoro nie my ja wyjelismy, nie nam ja chowac.
+                // Przy „Sprawdź" platnosc LEZALA w archiwum, wiec po wszystkim ma tam wrocic (03.12.2026: dotad
+                // zostawala poza nim — „nie my ja wyjelismy").
+                odarch = true;
                 dopisz(r, 'odarchiwizowanie nie przeszło (' + e.message
-                        + ') — próbuję dalej, płatność mogła już być wyjęta');
+                        + ') — próbuję dalej, płatność mogła już być wyjęta; na koniec wróci do archiwum');
             }
+        } else if (odarchWez(r.refid)){
+            var sl = odarchWez(r.refid);
+            odarch = true;
+            dopisz(r, 'płatność jest poza archiwum, bo wyjął ją HUB ' + new Date(sl.t).toLocaleString('pl-PL').slice(0, 17)
+                    + ' w przebiegu, który się nie skończył — na koniec wróci do archiwum');
         } else {
             dopisz(r, 'płatność nie była w archiwum — pomijam odarchiwizowanie');
         }
@@ -123562,7 +123986,7 @@
             if (!r.trid) throw new Error('szczegóły płatności nie podały trid');
         } catch (e){
             r.st = 'fail'; dopisz(r, e.message);
-            if (odarch) { try { await mostem('archive', { refid: r.refid }); dopisz(r, 'zarchiwizowana z powrotem'); } catch (e2){ dopisz(r, 'UWAGA: została odarchiwizowana'); } }
+            if (odarch) { try { await archiwizuj(r); dopisz(r, 'zarchiwizowana z powrotem'); } catch (e2){ dopisz(r, 'UWAGA: została odarchiwizowana'); } }
             return;
         }
         r.krok = 'wysyłam zwrot'; render();
@@ -123620,7 +124044,7 @@
                     if (e3 && e3.niepewne){ zwrotNiepewny(r, String(e3.message || e3)); return; }
                     r.st = 'fail'; dopisz(r, 'zwrot przelewem też odrzucony: ' + ((e3 && e3.message) || e3));
                     if (odarch){
-                    try { await mostem('archive', { refid: r.refid }); dopisz(r, 'zarchiwizowana z powrotem'); }
+                    try { await archiwizuj(r); dopisz(r, 'zarchiwizowana z powrotem'); }
                         catch (e4){ dopisz(r, 'UWAGA: została odarchiwizowana — zarchiwizuj ręcznie'); }
                     }
                     return;
@@ -123631,7 +124055,7 @@
                         + (/iban/i.test(msg)
                            ? ' — a IBAN-u nie ma ani w Refund request, ani w komentarzach' : ''));
                 if (odarch){
-                try { await mostem('archive', { refid: r.refid }); dopisz(r, 'zarchiwizowana z powrotem'); }
+                try { await archiwizuj(r); dopisz(r, 'zarchiwizowana z powrotem'); }
                     catch (e2){ dopisz(r, 'UWAGA: została odarchiwizowana — zarchiwizuj ręcznie'); }
                 }
                 return;
@@ -123642,7 +124066,8 @@
         // Zwrot przeszedl — odkladamy platnosc tam, skad ja wzielismy. Robimy to ZAWSZE,
         // nie tylko po niepowodzeniu: modul ja odarchiwizowal, wiec modul ja archiwizuje.
         if (!odarch){
-            // Nie my ja wyjelismy — nie nam ja chowac. Zostawiamy stan taki, jaki byl.
+            // Platnosc nie lezala w archiwum i nie wyjal jej HUB (brak sladu) — nie nam ja chowac. Zostawiamy stan taki,
+            // jaki byl (np. platnosc jeszcze niezaimportowana: archiwizacja ukrylaby ja przed importem).
             dopisz(r, 'zwrot wykonany');
             await zapiszPoZwrocie(r);
             r.st = 'done'; r.krok = '';
@@ -123650,7 +124075,7 @@
         }
         r.krok = 'archiwizuję z powrotem'; render();
         try {
-            await mostem('archive', { refid: r.refid });
+            await archiwizuj(r);
             dopisz(r, 'zwrot wykonany, płatność zarchiwizowana z powrotem');
             await zapiszPoZwrocie(r);
             r.st = 'done'; r.krok = '';
@@ -124955,7 +125380,29 @@
             wykonajZlecenie(z);
         }, ZAJ_CZEKAJ_MS);
     }
+    // WERSJA PRZED WYKONANIEM (03.12.2026). Dotad karta wykonywala zlecenie z karty prologistics na innej wersji,
+    // a rozjazd wychodzil dopiero po drugiej stronie, w odpowiedzi — 02.12 piec platnosci zostalo tak wyjetych z archiwum,
+    // choc modul uznal to za blad. Teraz inna wersja = nic nie robimy. Zlecenie BEZ numeru wersji przychodzi z karty
+    // prologistics sprzed tej poprawki: operacji zmieniajacych stan (archiwum, zwrot) od niej nie bierzemy.
+    var OP_ZMIENIA = { unarchive: 1, archive: 1, refund: 1 };
+    function rozjazdWersji(z){
+        if (!ZWOP_VER || ZWOP_VER === '?') return '';
+        if (z.ver) return (String(z.ver) !== String(ZWOP_VER))
+            ? ('karta prologistics pracuje na wersji ' + z.ver + ', a ta karta eupago na ' + ZWOP_VER
+               + ' — NIC NIE ZROBIŁEM. Odśwież obie karty i spróbuj ponownie.')
+            : '';
+        return OP_ZMIENIA[z.op]
+            ? ('zlecenie z karty prologistics na starszym kodzie HUB-a (bez numeru wersji) — NIC NIE ZROBIŁEM. '
+               + 'Odśwież kartę prologistics i spróbuj ponownie.')
+            : '';
+    }
     function wykonajZlecenie(z){
+        var odmW = rozjazdWersji(z);
+        if (odmW){
+            odpowiedz(z.id, false, { err: odmW, wersja: true });
+            chmurka('HUB: ' + z.op + ' — ' + odmW, '#a10000', 12000);
+            return;
+        }
         chmurka('HUB: ' + z.op + '…', '#332524', 4000);
         wykonaj(z).then(function (d){
             odpowiedz(z.id, true, d || {});
@@ -130987,7 +131434,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = 'c6fba54 · 02.12.2026 11:26';
+    const HUB_BUDOWA = '2a99502 · 03.12.2026 12:09';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -133395,12 +133842,31 @@
     var MOST_KEY = 'cod_mailiani';                 // { klucz, wl }
     var MOST_LOCK = 'cod_mailiani_karta';          // { karta, t } — pyta jedna karta naraz
     var MOST = { trwa: false, czas: '', stan: '', blad: '', auto: null };
-    var MOST_CACHE = { listy: {}, wiersze: {}, auf: {} };   // listy paczek 5 min, wiersze paczek 30 min, open auftragu 30 min
+    var MOST_CACHE = { listy: {}, wiersze: {}, auf: {}, track: {} };   // listy paczek 5 min, wiersze paczek 30 min, open auftragu i auftrag z numeru przesyłki 30 min
     // Czy auftragi z pliku są już opłacone (open amount 0). Najwyżej 4 auftragi na zestawienie (strona auftragu jest ciężka),
     // wynik w pamięci 30 min. { n: ile opłaconych, z: ile sprawdzonych, nr: [opłacone] }.
+    // Pozycja bez numeru auftragu u przewoźnika z numerem przesyłki (P.track): auftrag z wyszukiwarki po numerze przesyłki
+    // (szukajTrack), tylko jednoznaczny. NoLimit bez kolumny BORDERO (02.12.2026: „FW: COD 23/11/2026: 15839,00” — trzy przesyłki
+    // NL…, każda daje jeden auftrag z open 0, zespół zaksięgował ręcznie z BNP), a Mailiani pokazywał „Gotowe do importu”.
+    // Przesyłka, której wyszukiwarka nie rozstrzyga (zero albo kilka auftragów), liczy się jako sprawdzona i NIE opłacona —
+    // jeden znaleziony opłacony auftrag na trzy pozycje nie zatrzyma importu.
     async function mostOplacone(wyn){
-        var nr = [], wynik = { n: 0, z: 0, nr: [] };
+        var nr = [], wynik = { n: 0, z: 0, nr: [] }, P = COD_PRZEW[wyn.przew] || {}, zTr = {};
         (wyn.poz || []).forEach(function (p){ if (p.auf && nr.indexOf(p.auf) < 0 && nr.length < 4) nr.push(p.auf); });
+        if (P.track){
+            var bezAuf = (wyn.poz || []).filter(function (p){ return !p.auf && String(p.opis || '').trim(); });
+            for (var s = 0; s < bezAuf.length && s < 8 && nr.length + wynik.z < 4; s++){
+                var tn = String(bezAuf[s].opis).trim(), c = MOST_CACHE.track[tn];
+                if (!c || Date.now() - c.t > 1800000){
+                    var nums = [];
+                    try { nums = await szukajTrack(tn); } catch (ex){ nums = []; }
+                    c = MOST_CACHE.track[tn] = { t: Date.now(), nums: nums };
+                    if (!document.hidden) await czekaj(150);
+                }
+                if (c.nums.length === 1){ if (nr.indexOf(c.nums[0]) < 0){ nr.push(c.nums[0]); zTr[c.nums[0]] = tn; } }
+                else wynik.z++;
+            }
+        }
         for (var i = 0; i < nr.length; i++){
             var e = MOST_CACHE.auf[nr[i]];
             if (!e || Date.now() - e.t > 1800000){
@@ -133412,7 +133878,7 @@
             }
             if (e.open == null) continue;
             wynik.z++;
-            if (Math.abs(e.open) < 0.005){ wynik.n++; wynik.nr.push(nr[i]); }
+            if (Math.abs(e.open) < 0.005){ wynik.n++; wynik.nr.push(nr[i] + (zTr[nr[i]] ? ' (' + zTr[nr[i]] + ')' : '')); }
         }
         return wynik;
     }
@@ -133449,7 +133915,8 @@
                     method: metoda, url: MOST_URL + sciezka, timeout: 20000,
                     // X-Mailiani-Karta: Mailiani wydaje pracę jednej karcie naraz (dzierżawa po swojej stronie) — blokada
                     // w GM między kartami spóźnia się i 27.11.2026 dwie karty zaimportowały HDT dwa razy (2372733/2372734)
-                    headers: { 'X-Mailiani-Klucz': u.klucz || MOST_KLUCZ_WBUD, 'X-Mailiani-Karta': COD_KARTA, 'Content-Type': 'application/json' },
+                    headers: { 'X-Mailiani-Klucz': u.klucz || MOST_KLUCZ_WBUD, 'X-Mailiani-Karta': COD_KARTA,
+                               'X-Mailiani-Budowa': hubBudowaKlucz(), 'Content-Type': 'application/json' },
                     data: cialo ? JSON.stringify(cialo) : undefined,
                     onload: function (r){
                         var j = null; try { j = JSON.parse(r.responseText); } catch (e){}
@@ -133467,10 +133934,15 @@
         mostReq('POST', '/most/wynik', { id: id, paczka: paczka || '', opis: opis || '', zakonczone: !!zakonczone, zaksiegowane: !!zaksiegowane })
             .catch(function (e){ log('✖ Mailiani (wynik):', (e && e.message) || e); });
     }
+    // Zamek „pyta jedna karta naraz” niesie znacznik budowy kopii (hubBudowaKlucz, „rrrrmmddggmm”; bez znacznika „0”).
+    // Karta z NOWSZĄ kopią przejmuje go od razu: karta otwarta przed wklejeniem kopii odświeża zamek co 20 s, więc nowa kopia
+    // nie pytała Mailiani wcale i przejęcie mostu po znaczniku (Mailiani) nie miało szans zadziałać (02.12.2026: marketplace'y
+    // już w karcie z kopią 12:41, COD dalej w starej karcie „bez znacznika budowy”). Ta sama albo starsza kopia — jak dotąd.
+    function mostZamek(t){ return { karta: COD_KARTA, t: t || Date.now(), budowa: hubBudowaKlucz() }; }
     function mostMoge(){
-        var l = jGet(MOST_LOCK), t = Date.now();
-        if (l.karta && l.karta !== COD_KARTA && t - (Number(l.t) || 0) < 300000) return false;
-        jSet(MOST_LOCK, { karta: COD_KARTA, t: t });
+        var l = jGet(MOST_LOCK), t = Date.now(), b = hubBudowaKlucz();
+        if (l.karta && l.karta !== COD_KARTA && t - (Number(l.t) || 0) < 300000 && !(b > String(l.budowa || '0'))) return false;
+        jSet(MOST_LOCK, mostZamek(t));
         return true;
     }
     async function mostLista(bank){
@@ -133485,7 +133957,7 @@
         if (e && Date.now() - e.t < 1800000) return e.rows;
         var d = await paczka(fileId);
         MOST_CACHE.wiersze[fileId] = { t: Date.now(), rows: d.rows };
-        jSet(MOST_LOCK, { karta: COD_KARTA, t: Date.now() });   // długi pierwszy przebieg — druga karta nie wchodzi w środek
+        jSet(MOST_LOCK, mostZamek());   // długi pierwszy przebieg — druga karta nie wchodzi w środek
         if (!document.hidden) await czekaj(120);   // karta w tle: Chrome dławi minutniki do 1/min — 20 paczek = 20 minut
         return d.rows;
     }
@@ -133618,7 +134090,7 @@
         // klucz jest wbudowany (MOST_KLUCZ_WBUD) — most działa bez wklejania; bez Mailiani na komputerze szybkie pytania milkną
         if ((u.wl === false && !reczny) || MOST.trwa || (szybki && MOST.brak)) return;
         if (!reczny && !mostMoge()) return;
-        if (reczny) jSet(MOST_LOCK, { karta: COD_KARTA, t: Date.now() });
+        if (reczny) jSet(MOST_LOCK, mostZamek());
         var poprz = { stan: MOST.stan, czas: MOST.czas };
         MOST.trwa = true;
         if (!szybki){ MOST.blad = ''; MOST.stan = 'pytam Mailiani…'; if (panel.style.display === 'block') rysuj(); }
