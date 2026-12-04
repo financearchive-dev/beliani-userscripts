@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.37
+// @version      5.63.38
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -5639,6 +5639,23 @@
                 }
                 continue;
             }
+            // Płatność MINUSOWA tej kwoty z tą datą już stoi na auftragu — to ślad ścieżki VAT
+            // z wcześniejszego przebiegu, który wyzerował open amount. Bez tej kontroli drugie
+            // podejście (po „BEZ potwierdzenia") kończyło się fałszywym „Brak ticketu — nic nie
+            // poszło", a gdy ticket istniał — DRUGĄ notą (03.12.2026: auftrag 16128390, nota
+            // 1269648 obok płatności -60.24). Tylko wiersze minusowe: wpłata rozliczenia bywa
+            // równa kwocie zwrotu i nosi tę samą datę, więc hasExistingVatRefund by tu kłamało.
+            const juzMinus = (payments.rows || []).some(r => r.date === String(bookingDate || '').trim()
+                && r.amountNum < 0 && Math.abs(Math.abs(r.amountNum) - expectedAbs) < 0.005);
+            if (juzMinus) {
+                return {
+                    applicable: true, auctionUrl,
+                    openAmount: payments.openAmount, expectedAbs, diff: 0,
+                    overTolerance: false, vatReason: 'existing-minus-payment',
+                    alreadyBooked: true,
+                    search
+                };
+            }
             if (payments.openAmount == null || payments.openAmount >= 0) continue; // tylko nadpłata (ujemny open)
             const openAbs = Math.abs(payments.openAmount);
             const diff = openAbs - expectedAbs;
@@ -9780,7 +9797,10 @@
 
             if (previewRows[i].alreadyBooked && previewRows[i].existingRefund) {
                 const desc = describeExistingRefund(previewRows[i].existingRefund);
-                logRow.innerHTML = `ℹ️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — Ticket #${previewRows[i].ticketId} — już zaksięgowane: ${desc}. Pomijam.`;
+                // Pozycja ścieżki VAT nie ma ticketu (ticketId = null) — „Ticket #null" wyglądałby
+                // jak awaria. Pokazujemy, GDZIE zwrot stoi: na auftragu, jako płatność minusowa.
+                const gdzie = previewRows[i].vatRefund ? 'Zwrot nadpłaty z tytułu VAT (płatność na auftragu)' : `Ticket #${previewRows[i].ticketId}`;
+                logRow.innerHTML = `ℹ️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — ${gdzie} — już zaksięgowane: ${desc}. Pomijam.`;
                 logRow.style.color = '#2563eb';
                 updateRow(i);
                 already++;
@@ -9807,7 +9827,10 @@
                         already++;
                     } else if (previewRows[i].booked) {
                         const _ex = vatExtraText(previewRows[i]);
-                        logRow.innerHTML = `[W${workerLabel}] ` + `✅ <strong>${row.orderNumber}</strong>${zn} — Zwrot nadpłaty z tytułu VAT: ${(-Math.abs(parseFloat(row.amount))).toFixed(2)} → konto ${row.accountNum}, ${row.bookingDate}${_ex}`;
+                        // „zaksięgowano" MUSI stać w tekście: po tym słowie moduł Marketplace (KS_POTW)
+                        // uznaje pozycję za potwierdzoną. Bez niego 7 pozycji ścieżki VAT szło do
+                        // „BEZ potwierdzenia" i na drugie podejście (Empik 03.12.2026, dubel 16128390).
+                        logRow.innerHTML = `[W${workerLabel}] ` + `✅ <strong>${row.orderNumber}</strong>${zn} — zaksięgowano na auftragu (Zwrot nadpłaty z tytułu VAT): ${(-Math.abs(parseFloat(row.amount))).toFixed(2)} → konto ${row.accountNum}, ${row.bookingDate}${_ex}`;
                         logRow.style.color = (previewRows[i].vatOverTolerance || previewRows[i].vat8100Failed) ? '#d97706' : '#16a34a';
                         ok++;
                     } else {
@@ -33057,7 +33080,7 @@
         var BC_LBL = ["Recipient's account", 'Recipient bank', 'Recipient address', 'Name and address of recipient',
             'Debit account', 'Transfer amount', 'Amount', 'Execution date', 'Execution', 'Transfer option',
             'Status', 'Captured/approved by', 'Signed by', 'Message', 'Booking text', 'Multiple debits',
-            'End To End ID', 'Payment information', 'Payment details', 'Payment', 'Recipient'];
+            'Single order reference', 'End To End ID', 'Payment information', 'Payment details', 'Payment', 'Recipient'];
         // Powody statusu "NIE WPROWADZAC", ktore NIE sa bledem, gdy przelew w banku jednak jest.
         // Hongkong nie ma kodow pocztowych, a bank i tak przyjmuje przelew — decyzja uzytkownika.
         var BC_SOFT_WHY = /^brakuje:\s*(miasto beneficjenta|kod pocztowy beneficjenta|miasto i kod pocztowy beneficjenta)\s*$/i;
@@ -35037,7 +35060,7 @@
                     if (used[i]) continue;
                     var q = pdfs[i], inter = bcInter(po, bcOrders(bcTitleToks(q.msg || '')));
                     if (inter === 0){
-                        var e2 = String(q.e2e || '').match(/BEL-(\d+)-/);
+                        var e2 = String(q.e2e || '').match(/BEL-(\d+)-/) || String(q.e2e || '').match(/^\s*Order(\d+)(?:-\d+)?\s*$/i);
                         if (e2 && po[e2[1]]) inter = 1;
                     }
                     // Remis rozstrzyga kwota. Bez tego testowy przelew na 1 USD z tym samym
@@ -35363,6 +35386,12 @@
         function bcPdfKey(q){
             if (!q) return '';
             var e = String(q.e2e || '').trim();
+            // „Order22429" z pliku narzedzia prologistics NIE jest jednoznaczny: ten sam
+            // EndToEndID dostaje depozyt, balans i testowy przelew tego zamowienia. Sam
+            // scalilby dwie rozne platnosci w jedna — dokladamy kwote i konto.
+            if (/^Order\d+(?:-\d+)?$/i.test(e))
+                return 'o|' + e.toUpperCase() + '|' + String(q.amt == null ? '' : q.amt).trim()
+                     + '|' + bcNormAcc(q.acct || '') + '|' + String(q.exec || '');
             if (e) return 'e|' + e.toUpperCase();
             var a = String(q.amt == null ? '' : q.amt).trim(), ac = bcNormAcc(q.acct || ''),
                 m = bcTitleToks(q.msg || '').join(' ');
@@ -42221,7 +42250,10 @@
                     continue;
                 }
                 // Kolejna etykieta konczy tresc — dalej nic do niej nie nalezy.
-                if (/End\s*To\s*End\s*ID|Transfer option|Booking text|Status\b/i.test(l)) break;
+                // „Single order reference" (InstrId) stoi w potwierdzeniach przelewow z pliku
+                // narzedzia prologistics zaraz pod trescia — bez niej doklejal sie do nazwy pliku
+                // („Order 22429, Deposit 15% Single order reference Order22429-1", 04.12.2026).
+                if (/End\s*To\s*End\s*ID|Single\s*order\s*reference|Transfer option|Booking text|Status\b/i.test(l)) break;
                 var t = l.trim();
                 if (!t) break;
                 czesci.push(t);
@@ -42299,11 +42331,11 @@
             // z powrotem. Wzorzec po tekscie splaszczonym zostaje droga zapasowa: on tego
             // rozroznic nie umie, bo lamanie jest w nim juz zwykla spacja.
             var msg = pcEpoMsgZLinii(txt);
-            if (!msg) msg = (s0.match(/Message\s*(.*?)\s*End\s*To\s*End\s*ID/i) || [])[1] || '';
+            if (!msg) msg = (s0.match(/Message\s*(.*?)\s*(?:Single\s*order\s*reference|End\s*To\s*End\s*ID)/i) || [])[1] || '';
             // Etykieta i wartosc stoja w dwoch kolumnach i nie zawsze trafiaja do jednej
             // linii — wtedy wzorzec wyzej nie ma czego zlapac. Tekst ZBITY jest na taki
             // uklad odporny: etykieta zostaje etykieta, a numery numerami.
-            var msgZb = (zb.match(/Message(.*?)EndToEndID/i) || [])[1] || '';
+            var msgZb = (zb.match(/Message(.*?)(?:Singleorderreference|EndToEndID)/i) || [])[1] || '';
             // Nazwa odbiorcy stoi w TEJ SAMEJ LINII co etykieta; miasto i kraj — w liniach
             // ponizej. Szukanie w tekscie splaszczonym sklejalo je w jedno („… Dipu
             // China, People's Republic") i taka sklejka trafiala do nazwy pliku.
@@ -42335,7 +42367,11 @@
         }
         // Numer zamowienia z obu kotwic naraz. Zgodne — bierzemy; rozne — odmawiamy.
         function pcEpoOrder(info){
-            var zE2E = (String(info.e2e || '').match(/^BEL-(\d+)-/i) || [])[1] || '';
+            // Dwa ksztalty EndToEndID: nasz z pain.001 („BEL-22429-3") i z pliku narzedzia
+            // prologistics („Order22429"; InstrId „Order22429-1" stoi w osobnym polu).
+            var e2eS = String(info.e2e || '');
+            var zE2E = (e2eS.match(/^BEL-(\d+)-/i) || [])[1]
+                    || (e2eS.match(/^ORDER(\d+)(?:-\d+)?$/i) || [])[1] || '';
             // CALA lista zamowien z tresci, nie sam pierwszy numer. Przelew bywa na kilka
             // zamowien („Order 21747, 21748, 21749, Deposit 10%"), a EndToEndID niesie
             // JEDEN — ten reprezentujacy grupe. Porownanie z samym pierwszym numerem
@@ -43490,6 +43526,14 @@
                         + (w._niepewne ? (' · ' + w._niepewne + ' bez potwierdzenia — sprawdzę za chwilę') : '');
                 w.lekka = false;
                 w.stanKolor = w._zle.length ? '#c00' : (w._niepewne ? '#c47f00' : '#0a7a2f');
+                // Linia ze sprawdzenia SPRZED wysylki opisuje stan, ktorego juz nie ma:
+                // „✓ w zamówieniach nie ma jeszcze tego potwierdzenia" stala pod „dołączone
+                // · potwierdzone na zamówieniu" i czytala sie jak sprzecznosc (04.12.2026).
+                // Same „✓ nie ma" znika; ostrzezenia zostaja, ale z dopiskiem, z kiedy sa.
+                if (w._ok && w.istUwaga){
+                    if (/^✓/.test(w.istUwaga)){ w.istUwaga = ''; w.istKolor = ''; }
+                    else if (!/^sprzed wysyłki:/.test(w.istUwaga)){ w.istUwaga = 'sprzed wysyłki: ' + w.istUwaga; w.istKolor = '#888'; }
+                }
                 epoStan(w, w.uwaga, w.stanKolor);
             }
             var zrob = 0;
@@ -73542,7 +73586,13 @@
     // („PAY_ON_DELIVERY" w numerze transakcji i „COURIER_POD" w opisie wysylki) i na
     // 3 500 wierszach wskazaly DOKLADNIE te same zamowienia. Gdy zadne nie wystapi,
     // wychodzi 0 i po prostu nie ma o czym pisac — nic sie przez to nie psuje.
-    const MK_POB = /PAY_ON_DELIVERY|COURIER_POD/i;
+    // 03.12.2026: Empik dodal metode „COURIER_HOME_DELIVERY_POD" (kurier z wniesieniem, za
+    // pobraniem) — samo /COURIER_POD/ jej NIE lapie, bo to nie jest jej podciag. Dwie wplaty
+    // COD po 4596.98 (40102448859801-A i 40102448860524-A, przelew 01.12) wyszly przez to jako
+    // „zostaje NOT FOUND 2", a w bloku arkusza CODow ich zabraklo. Stad ogolniejszy czlon
+    // \w+_POD\b: kazdy znacznik metody zakonczony na _POD (pay on delivery) to pobranie.
+    // Stare czlony zostaja, zeby niczego nie zawezic (np. COURIER_POD_REFUND bez \b na koncu).
+    const MK_POB = /PAY_ON_DELIVERY|COURIER_POD|\w+_POD\b/i;
     function mkPozCod(x){
         if (!x || typeof x !== 'object') return false;
         const ks = Object.keys(x);
@@ -131434,7 +131484,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '2a99502 · 03.12.2026 12:09';
+    const HUB_BUDOWA = '7734b38 · 04.12.2026 11:28';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -132949,7 +132999,15 @@
     function czekaj(ms){ return new Promise(function (ok){ setTimeout(ok, ms); }); }
 
     // ---------- stan ekranu ----------
-    var S = { nowe: [], dataWsz: isoDzis(), anal: {}, d: {}, msg: {}, zajete: {}, wysylam: false };
+    var S = { nowe: [], dataWsz: isoDzis(), anal: {}, d: {}, msg: {}, zajete: {}, wysylam: false, ksieguje: {} };
+    // Zamknięcie albo przeładowanie karty w trakcie księgowania paczki przerywa je w pół (2400436, 03.12.2026: końcówki na 8100
+    // nie wyszły, poszedł mail). Przeglądarka pyta wtedy „Opuścić stronę?” — działa, gdy w karcie było jakieś kliknięcie.
+    window.addEventListener('beforeunload', function (ev){
+        if (!Object.keys(S.ksieguje).length && !S.wysylam) return;
+        ev.preventDefault();
+        ev.returnValue = 'HUB księguje paczkę COD — zamknięcie karty przerwie księgowanie.';
+        return ev.returnValue;
+    });
 
     // ---------- ekran ----------
     var btn = document.createElement('button');
@@ -132990,10 +133048,14 @@
               + '📎 Upuść tu pliki albo <label style="text-decoration:underline;cursor:pointer">wybierz z dysku'
               + '<input id="cod-plik" type="file" multiple accept=".xls,.xlsx,.csv,.txt" style="display:none"></label></div>';
         h += rysujMost() + rysujNowe() + rysujZlecenia();
-        h += '<details style="margin-top:10px"><summary style="cursor:pointer;font-size:11px;color:#666">📄 Log (' + COD_LOG.length + ')</summary>'
+        h += '<details id="cod-det-log" style="margin-top:10px"><summary style="cursor:pointer;font-size:11px;color:#666">📄 Log (' + COD_LOG.length + ')</summary>'
            + '<pre style="max-height:220px;overflow:auto;font-size:10px;background:#f7f7f7;padding:6px;white-space:pre-wrap">'
            + esc(COD_LOG.slice(-300).join('\n')) + '</pre></details>';
+        // Rozwinięte sekcje (Zaksięgowane, starsze, Log) zostają rozwinięte po przerysowaniu — dotąd każdy „↻ Sprawdź” je zwijał.
+        var otwarte = {};
+        tresc.querySelectorAll('details[id]').forEach(function (e){ if (e.open) otwarte[e.id] = 1; });
         tresc.innerHTML = h;
+        Object.keys(otwarte).forEach(function (k){ var e = tresc.querySelector('#' + k); if (e) e.open = true; });
         podepnij();
     }
 
@@ -133056,15 +133118,22 @@
     function rysujZlecenia(){
         var m = zlecenia(), ids = Object.keys(m).sort(function (a, b){ return String(m[b].czas).localeCompare(String(m[a].czas)); });
         if (!ids.length) return '';
-        var otw = ids.filter(function (id){ return m[id].stan !== 'usunieta' && (m[id].stan !== 'zaksiegowane' || (S.anal[id] && zostaje(S.anal[id]))); });
+        // Zaksięgowana paczka z czymś do dokończenia (końcówki na 8100 / CS, ślad bez potwierdzenia) stoi na górze, nie w zwiniętym
+        // „✔ Zaksięgowane” — 2400436 (03.12.2026): „klikam Sprawdź i znika”, bo przerysowanie zwijało sekcję.
+        var doDok = function (id){
+            var z = m[id], a = S.anal[id], k = z.konc || {};
+            if (a && (zostaje(a) || codPoKsDoZrobienia(z, a).length)) return true;
+            return Object.keys(k).some(function (r){ return k[r] && k[r].stan !== 'ok'; });
+        };
+        var otw = ids.filter(function (id){ return m[id].stan !== 'usunieta' && (m[id].stan !== 'zaksiegowane' || doDok(id)); });
         var zak = ids.filter(function (id){ return otw.indexOf(id) < 0; });
         var h = '<div style="margin-top:14px"><b>Importy pobrań (' + ids.length + ')</b></div>';
         otw.forEach(function (id){ h += rysujZ(m[id]); });
         if (zak.length){
-            h += '<details style="margin-top:6px"><summary style="cursor:pointer;font-size:11px;color:#15803d">✔ Zaksięgowane (' + zak.length + ')</summary>';
+            h += '<details id="cod-det-zak" style="margin-top:6px"><summary style="cursor:pointer;font-size:11px;color:#15803d">✔ Zaksięgowane (' + zak.length + ')</summary>';
             h += rysujZ(m[zak[0]]);   // tylko ostatnio zaksięgowana (lista jest posortowana od najnowszej)
             if (zak.length > 1){
-                h += '<details style="margin-top:4px"><summary style="cursor:pointer;font-size:11px;color:#888">…starsze (' + (zak.length - 1) + ')</summary>';
+                h += '<details id="cod-det-star" style="margin-top:4px"><summary style="cursor:pointer;font-size:11px;color:#888">…starsze (' + (zak.length - 1) + ')</summary>';
                 zak.slice(1).forEach(function (id){ h += rysujZ(m[id]); });
                 h += '</details>';
             }
@@ -133146,7 +133215,9 @@
             + (a.inna.length > 12 ? (' i ' + (a.inna.length - 12) + ' innych') : '') + '</div>';
         var zz = zlecenie(z.id) || {}, innZ = zz.inna || {}, konZ = zz.konc || {};
         var konOk = Object.keys(konZ).filter(function (k){ return konZ[k].stan === 'ok'; });
-        var konNie = Object.keys(konZ).filter(function (k){ return konZ[k].stan !== 'ok'; });
+        // ślad bez skutku przy niezmienionej reszcie pokazuje niżej „↩ … ▶ Dokończ” (codPoKsDoZrobienia) — tu tylko pozostałe
+        var wxZ = {}; ((a && a.zaks) || []).forEach(function (w){ wxZ[String(w.x.id)] = w.x; });
+        var konNie = Object.keys(konZ).filter(function (k){ return konZ[k].stan !== 'ok' && !codKoncPonow(konZ[k], wxZ[k]); });
         if (konOk.length) h += '<div style="margin-top:3px;color:#15803d">✔ Końcówki na 8100 („Book on sub-account”): ' + konOk.length + ' auftragów, razem '
             + tys(r2(konOk.reduce(function (s, k){ return s + (konZ[k].open || 0); }, 0))) + ' ' + esc((COD_PRZEW[z.przew] || {}).waluta || '') + '</div>';
         if (konNie.length) h += '<div style="margin-top:3px;color:#c00">✖ Końcówka na 8100 bez potwierdzenia — sprawdź w paczce (drugi raz nie wysyłam): '
@@ -133505,6 +133576,17 @@
         });
         if (zm) zapiszZ(z);
     }
+    // Ślad końcówki do wysłania jeszcze raz: stan „wysylka” (karta zamknięta po zapisaniu śladu) albo „niepewne” (zapis bez
+    // skutku), a reszta wiersza jest DOKŁADNIE ta sama, co przed zapisem — na 8100 nic nie doszło. Raz na wiersz (ponow);
+    // po drugim razie bez skutku zostaje do ręcznego. 2400436 (GLS HU, 03.12.2026): karta zamknięta w trakcie, następna
+    // uznała 167 końcówek za „bez potwierdzenia” i Mailiani wysłał maila, choć 8100 w ogóle nie wyszło.
+    var COD_KONC_PONOW_MS = 120000;
+    function codKoncPonow(e, x){
+        if (!e || e.stan === 'ok' || (e.ponow || 0) >= 1 || !x || !zaksiegowany(x)) return false;
+        var r = codReszta(x);
+        return r != null && e.open != null && Math.abs(r) >= 0.005 && Math.abs(r - e.open) < 0.005;
+    }
+    function codKoncWiek(e){ var t = Date.parse((e && e.czas) || ''); return isFinite(t) ? Date.now() - t : Infinity; }
     function codNasze(a){
         return a.zaks.filter(function (w){ return w.fp && !(w.fp.auf && w.a && w.a !== w.fp.auf); }).map(function (w){ return String(w.x.id); });
     }
@@ -133519,8 +133601,28 @@
         // 0) zapis bez potwierdzenia z poprzedniego razu: reszta zeszła → weszło
         codKoncPotwierdz(id, d);
         z = zlecenie(id) || z; z.konc = z.konc || {}; z.inna = z.inna || {};
+        // 0b) ślad bez skutku przy niezmienionej reszcie (codKoncPonow) → jeszcze raz. Ślad młodszy niż 2 min: najpierw czekamy,
+        //     bo reszta bywa widoczna z kilkusekundowym opóźnieniem, i czytamy paczkę od nowa.
+        var ponowR = Object.keys(z.konc).filter(function (rid){ return codKoncPonow(z.konc[rid], po[rid]); });
+        if (ponowR.length){
+            var mlody = Math.max.apply(null, ponowR.map(function (rid){ return COD_KONC_PONOW_MS - codKoncWiek(z.konc[rid]); }));
+            if (mlody > 0){
+                S.zajete[id] = 'końcówki na 8100 sprzed chwili bez potwierdzenia — czekam ' + Math.ceil(mlody / 1000) + ' s…'; rysuj();
+                await czekaj(Math.min(mlody, COD_KONC_PONOW_MS) + 1000);
+                d = await paczka(z.impId); po = codMapa(d);
+                codKoncPotwierdz(id, d);
+                z = zlecenie(id) || z; z.konc = z.konc || {}; z.inna = z.inna || {};
+                ponowR = Object.keys(z.konc).filter(function (rid){ return codKoncPonow(z.konc[rid], po[rid]); });
+            }
+        }
+        var ponow = {};
+        if (ponowR.length){
+            ponowR.forEach(function (rid){ ponow[rid] = (z.konc[rid].ponow || 0) + 1; delete z.konc[rid]; });
+            zapiszZ(z);
+            log('paczka', z.impId, 'końcówki na 8100: ślad bez skutku, reszta bez zmian — wysyłam jeszcze raz:', ponowR.length);
+        }
         // 1) końcówki → subkonto (8100)
-        var maAuf = {}, kon = [];
+        var maAuf = {}, kon = [], niedokonczone = false;
         Object.keys(z.konc).forEach(function (rid){ if (z.konc[rid].auf) maAuf[z.konc[rid].auf] = 1; });
         nasze.forEach(function (rid){
             var x = po[rid];
@@ -133532,18 +133634,31 @@
             kon.push({ rid: rid, auf: auf, open: r, st: String(x.state || '').trim().toUpperCase() });
         });
         if (kon.length){
-            kon.forEach(function (k){ z.konc[k.rid] = { auf: k.auf, open: k.open, stan: 'wysylka', czas: czas() }; });
-            zapiszZ(z);
-            var sumaK = r2(kon.reduce(function (s, k){ return s + k.open; }, 0));
-            hubDz('COD', 'start', 'paczka ' + z.impId + ': końcówki na 8100 (Book on sub-account), auftragów ' + kon.length + ', razem ' + f2c(sumaK));
-            var blS = '';
+            var sumaK = r2(kon.reduce(function (s, k){ return s + k.open; }, 0)), ileP = Object.keys(ponow).length;
+            hubDz('COD', 'start', 'paczka ' + z.impId + ': końcówki na 8100 (Book on sub-account), auftragów ' + kon.length + ', razem ' + f2c(sumaK)
+                  + (ileP ? (' — w tym ' + ileP + ' jeszcze raz (ślad bez skutku, reszta bez zmian)') : ''));
+            var blS = '', wyslane = false;
             try {
                 for (var s = 0; s < kon.length; s++){
                     if (kon[s].st !== 'OK') await ustawStan(z.impId, kon[s].rid, 'OK');
                     if (s % 20 === 19){ S.zajete[id] = 'końcówki na 8100: status OK ' + (s + 1) + ' z ' + kon.length + '…'; rysuj(); }
                 }
+                // Ślad PRZED zapisem 8100 — dopiero tutaj, nie przed statusami: zmiana statusu niczego nie księguje, a przestawienie
+                // 100+ wierszy trwa minutę. 2400436: karta zamknięta po 42 ze 167 statusów zostawiła ślad „wysłane” bez wysyłki.
+                z = zlecenie(id) || z; z.konc = z.konc || {};
+                kon.forEach(function (k){ z.konc[k.rid] = { auf: k.auf, open: k.open, stan: 'wysylka', czas: czas(), ponow: ponow[k.rid] || 0 }; });
+                zapiszZ(z);
+                wyslane = true;
                 await ksiegujSub(z.impId, kon.map(function (k){ return k.rid; }));
             } catch (exS){ blS = (exS && exS.message) || String(exS); }
+        }
+        if (kon.length && !wyslane){
+            // Błąd przy zmianie statusu, 8100 nie wyszło — bez śladu: następny przebieg (dogrywka, „▶ Dokończ”) zrobi to od nowa.
+            niedokonczone = true;
+            kon.forEach(function (k){ wynik.bledy8100.push({ auf: k.auf, open: k.open, blad: blS, nieWyslane: true }); });
+            log('✖ paczka', z.impId, 'końcówki na 8100 nie wysłane (błąd przy statusie OK):', blS);
+        }
+        if (kon.length && wyslane){
             // reszta ma zejść na 0 — do 4 odczytów (po 2, 5, 5, 5 s)
             for (var v = 0; v < 4; v++){
                 await czekaj(v ? 5000 : 2000);
@@ -133604,20 +133719,23 @@
             }
             zapiszZ(z);
         }
-        z = zlecenie(id) || z; delete z.poKs; zapiszZ(z);
+        // poKs zostaje, gdy końcówki nie wyszły przez błąd — dogrywka mostu spróbuje jeszcze raz
+        z = zlecenie(id) || z; if (!niedokonczone) delete z.poKs; zapiszZ(z);
         try { wynik.d = await paczka(z.impId); } catch (exD){ wynik.d = d; }
         return wynik;
     }
     // Co zostało po księgowaniu (bez zapisu): końcówki w progu bez śladu i wiersze z inną kwotą jeszcze nieodbite.
     function codPoKsDoZrobienia(z, a){
         var P = COD_PRZEW[z.przew] || {}, prog = MOST_PROG[P.waluta] || 0, konc = z.konc || {}, inn = z.inna || {};
-        var aufK = {};
-        Object.keys(konc).forEach(function (k){ if (konc[k].auf) aufK[konc[k].auf] = 1; });
+        // ślad końcówki bez skutku przy niezmienionej reszcie (codKoncPonow) nie blokuje — „▶ Dokończ” i dogrywka wyślą jeszcze raz
+        var wx = {}, aufK = {};
+        a.zaks.forEach(function (w){ wx[String(w.x.id)] = w.x; });
+        Object.keys(konc).forEach(function (k){ if (konc[k].auf && !codKoncPonow(konc[k], wx[k])) aufK[konc[k].auf] = 1; });
         return a.zaks.filter(function (w){
             if (!w.fp || (w.fp.auf && w.a && w.a !== w.fp.auf)) return false;
             var rid = String(w.x.id), r = codReszta(w.x);
             if (r == null || Math.abs(r) < 0.005) return false;
-            if (Math.abs(r) <= prog) return !konc[rid] && !aufK[w.a];
+            if (Math.abs(r) <= prog) return (!konc[rid] || codKoncPonow(konc[rid], w.x)) && !aufK[w.a];
             var e = inn[rid];
             return !!(e && !e.odbite && !e.zero && !e.bladOdb);
         });
@@ -133629,9 +133747,12 @@
             t += ' Końcówki na 8100 (Book on sub-account): ' + odb.koncowki.length + ' auftragów, razem ' + tys(s) + ' ' + (waluta || '')
                + (odb.koncowki.length <= 5 ? (' (' + odb.koncowki.map(function (o){ return o.auf + ': ' + tys(o.open); }).join(', ') + ')') : '') + '.';
         }
-        if (odb.bledy8100.length) t += ' ✖ Końcówka na 8100 bez potwierdzenia: '
-            + odb.bledy8100.slice(0, 8).map(function (o){ return o.auf + ' (' + tys(o.open) + ')'; }).join(', ')
-            + (odb.bledy8100.length > 8 ? (' i ' + (odb.bledy8100.length - 8) + ' innych') : '') + ' — sprawdź w paczce, drugi raz nie wysyłam.';
+        var lista8100 = function (L){ return L.slice(0, 8).map(function (o){ return o.auf + ' (' + tys(o.open) + ')'; }).join(', ')
+            + (L.length > 8 ? (' i ' + (L.length - 8) + ' innych') : ''); };
+        var nieW = odb.bledy8100.filter(function (o){ return o.nieWyslane; }), bezP = odb.bledy8100.filter(function (o){ return !o.nieWyslane; });
+        if (nieW.length) t += ' ✖ Końcówki na 8100 NIE wysłane (' + nieW[0].blad + '): ' + lista8100(nieW) + ' — „▶ Dokończ” (przy imporcie z Mailiani: dogrywka mostu) spróbuje jeszcze raz.';
+        if (bezP.length) t += ' ✖ Końcówka na 8100 bez potwierdzenia: ' + lista8100(bezP)
+            + ' — sprawdź w paczce; gdy reszta się nie zmieni, „▶ Dokończ” wyśle jeszcze raz (tylko raz).';
         if (odb.odbite.length) t += ' Open amount odbity na CS: ' + odb.odbite.map(function (o){ return o.auf + ' (' + tys(o.open) + ' → ' + o.kto + ')'; }).join(', ') + '.';
         if (odb.bledy.length) t += ' ✖ Odbicie NIE wyszło: ' + odb.bledy.map(function (o){ return o.auf + ' — ' + o.blad; }).join('; ') + ' — odbij ręcznie.';
         return t;
@@ -133650,6 +133771,7 @@
         await czekaj(400);
         if (!blokadaMoja(z.impId)){ delete S.zajete[id]; mow(id, '✖ Inna karta zaczęła księgować tę paczkę w tej samej chwili — nic nie wysłałem.', '#c00'); rysuj(); return; }
         var odn = setInterval(function (){ if (blokadaMoja(z.impId)) gmSet(COD_LOCK + z.impId, JSON.stringify({ karta: COD_KARTA, ts: Date.now() })); }, 5000);
+        S.ksieguje[id] = 1;
         try {
             S.zajete[id] = 'czytam paczkę przed księgowaniem…'; rysuj();
             var d = await paczka(z.impId);
@@ -133701,7 +133823,8 @@
                 z = zlecenie(id) || z; z.booked = true; zapiszZ(z);
                 var d0 = odb0.d || d, a0 = analiza(z, d0);
                 S.anal[id] = a0; S.d[id] = d0;
-                if (!a0.doKs.length && !a0.check.length && !a0.nf.length && !a0.niezgodne.length){ z.stan = 'zaksiegowane'; zapiszZ(z); }
+                // poKs zostaje, gdy końcówki na 8100 nie wyszły (błąd) — zlecenie zostaje w imporcie, dogrywka mostu spróbuje jeszcze raz
+                if (!a0.doKs.length && !a0.check.length && !a0.nf.length && !a0.niezgodne.length && !z.poKs){ z.stan = 'zaksiegowane'; zapiszZ(z); }
                 var opis0 = codPoKsOpis(odb0, P.waluta);
                 if (z.mailiani) mostWynik(z.mailiani, z.impId, 'po księgowaniu paczki ' + z.impId + ':' + (opis0 || ' nic do zrobienia'), true, true);
                 hubDz('COD', 'koniec', 'paczka ' + z.impId + ': po księgowaniu' + (opis0 || ' — nic'));
@@ -133770,7 +133893,7 @@
             }
             var a3 = analiza(z, odb.d || d3);
             S.anal[id] = a3; S.d[id] = odb.d || d3;
-            if (!a3.doKs.length && !a3.check.length && !a3.nf.length && !a3.niezgodne.length){ z.stan = 'zaksiegowane'; zapiszZ(z); }
+            if (!a3.doKs.length && !a3.check.length && !a3.nf.length && !a3.niezgodne.length && !z.poKs){ z.stan = 'zaksiegowane'; zapiszZ(z); }
             var odbOpis = codPoKsOpis(odb, P.waluta);
             if (z.mailiani && weszlo){
                 var zost = [];
@@ -133789,7 +133912,7 @@
             mow(id, '✖ ' + esc((e && e.message) || e) + ' — jeśli zapis poszedł, przy następnym kliknięciu najpierw sprawdzę, czy paczka się uspokoiła.', '#c00');
             log('✖ księgowanie', z.impId, (e && e.message) || e);
         } finally {
-            clearInterval(odn); blokadaZdejmij(z.impId); delete S.zajete[id]; rysuj();
+            clearInterval(odn); blokadaZdejmij(z.impId); delete S.zajete[id]; delete S.ksieguje[id]; rysuj();
         }
     }
 
@@ -134336,12 +134459,14 @@
         // Zaksięgowane z resztą: do 2 EUR zamyka 8100 (ślad z.konc), większą przy innej kwocie — odbicie na CS (z.inna). Mail tylko
         // o tym, czego automat nie domknął.
         var zk = zlecenie(zid) || {}, konc = zk.konc || {}, inn0 = zk.inna || {}, aufOk = {};
+        // Końcówki nie wyszły przez błąd, a zlecenie czeka na dogrywkę mostu (poKs, do 3 prób) — mail dopiero po ostatniej próbie.
+        var ponowi = zk.poKs === 'do' && zk.stan === 'import' && (zk.ksProby || 0) < 3;
         Object.keys(konc).forEach(function (k){ if (konc[k].stan === 'ok') aufOk[konc[k].auf] = 1; });
         a.reszta.forEach(function (w){
             var rid = String(w.x.id), r = codReszta(w.x), e = inn0[rid];
             if (r == null || Math.abs(r) < 0.005 || aufOk[w.a]) return;
             if (Math.abs(r) <= prog){
-                if (!konc[rid]) poz('8100', w, 'zaksięgowane, na auftragu została końcówka ' + tys(r) + ' ' + (P.waluta || '') + ' — nie poszła na 8100, zaksięguj ręcznie');
+                if (!konc[rid] && !ponowi) poz('8100', w, 'zaksięgowane, na auftragu została końcówka ' + tys(r) + ' ' + (P.waluta || '') + ' — nie poszła na 8100, zaksięguj ręcznie');
                 return;
             }
             if (e && (e.odbite || e.bladOdb)) return;               // odbite na CS albo zgłoszone niżej jako „odbicie”
