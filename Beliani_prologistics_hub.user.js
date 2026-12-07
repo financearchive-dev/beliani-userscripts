@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.38
+// @version      5.63.40
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -45171,6 +45171,49 @@
         }
         // Pola, ktore zmieniaja sie same albo sa jednorazowe (nowy komentarz, zadanie, wydruk) — nie licza sie do „inne pola sie zmienily".
         var DS_MIG_POMIN = /^(?:newcomment|newtask|newNote|newInspection|deltask|print\d*|print_selected|print_inspections|deldoc|deleted_doc|deleted_packing_doc|inactive_packing_doc|send_broken_item_email|send_inventory_status|new_address\[.*|op_certs\[\d+\]\[cert_doc\]|gallery\[\]|new_packing_doc)$/;
+        // ---------- certyfikat blokujacy zapis (04.12.2026) ----------
+        // „Save” karty sprawdza WIDOCZNE (aktywne) wiersze tabeli certyfikatow: puste pole daty albo numeru, albo brak pliku
+        // = „Not all mandatory fields are fulfilled” w #cert_error_message i zapis staje. Polecenie odgorne (uzytkownik,
+        // 04.12.2026): „certyfikaty możesz dezaktywować, ten co blokuje zapis”. Robimy to guzikiem strony „Set inactive”
+        // (jej wlasne REST_API changeField) i WYLACZNIE przy wierszach, ktore strona SAMA oznaczyla klasa „error”.
+        // Strona nie pozwala potem przywrocic takiego certyfikatu („You cannot activate certificate that was marked as
+        // inactive”), dlatego kazdy przypadek idzie do wyniku zapisu i do logu z nazwa i numerem.
+        function dsWierszWidoczny(tr){
+            try { return tr.style.display !== 'none' && tr.getClientRects().length > 0; } catch (e){ return false; }
+        }
+        function dsCertBlokujace(doc){
+            var body = doc.getElementById('cert_table_body');
+            if (!body) return [];
+            return Array.prototype.filter.call(body.querySelectorAll('tr'), function (tr){
+                return dsWierszWidoczny(tr) && !!tr.querySelector('.error');
+            }).map(function (tr){
+                var b = tr.querySelector('.status-button'), sp = tr.querySelector('td span'), st = tr.querySelector('.cert-status-input');
+                var pole = function (r){ var e = tr.querySelector('input[name$="[' + r + ']"]'); return e ? String(e.value || '').trim() : ''; };
+                return { btn: b, id: b ? String(b.getAttribute('data-id') || '') : '',
+                         nazwa: sp ? String(sp.textContent || '').replace(/\s+/g, ' ').trim() : 'certyfikat',
+                         numer: pole('certif_number'), termin: pole('certif_date'), poleStatusu: st ? String(st.getAttribute('name') || '') : '' };
+            });
+        }
+        function dsCertOpis(c){
+            return '„' + c.nazwa + '”' + (c.numer ? ' nr ' + c.numer : ' bez numeru') + (c.termin && !/^0000/.test(c.termin) ? ', termin ' + c.termin : '');
+        }
+        // -> lista dezaktywowanych (z opisem). Wyjatek, gdy ktoregos nie da sie dezaktywowac — zapis wtedy NIE idzie dalej.
+        async function dsCertDezaktywuj(lista, wczesniej){
+            var zrob = [], juz = function (){ var w = (wczesniej || []).concat(zrob); return w.length ? ' (dezaktywowane już: ' + w.map(function (x){ return x.opis; }).join('; ') + ')' : ''; };
+            for (var i = 0; i < lista.length; i++){
+                var c = lista[i];
+                c.opis = dsCertOpis(c);
+                if (!c.btn || !c.id) throw new Error('zapis blokuje certyfikat ' + c.opis + ', a w jego wierszu nie ma guzika statusu' + juz());
+                if (String(c.btn.getAttribute('data-status')) !== '0' || !/set\s+inactive/i.test(c.btn.textContent || ''))
+                    throw new Error('zapis blokuje certyfikat ' + c.opis + ', ale jego guzik nie jest „Set inactive”' + juz());
+                c.btn.click();
+                for (var t = 0; t < 30 && String(c.btn.getAttribute('data-status')) !== '1'; t++) await dsCzekaj(500);
+                if (String(c.btn.getAttribute('data-status')) !== '1')
+                    throw new Error('nie udało się dezaktywować certyfikatu ' + c.opis + ', który blokuje zapis' + juz());
+                zrob.push(c);
+            }
+            return zrob;
+        }
         async function dsZapiszRamka(cid, zm){
             var h0 = await fetchT('/op_suppliers.php?company_id=' + encodeURIComponent(cid), 30000, true);
             if (h0 == null) throw new Error('karta się nie wczytała');
@@ -45183,6 +45226,7 @@
             ifr.style.cssText = 'position:fixed;left:-20000px;top:0;width:1280px;height:900px;border:0;opacity:0;pointer-events:none';
             ifr.setAttribute('aria-hidden', 'true');
             document.body.appendChild(ifr);
+            var certy = [];   // certyfikaty dezaktywowane, bo blokowaly zapis
             try {
                 var l1 = dsRamkaLoad(ifr, 90000);
                 ifr.src = '/op_suppliers.php?company_id=' + encodeURIComponent(cid);
@@ -45209,11 +45253,23 @@
                 var l2 = dsRamkaLoad(ifr, 120000);
                 btn.click();
                 // Walidacja strony (tabela certyfikatow, kraj firmy) zatrzymuje zapis BEZ przeladowania — wtedy mowimy, co napisala.
-                for (var i = 0; i < 20 && !poszlo; i++){
+                // Wyjatek: aktywny certyfikat z pustymi polami — dezaktywujemy go i klikamy „Save” jeszcze raz (najwyzej 2 rundy).
+                for (var i = 0, rundy = 0; i < 20 && !poszlo; i++){
                     await dsCzekaj(500);
                     var bl = '';
                     try { bl = dsBladStrony(doc); } catch (e){}
-                    if (bl) throw new Error('karta nie przyjęła zapisu: „' + bl + '” — popraw to na karcie i spróbuj jeszcze raz');
+                    if (!bl) continue;
+                    var blok = rundy < 2 ? dsCertBlokujace(doc) : [], nowy = doc.getElementById('new_cert_row');
+                    if (blok.length && !(nowy && nowy.querySelector('.error'))){
+                        rundy++;
+                        certy = certy.concat(await dsCertDezaktywuj(blok, certy));
+                        btn.click();
+                        i = 0;
+                        continue;
+                    }
+                    throw new Error('karta nie przyjęła zapisu: „' + bl + '”'
+                        + (certy.length ? ' (certyfikaty już dezaktywowane: ' + certy.map(function (c){ return c.opis; }).join('; ') + ')' : '')
+                        + ' — popraw to na karcie i spróbuj jeszcze raz');
                 }
                 if (!poszlo) throw new Error('po kliknięciu „Save” strona się nie przeładowała — nie wiem, czy zapis poszedł; kliknij „↻ Karta” i sprawdź');
                 await l2;
@@ -45228,14 +45284,25 @@
                 if (dsKartaWart(def, K1).trim() !== z.nowa) zle.push(z.et + ' (jest „' + dsKartaWart(def, K1).trim() + '”)');
             });
             var zmien = {}; zm.forEach(function (z){ zmien[z.nazwa] = 1; });
+            certy.forEach(function (c){ if (c.poleStatusu) zmien[c.poleStatusu] = 1; });
+            // Wiersz-szablon nowego certyfikatu (select bez [id]) i dalsze: prologistics przy KAZDYM „Save” karty, ktora nie ma
+            // wszystkich typow certyfikatow, dokleja w tym miejscu pusty nieaktywny wiersz kolejnego typu (zmierzone 04.12.2026
+            // na 6 kartach, tak samo przy recznym zapisie). To nie jest zmiana danych karty.
+            var szablon = Infinity;
+            Object.keys(K0.mig).forEach(function (n){
+                var mc = /^op_certs\[(\d+)\]\[op_certif_id\]$/.exec(n);
+                if (mc && !(('op_certs[' + mc[1] + '][id]') in K0.mig)) szablon = Math.min(szablon, +mc[1]);
+            });
             Object.keys(K0.mig).forEach(function (n){
                 // Numery wierszy adresow („place_addresses[office][0][id]”) prologistics nadaje od nowa przy KAZDYM zapisie
                 // karty — wszystkim blokom naraz (zmierzone 04.11.2026 na kartach 1363 i 2643: office 11996 -> 12534 itd.).
                 // To nie jest zmiana danych; same pola adresu (ulica, kod…) porownujemy dalej.
                 if (zmien[n] || DS_MIG_POMIN.test(n) || /^place_addresses\[[a-z_]+\]\[\d+\]\[id\]$/.test(n)) return;
+                var mw = /^op_certs\[(\d+)\]\[/.exec(n);
+                if (mw && +mw[1] >= szablon) return;
                 if (n in K1.mig && K1.mig[n] !== K0.mig[n]) inne.push(n);
             });
-            return { K1: K1, zle: zle, inne: inne };
+            return { K1: K1, zle: zle, inne: inne, certy: certy.map(function (c){ return c.opis; }) };
         }
         // Zapis JEDNEJ karty, bez pytania — pytaja dsZapisz (jedna karta) i dsZapiszWszystkie (jedno pytanie na wszystkie).
         // Sprawdzenia te same w obu drogach: swiezy odczyt karty, pole zmienione od odczytu = nic nie idzie, ramka z prawdziwa
@@ -45252,6 +45319,7 @@
                 var txt = w.zle.length ? ('✗ po zapisie karta nie ma: ' + w.zle.join('; '))
                         : ('✓ zapisane i sprawdzone odczytem: ' + zm.map(function (z){ return z.et; }).join(', '));
                 if (w.inne.length) txt += ' · UWAGA: przy zapisie zmieniły się też inne pola karty: ' + w.inne.slice(0, 8).join(', ') + (w.inne.length > 8 ? '…' : '') + ' — sprawdź kartę';
+                if (w.certy && w.certy.length) txt += ' · zapis blokował' + (w.certy.length > 1 ? 'y certyfikaty' : ' certyfikat') + ' z pustymi polami — dezaktywowałem: ' + w.certy.join('; ');
                 DS.zapis[cid] = { stan: w.zle.length ? 'blad' : (w.inne.length ? 'uwaga' : 'ok'), txt: txt };
                 wynik = { stan: DS.zapis[cid].stan, blad: w.zle.length ? txt : '' };
                 dlog('Dane dostawców: karta ' + cid + ' — ' + txt);
@@ -45278,7 +45346,8 @@
             if (!confirm('Zapisać na karcie dostawcy „' + D.sup + '” (company_id ' + cid + ')?\n\n'
                 + dsZmianyOpis(zm)
                 + (acc ? '\n\nUWAGA: zmieniasz NUMER KONTA. Prologistics zapisze to w logu zmian konta.' : '')
-                + '\n\nHUB otworzy kartę w ukrytej ramce, wpisze tylko te pola i kliknie „Save” karty. Potem przeczyta kartę i porówna.')) return;
+                + '\n\nHUB otworzy kartę w ukrytej ramce, wpisze tylko te pola i kliknie „Save” karty. Potem przeczyta kartę i porówna.'
+                + '\n\nJeśli zapis zablokuje aktywny certyfikat z pustymi polami, HUB go dezaktywuje („Set inactive”, polecenie odgórne). Prologistics nie pozwala potem przywrócić takiego certyfikatu.')) return;
             DS.zapisTrwa = true;
             try { await dsZapiszJeden(D, zm); }
             finally { DS.zapisTrwa = false; dsRysuj(); }
@@ -45317,7 +45386,8 @@
                     + konta.map(function (p){ var a = p.zm.filter(function (z){ return z.k === 'acc'; })[0]; return p.D.sup + ' (' + (a.stara || 'puste') + ' → ' + a.nowa + ')'; }).join(', ')
                     + '. Prologistics zapisze to w logu zmian konta.' : '')
                 + '\n\nHUB zapisuje kartę po karcie, tak jak przy pojedynczym zapisie: świeży odczyt karty, ukryta ramka, „Save” karty, odczyt kontrolny. '
-                + 'Karta, której pole zmieniło się od odczytu, nie zostanie zapisana. Błąd jednej karty nie zatrzymuje pozostałych; przerywam przy wygasłej sesji i po 3 błędach z rzędu.')) return;
+                + 'Karta, której pole zmieniło się od odczytu, nie zostanie zapisana. Błąd jednej karty nie zatrzymuje pozostałych; przerywam przy wygasłej sesji i po 3 błędach z rzędu.'
+                + '\n\nAktywny certyfikat z pustymi polami, który zablokuje zapis karty, HUB dezaktywuje („Set inactive”, polecenie odgórne) — prologistics nie pozwala go potem przywrócić.')) return;
             DS.zapisTrwa = true;
             DS.zapisWsz = { n: plan.length, i: 0, stop: false };
             dlog('Dane dostawców: zapis wszystkich kart — ' + plan.length + ' kart, ' + pol + ' pól' + (konta.length ? ', w tym numer konta na ' + konta.length : ''));
@@ -47277,8 +47347,11 @@
     const onVsP    = /^app\.virtualstock\.com$/i.test(location.hostname);
     // B&Q UK — Mirakl pod wlasna domena; modul dziala tam tak samo jak na *.mirakl.net.
     const onKfP    = /^marketplace\.kingfisher\.com$/i.test(location.hostname);
+    // Panel sprzedawcy Allegro — tylko wykonawca mostu „Allegro PL z panelu" (blok „ALLEGRO PL Z PANELU"), bez guzika i bez panelu.
+    // Stara lista CZ/HU/SK na tej stronie to osobny modul (init_allegro) i zostaje bez zmian.
+    const onAlleP  = /^salescenter\.allegro\.com$/i.test(location.hostname);
     if (!onProlo && !onMirakl && !onVtex && !onWayf && !onBolP && !onShpP && !onAlxP && !onKflP && !onVivP
-        && !onVsP && !onKfP) return;
+        && !onVsP && !onKfP && !onAlleP) return;
     // Dwa te same przyciski braly sie stad, ze panel VTEX osadza aplikacje w ramce —
     // skrypt startowal i w oknie glownym, i w ramce, a kazde ma wlasny dokument, wiec
     // sprawdzanie samego identyfikatora nic nie dawalo. Pracujemy tylko w oknie glownym.
@@ -56631,6 +56704,1445 @@
                             + (p.loginy && p.loginy.length ? (' (widzę: ' + p.loginy.join(', ') + ')') : ''));
         if (p.bezTypu) cz.push(p.bezTypu + ' zamówień bez rozstrzygniętego typu klienta — dołóż billing obejmujący ten okres');
         return cz.length ? (cz.join(' \u00b7 ') + ' — pliku nie generuję') : '';
+    }
+
+    // ================= ALLEGRO PL Z PANELU — druga droga (04.12.2026) =================
+    // Zamiast trzech plikow (operacje, raporty zamowien, billing) te same dane bierzemy z API panelu salescenter.allegro.com,
+    // przez OTWARTA karte panelu: zlecenie jedzie GM-magazynem, karta pyta u siebie (ciasteczko sesji, ochrona przed botami
+    // widzi zwykla strone) i oddaje wynik w porcjach — wzor mostu Wayfaira i Saferpaya. Stara droga plikami (mkParseAlle +
+    // alleZbuduj) zostaje NIETKNIETA, dopoki ta nie przejdzie testu w panelu (decyzja uzytkownika 04.12.2026). Obie drogi
+    // spotykaja sie w mkParseAlle: z API skladamy dokladnie te trzy wejscia, ktore dawaly pliki, wiec regula 6 zl, Paczkomat,
+    // typ klienta, anulacje do arkusza, NOT FOUND i kontrola w Saldach dzialaja bez zmian.
+    //
+    // ZAPYTANIA — kazde zaobserwowane w ruchu panelu 04.12.2026 (status 200, ciasteczko, bez naglowka Authorization):
+    //   operacje   GET <edge>/payments-operation-history/search?limit=50&offset=N&occurredAt.gte=<ISO z godzina>&occurredAt.lte=<ISO>
+    //              &operationTypes=income|refund — Accept i Content-Type application/vnd.allegro.public.v3+json. Data bez godziny
+    //              = 422. Strona ma najwyzej 50 wierszy (limit=100 tez daje 50), wiec offset rosnie o liczbe ODDANYCH wierszy.
+    //   zamowienia GET <edge>/seller/orders?sort=-payment.lastChanged&limit=60&offset=N   (lista, jak strona Zamowienia)
+    //              GET <edge>/seller/orders?sort=-updatedAt&limit=10&query=<paymentId>   (pojedynczo — tylko starsze)
+    //              Accept application/vnd.allegro.public.v1+json. Zamowienie niesie payments[].id = identyfikator z operacji.
+    //   billing    GET <edge>/billing/my-entries?marketplaceId=allegro-pl&offset=N&limit=100&dateFrom=&dateTo=&billingTypes=VEP|SUC
+    //              GET <edge>/billing/my-entries?…&dateFrom=2020-07-01T00:00:00.000Z&offerIdOrOrderId=<OrderId> (pojedynczo)
+    //              Accept application/vnd.allegro.public.v2+json (v1 i application/json = 406). VEP = „Naliczenie VAT e-commerce"
+    //              (B2C — ta sama zasada co w pliku billingu), SUC = „Prowizja od sprzedazy" (billing zna zamowienie = B2B).
+    //   konto      naglowek x-representative-of: <id sprzedawcy> — tak przelacza konta sam panel (BELIANI_POLSKA 29243126 = 1069,
+    //              BELIANI 58578594 = 1071). Parametr sellerId API pomija. Kazda operacja niesie ownerId — sprawdzamy go.
+    // Dane z operacji: kolumna A pliku = operationDate (co do minuty, czas polski), B = incomingDate, „dostawa" =
+    // delivery.deliveryAmount, sposob dostawy = delivery.methodName, „kupujacy" = participant (login pierwszy).
+    //
+    // POROWNANIE z listopadem 2026 (paczki 1069: 2308136, 2332655, 2357208, 2393639; 1071: 2308036, 2332354, 2357107, 2393565;
+    // 1398 wplat), ten kod na zywym API 04.12.2026: wiersze pliku importu 1398 z 1398, kolumny A, B, H, I, K, L, M, N, O, P —
+    // 13 980 pol bez roznicy, sumy 1069: 326 376,12 i 1071: 382 697,75 jak w paczkach. 1069: 95 zapytan / 63 s, 1071: 119 / 82 s.
+    // Zamowienia z wrzesnia oplacone w listopadzie maja VEP sprzed okna — stad dopytywanie pojedyncze (12 + 11 zamowien, 23 + 30 billingow).
+    // Ta sama platnosc bywa na OBU kontach (koszyk u dwoch sprzedawcow: 7 w listopadzie) — kluczem jest konto + platnosc.
+    // CZ/HU/SK: na kontach BELIANI_POLSKA i BELIANI nie ma ani jednej operacji tych rynkow (sprawdzone 04.12.2026) — sprzedaja
+    // z innego konta Allegro; ta droga obsluguje na razie tylko PL.
+    //
+    // ILE ZAPYTAN. Saferpay zablokowal konto po 1 817 zapytaniach w kilka minut (init_spmost). Tu: JEDNO zapytanie naraz,
+    // przerwa AP_PRZERWA, twardy limit AP_MAX_ZAPYTAN na pobranie, przy 403/429 przerwanie od razu (bez ponawiania). Zamowienia
+    // i billing ida listami (60 / 100 na zapytanie); pojedynczo tylko to, co lezy przed oknem. Caly listopad obu kont: 77 zapytan
+    // list + 25 pojedynczych, ok. minuty, bez odmowy. Tydzien = kilkadziesiat zapytan.
+    //
+    // OD KIEDY (jak Kaufland, prosba uzytkownika 04.12.2026): 3 najnowsze paczki importu konta (+ nieaktywne nowsze) — z ich
+    // plikow bierzemy identyfikatory platnosci i najpozniejsza date. Wplaty: od dnia tej daty do WCZORAJ, bez platnosci, ktore
+    // juz sa w paczkach albo w niezaimportowanych zleceniach HUB-a. Zwroty: od dnia PO ostatniej paczce (albo po koncu
+    // ostatniego zlecenia HUB-a tego konta) — zwroty nie wchodza do paczek, wiec tylko tak nie wezmiemy ich drugi raz.
+    // Paczki dzielimy na miesiace, jak dotad (granica miesiaca = osobne zlecenie).
+    const AP_EDGE = 'https://edge.salescenter.allegro.com';
+    const AP_HOST = 'salescenter.allegro.com';
+    const AP_V1 = 'application/vnd.allegro.public.v1+json';
+    const AP_V2 = 'application/vnd.allegro.public.v2+json';
+    const AP_V3 = 'application/vnd.allegro.public.v3+json';
+    // Bank = ustawienie importu (odczyt /api/bankSettings/index/196/ i /185/ 04.12.2026). Pierwszenstwo ma wpis z ⚙ Konta.
+    const AP_KONTA = {
+        '1069': { id: '29243126', login: 'BELIANI_POLSKA', bank: '196', nazwa: 'Allegro Beliani Polska' },
+        '1071': { id: '58578594', login: 'BELIANI',        bank: '185', nazwa: 'Allegro Beliani' }
+    };
+    const AP_KOLEJ = ['1069', '1071'];
+    const AP_PRZERWA = 500;          // odstep miedzy zapytaniami do panelu
+    const AP_MAX_ZAPYTAN = 700;      // twardy limit na jedno pobranie (jedno konto)
+    const AP_MAX_POJED = 250;        // najwiecej pytan pojedynczych (zamowienia albo billing) w jednym pobraniu
+    const AP_OKNO_DNI = 14;          // tyle dni przed poczatkiem siegaja listy zamowien i billingu
+    const MK_AP_Z = 'mkt_alle_api_z';      // zlecenie: prologistics -> karta panelu
+    const MK_AP_O = 'mkt_alle_api_o';      // stan i wynik: karta panelu -> prologistics
+    const MK_AP_D = 'mkt_alle_api_d_';     // porcje wyniku: MK_AP_D + id + '_' + numer
+    const MK_AP_P = 'mkt_alle_api_puls';   // znak zycia karty panelu
+    const MK_AP_W = 'mkt_alle_api_wyk';    // ktora karta panelu wziela zlecenie (gdy otwartych jest kilka)
+    const AP_PULS = 20000, AP_ACK = 6000, AP_ACK_SPI = 70000, AP_CISZA_MAX = 120000, AP_MAX_MS = 20 * 60000;
+    const AP_PORCJA = 400000;        // znakow w jednej porcji GM-magazynu
+    const AP_NAGL = ['data', 'data zaksięgowania', 'identyfikator', 'operacja', 'operator', 'kupujący', 'oferta',
+                     'dostawa', 'kwota', 'saldo', 'szczegóły operacji'];
+    const AP_OPERATOR = { af: 'Allegro Finance', payu: 'PayU', p24: 'Przelewy24' };
+
+    function apSpij(ms){ return new Promise(function (r){ setTimeout(r, ms); }); }
+    // Daty z API sa w UTC; plik operacji pisal czas polski — formatujemy w strefie Europe/Warsaw niezaleznie od komputera.
+    const AP_FMT = (function (){
+        try {
+            return new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Warsaw', year: 'numeric', month: '2-digit', day: '2-digit',
+                                                      hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+        } catch (e){ return null; }
+    })();
+    function apCzesci(iso){
+        const t = Date.parse(String(iso || ''));
+        if (!isFinite(t)) return null;
+        if (AP_FMT && AP_FMT.formatToParts){
+            const o = {};
+            AP_FMT.formatToParts(new Date(t)).forEach(function (p){ o[p.type] = p.value; });
+            return { y: o.year, m: o.month, d: o.day, H: (o.hour === '24' ? '00' : o.hour), M: o.minute };
+        }
+        const d = new Date(t);
+        return { y: String(d.getFullYear()), m: String(pad2(d.getMonth() + 1)), d: String(pad2(d.getDate())),
+                 H: String(pad2(d.getHours())), M: String(pad2(d.getMinutes())) };
+    }
+    function apDmyHm(iso){ const c = apCzesci(iso); return c ? (c.d + '.' + c.m + '.' + c.y + ' ' + c.H + ':' + c.M) : ''; }
+    function apDmy(iso){ const c = apCzesci(iso); return c ? (c.d + '.' + c.m + '.' + c.y) : ''; }
+    function apYm(iso){ const c = apCzesci(iso); return c ? (c.y + '-' + c.m) : ''; }
+    // Granice dni liczymy w czasie komputera (zespol pracuje w Polsce) — tak samo jak „wczoraj".
+    function apYmd(d){ return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+    function apDzien(ymd, ile){
+        const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+        return m ? apYmd(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + (ile || 0))) : '';
+    }
+    function apIso(ymd, koniec){
+        const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (!m) return '';
+        return (koniec ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999)
+                       : new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0)).toISOString();
+    }
+    function apDmyZYmd(ymd){ const s = String(ymd || ''); return s.length >= 10 ? (s.slice(8, 10) + '.' + s.slice(5, 7) + '.' + s.slice(0, 4)) : s; }
+    function apZl(v){
+        const n = Number(v);
+        return (v === '' || v == null || !isFinite(n)) ? '' : (n.toFixed(2) + ' zł');
+    }
+    function apSprzatajPorcje(id, n){
+        for (let i = 0; i < (Number(n) || 0); i++){ try { GM_setValue(MK_AP_D + id + '_' + i, ''); } catch (e){} }
+    }
+
+    // ----- wykonawca: karta salescenter.allegro.com -----
+    // Operacja w skrocie — tylko to, z czego sklada sie wiersz pliku operacji (kolumny A-K).
+    function apOpKrotko(x, lista){
+        const pa = (x && x.participant) || {};
+        const dl = (x && x.delivery) || null;
+        const imie = [pa.firstName, pa.lastName].filter(Boolean).join(' ') || String(pa.companyName || '');
+        return {
+            t: lista === 'refund' ? 'z' : 'w', typ: String(x.operationType || ''),
+            pid: String(x.paymentId || ''), a: String(x.operationDate || ''), b: String(x.incomingDate || ''),
+            kw: x.amount ? String(x.amount.amount) : '', cur: x.amount ? String(x.amount.currency || '') : '',
+            dost: (dl && dl.deliveryAmount && dl.deliveryAmount.amount != null) ? String(dl.deliveryAmount.amount) : '',
+            met: dl ? String(dl.methodName || '') : '',
+            op: String(x.paymentOperator || ''), saldo: x.balance ? String(x.balance.amount) : '',
+            // Saldo portfela PO operacji (zgodne 1459/1459 i 1770/1770, listopad 2026) i numer wpisu portfela — do salda w Saldach.
+            wl: Number(x.walletLogId) || 0, lista: String(lista || ''),
+            mp: String(x.marketplaceId || ''), own: String(x.ownerId == null ? '' : x.ownerId),
+            login: String(pa.login || ''), imie: imie, adres: String(pa.address || ''),
+            kod: [pa.zipCode, pa.city].filter(Boolean).join(' '),
+            prod: (Array.isArray(x.products) ? x.products : []).map(function (p){
+                return [p.itemId, p.name, (p.quantity == null ? '' : p.quantity) + ' szt.'].join(';');
+            }).join('\n')
+        };
+    }
+    // Cale pobranie jednego konta. zad: { konto (id sprzedawcy), mp, od, doo, okno, zwrotyOd } — daty ISO.
+    async function apWykonaj(zad, postep){
+        const konto = String(zad.konto || '');
+        const mp = String(zad.mp || 'allegro-pl');
+        if (!/^\d+$/.test(konto)) throw new Error('zlecenie bez numeru konta Allegro');
+        if (!/^allegro-[a-z]{2}$/.test(mp)) throw new Error('zlecenie z nieznanym rynkiem „' + mp + '"');
+        const isoOk = function (s){ return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(String(s || '')); };
+        if (!isoOk(zad.od) || !isoOk(zad.doo) || !isoOk(zad.okno) || (zad.zwrotyOd && !isoOk(zad.zwrotyOd)))
+            throw new Error('zlecenie z niepoprawną datą');
+        let zap = 0;
+        const get = async function (url, acc){
+            if (zap >= AP_MAX_ZAPYTAN) throw new Error('przekroczony limit ' + AP_MAX_ZAPYTAN + ' zapytań w jednym pobraniu — przerywam, '
+                                                    + 'zanim panel uzna to za robota (zakres za szeroki?)');
+            if (zap) await apSpij(AP_PRZERWA);
+            zap++;
+            const h = { 'Accept': acc };
+            if (acc === AP_V3) h['Content-Type'] = acc;           // tak pyta o operacje sam panel
+            h['x-representative-of'] = konto;
+            let r = null;
+            for (let proba = 0; ; proba++){
+                try { r = await fetch(url, { credentials: 'include', headers: h }); }
+                catch (e){
+                    if (proba < 1){ await apSpij(3000); continue; }
+                    throw new Error('brak połączenia z panelem Allegro (' + ((e && e.message) || e) + ')');
+                }
+                if (r.status >= 500 && proba < 1){ await apSpij(3000); continue; }
+                break;
+            }
+            if (r.status === 401) throw new Error('sesja panelu Allegro wygasła (HTTP 401) — zaloguj się na ' + AP_HOST + ' i spróbuj jeszcze raz');
+            if (r.status === 403 || r.status === 429)
+                throw new Error('panel Allegro odmówił (HTTP ' + r.status + ') — przerywam od razu, żeby nie zablokowali konta. Spróbuj za kilkanaście minut');
+            const txt = await r.text();
+            let j = null;
+            try { j = JSON.parse(txt); } catch (e){}
+            if (!r.ok || j == null){
+                const e0 = j && Array.isArray(j.errors) ? j.errors[0] : null;
+                throw new Error('panel Allegro: HTTP ' + r.status + ' przy ' + url.split('?')[0].replace(AP_EDGE, '')
+                              + (e0 ? (' — ' + String(e0.userMessage || e0.message || '').slice(0, 160)) : ''));
+            }
+            return j;
+        };
+        // Saldo i pliki do Sage: operacje portfela z list „listyS" za od – doo, CALY billing za bilOd – bilDo (bez billingTypes = wszystkie
+        // typy, widziane 04.12.2026) i numery faktur ze strony „Faktury". Filtry operacji jak lista „Środki i historia operacji" (outcome /
+        // deduction / blockades — widziane 07.12.2026); strona faktur z &sellerId= (widziane 07.12.2026 dla obu kont).
+        const pobierzSaldo = async function (listyS, od, doo, bilOd, bilDo){
+            const inne = [];
+            for (let l = 0; l < listyS.length; l++){
+                for (let off = 0; ; ){
+                    postep('saldo: ' + listyS[l] + ' — pobrane ' + off);
+                    const j = await get(AP_EDGE + '/payments-operation-history/search?limit=50&offset=' + off
+                                        + '&occurredAt.gte=' + od + '&occurredAt.lte=' + doo + '&operationTypes=' + listyS[l], AP_V3);
+                    const o = Array.isArray(j.operations) ? j.operations : [];
+                    o.forEach(function (x){ if (x && String(x.ownerId) === konto) inne.push(apOpKrotko(x, listyS[l])); });
+                    off += o.length;
+                    if (!o.length || off >= Number(j.total || 0)) break;
+                }
+            }
+            const bil = {}, pok = [];
+            for (let off = 0; ; ){
+                postep('saldo: billing okresu — od ' + off);
+                const j = await get(AP_EDGE + '/billing/my-entries?marketplaceId=' + mp + '&offset=' + off + '&limit=100&dateFrom=' + bilOd
+                                    + '&dateTo=' + bilDo, AP_V2);
+                const arr = Array.isArray(j) ? j : [];
+                arr.forEach(function (x){
+                    if (!x) return;
+                    const m = apYm(x.billingDate) || '?';
+                    const t = String(x.billingType || '?');
+                    const g = Number(x.value && x.value.gross != null ? x.value.gross : 0) || 0;
+                    const b = (bil[m] = bil[m] || {});
+                    const e = (b[t] = b[t] || { n: 0, kw: 0 });
+                    e.n++;
+                    e.kw = Math.round((e.kw + g) * 100) / 100;
+                    if (t === 'POK') pok.push({ oid: x.order && x.order.id ? String(x.order.id) : '', kw: g, data: String(x.billingDate || '') });
+                });
+                off += arr.length;
+                if (arr.length < 100) break;
+            }
+            let faktury = [], bladF = '';
+            try {
+                if (zap >= AP_MAX_ZAPYTAN) throw new Error('limit zapytań');
+                await apSpij(AP_PRZERWA);
+                zap++;
+                const r = await fetch('/invoices?marketplaceId=' + mp + '&sellerId=' + konto, { credentials: 'include' });
+                const t = await r.text();
+                faktury = (t.match(/\d{8}\/PL\/[A-Z]\/PLN\/\d{4}\/\d{2}/g) || []).filter(function (x, i, a){ return a.indexOf(x) === i; });
+                if (!r.ok) bladF = 'HTTP ' + r.status;
+            } catch (e){ bladF = String((e && e.message) || e); }
+            return { inne: inne, billing: bil, pok: pok, faktury: faktury, bladFaktur: bladF };
+        };
+        // 0) Tylko pliki do Sage (Salda, „⬇ Pliki do Sage z panelu", 07.12.2026): wyplaty z od – doo, billing pelnych miesiecy
+        //    (bilOd – bilDo) i numery faktur — bez wplat, zwrotow, zamowien i typu klienta. Miesiac Allegro to kilka zapytan o wyplaty,
+        //    kilkanascie stron billingu i jedna strona faktur, zamiast kilkudziesieciu zapytan pelnego pobrania.
+        if (zad.tylkoSage){
+            if ((zad.bilOd && !isoOk(zad.bilOd)) || (zad.bilDo && !isoOk(zad.bilDo)) || String(zad.bilOd || zad.od) > String(zad.bilDo || zad.doo))
+                throw new Error('zlecenie z niepoprawną datą billingu');
+            const s = await pobierzSaldo(['outcome'], zad.od, zad.doo, zad.bilOd || zad.od, zad.bilDo || zad.doo);
+            return { konto: konto, mp: mp, zapytan: zap, ops: [], mapa: {}, wiele: [], b2c: [], znane: [], obceMp: 0, pojedZam: 0, pojedBil: 0,
+                     saldo: s, tylkoSage: true };
+        }
+        // 1) Operacje: wplaty od zad.od, zwroty od zad.zwrotyOd (pusto = bez zwrotow), oba do zad.doo.
+        const ops = [];
+        let obceMp = 0, obceKonto = 0;
+        const listy = [['income', zad.od], ['refund', zad.zwrotyOd || '']];
+        for (let l = 0; l < listy.length; l++){
+            const lista = listy[l][0], od = String(listy[l][1] || '');
+            if (!od || od > zad.doo) continue;
+            for (let off = 0; ; ){
+                postep((lista === 'income' ? 'wpłaty' : 'zwroty') + ' — pobrane ' + off);
+                const j = await get(AP_EDGE + '/payments-operation-history/search?limit=50&offset=' + off
+                                    + '&occurredAt.gte=' + od + '&occurredAt.lte=' + zad.doo + '&operationTypes=' + lista, AP_V3);
+                const o = Array.isArray(j.operations) ? j.operations : [];
+                o.forEach(function (x){
+                    if (!x) return;
+                    if (String(x.ownerId) !== konto){ obceKonto++; return; }
+                    if (x.marketplaceId && String(x.marketplaceId) !== mp){ obceMp++; return; }
+                    ops.push(apOpKrotko(x, lista));
+                });
+                off += o.length;
+                if (!o.length || off >= Number(j.total || 0)) break;
+            }
+        }
+        if (obceKonto) throw new Error(obceKonto + ' operacji należy do innego konta niż ' + konto + ' — nie składam z tego zlecenia');
+        // 2) Numery zamowien. Lista po dacie platnosci od najnowszej — az do poczatku okna; reszta pojedynczo.
+        const potrz = {};
+        ops.forEach(function (o){ if (o.pid) potrz[o.pid] = 1; });
+        let zostalo = Object.keys(potrz).length;
+        const mapa = {}, wiele = {};
+        const granica = Date.parse(zad.okno) || 0;
+        let pusteStrony = 0;
+        for (let off = 0; zostalo > 0; ){
+            postep('numery zamówień — lista od ' + off + ', brakuje ' + zostalo);
+            const j = await get(AP_EDGE + '/seller/orders?sort=-payment.lastChanged&limit=60&offset=' + off, AP_V1);
+            const os = Array.isArray(j.orders) ? j.orders : [];
+            let maxLc = 0;
+            os.forEach(function (o){
+                (o && Array.isArray(o.payments) ? o.payments : []).forEach(function (p){
+                    if (!p) return;
+                    if (p.id && potrz[p.id] && o.id){
+                        if (!mapa[p.id]){ mapa[p.id] = String(o.id); zostalo--; }
+                        else if (mapa[p.id] !== String(o.id)) wiele[p.id] = 1;
+                    }
+                    const lc = Date.parse(String(p.lastChanged || '')) || 0;
+                    if (lc > maxLc) maxLc = lc;
+                });
+            });
+            off += os.length;
+            // Strony bez zadnej platnosci (nieoplacone) nic nie mowia o dacie — dwie pod rzad i konczymy liste.
+            pusteStrony = maxLc ? 0 : (pusteStrony + 1);
+            if (os.length < 60 || (maxLc && maxLc < granica) || pusteStrony >= 2) break;
+        }
+        const brak = Object.keys(potrz).filter(function (p){ return !mapa[p]; });
+        if (brak.length > AP_MAX_POJED)
+            throw new Error(brak.length + ' operacji bez numeru zamówienia na liście — za dużo, żeby dopytywać pojedynczo (limit ' + AP_MAX_POJED + ')');
+        for (let i = 0; i < brak.length; i++){
+            postep('numery zamówień — pojedynczo ' + (i + 1) + '/' + brak.length);
+            const pid = brak[i];
+            const j = await get(AP_EDGE + '/seller/orders?sort=-updatedAt&limit=10&query=' + encodeURIComponent(pid), AP_V1);
+            (Array.isArray(j.orders) ? j.orders : []).forEach(function (o){
+                if (!o || !o.id || !(Array.isArray(o.payments) ? o.payments : []).some(function (p){ return p && p.id === pid; })) return;
+                if (!mapa[pid]) mapa[pid] = String(o.id);
+                else if (mapa[pid] !== String(o.id)) wiele[pid] = 1;
+            });
+        }
+        // 3) Typ klienta z billingu: VEP = B2C, SUC = billing zna zamowienie. Listy od okna; reszta pojedynczo.
+        const zam = {};
+        Object.keys(mapa).forEach(function (p){ zam[mapa[p]] = 1; });
+        const b2c = {}, znane = {};
+        const typy = ['VEP', 'SUC'];
+        for (let t = 0; t < typy.length; t++){
+            for (let off = 0; ; ){
+                postep('billing ' + typy[t] + ' — od ' + off);
+                const j = await get(AP_EDGE + '/billing/my-entries?marketplaceId=' + mp + '&offset=' + off + '&limit=100&dateFrom=' + zad.okno
+                                    + '&dateTo=' + zad.doo + '&billingTypes=' + typy[t], AP_V2);
+                const arr = Array.isArray(j) ? j : [];
+                arr.forEach(function (x){
+                    const id = x && x.order && x.order.id ? String(x.order.id) : '';
+                    if (!id || !zam[id]) return;
+                    if (x.billingType === 'VEP') b2c[id] = 1;
+                    // „Znane" tylko z wpisu PIERWOTNEGO. Sama korekta w oknie nie znaczy, ze widzielismy naliczenie VAT: zamowienie
+                    // z 9.10 mialo VEP i SUC z 9.10 (przed oknem), a w oknie tylko SUC CORRECTION z 18.10 — bez tej zasady wyszlo B2B
+                    // zamiast B2C (jedyny rozjazd z 1398 wplat listopada, 04.12.2026). Takie idzie do pytania pojedynczego.
+                    if (String(x.originalOrCorrection || 'ORIGINAL') === 'ORIGINAL') znane[id] = 1;
+                });
+                off += arr.length;
+                if (arr.length < 100) break;
+            }
+        }
+        // VEP w jakiejkolwiek postaci przesadza B2C (jak wiersz „Naliczenie VAT e-commerce" w pliku billingu) — tych nie dopytujemy.
+        const bezBil = Object.keys(zam).filter(function (id){ return !znane[id] && !b2c[id]; });
+        if (bezBil.length > AP_MAX_POJED)
+            throw new Error(bezBil.length + ' zamówień bez wpisu w billingu z okna — za dużo, żeby dopytywać pojedynczo (limit ' + AP_MAX_POJED + ')');
+        for (let i = 0; i < bezBil.length; i++){
+            postep('billing — pojedynczo ' + (i + 1) + '/' + bezBil.length);
+            const id = bezBil[i];
+            const j = await get(AP_EDGE + '/billing/my-entries?marketplaceId=' + mp + '&offset=0&limit=100&dateFrom=2020-07-01T00:00:00.000Z'
+                                + '&offerIdOrOrderId=' + encodeURIComponent(id), AP_V2);
+            // Pelna historia zamowienia — tu kazdy wpis (takze korekta) znaczy, ze billing zamowienie zna.
+            (Array.isArray(j) ? j : []).forEach(function (x){
+                if (!x || !x.order || String(x.order.id) !== id) return;
+                znane[id] = 1;
+                if (x.billingType === 'VEP') b2c[id] = 1;
+            });
+        }
+        // 4) Saldo — tylko dla Sald (zad.saldo, 07.12.2026): pozostale operacje portfela (wyplaty, naleznosci, blokady),
+        //    caly billing okresu (opłaty do faktury Allegro) i numery faktur ze strony „Faktury" — pobierzSaldo wyzej.
+        let saldo = null;
+        if (zad.saldo) saldo = await pobierzSaldo(['outcome', 'deduction', 'blockades'], zad.od, zad.doo, zad.od, zad.doo);
+        return { konto: konto, mp: mp, zapytan: zap, ops: ops, mapa: mapa, wiele: Object.keys(wiele),
+                 b2c: Object.keys(b2c), znane: Object.keys(znane), obceMp: obceMp, pojedZam: brak.length, pojedBil: bezBil.length,
+                 saldo: saldo };
+    }
+    if (onAlleP){
+        const widziane = {};
+        let biegnie = false;
+        const MOJA = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        const stan = function (o){ o.kiedy = Date.now(); try { GM_setValue(MK_AP_O, JSON.stringify(o)); } catch (e){} };
+        const obsluz = async function (txt){
+            if (!txt) return;
+            let z = null;
+            try { z = JSON.parse(txt); } catch (e){ return; }
+            if (!z || !z.id || !z.zad || widziane[z.id]) return;
+            widziane[z.id] = 1;
+            // Zlecenie starsze niz dwie minuty jest nieaktualne — pytajacy dawno przestal czekac.
+            if (!z.kiedy || Date.now() - z.kiedy > 120000) return;
+            // Kilka otwartych kart panelu = kilku wykonawcow, a jedno pobranie robi jedna. Wpisujemy sie, czekamy chwile
+            // i sprawdzamy, czy wpis dalej nasz (GM nie jest atomowy — wygrywa ostatni zapis, reszta odpuszcza).
+            let w = null;
+            try { w = JSON.parse(String(GM_getValue(MK_AP_W, '') || 'null')); } catch (e){ w = null; }
+            if (w && w.id === z.id && w.karta !== MOJA) return;
+            try { GM_setValue(MK_AP_W, JSON.stringify({ id: z.id, karta: MOJA, kiedy: Date.now() })); } catch (e){}
+            await apSpij(400 + Math.floor(Math.random() * 300));
+            try { w = JSON.parse(String(GM_getValue(MK_AP_W, '') || 'null')); } catch (e){ w = null; }
+            if (!w || w.id !== z.id || w.karta !== MOJA) return;
+            if (biegnie){ stan({ id: z.id, etap: 'wynik', ok: false, blad: 'karta panelu Allegro pobiera właśnie inne zlecenie — spróbuj za chwilę' }); return; }
+            biegnie = true;
+            stan({ id: z.id, etap: 'przyjete' });
+            let ost = 0;
+            const postep = function (t){
+                const n = Date.now();
+                if (n - ost < 1500) return;
+                ost = n;
+                stan({ id: z.id, etap: 'postep', tekst: String(t || '') });
+            };
+            try {
+                const wyn = await apWykonaj(z.zad, postep);
+                const s = JSON.stringify(wyn);
+                const n = Math.max(1, Math.ceil(s.length / AP_PORCJA));
+                for (let i = 0; i < n; i++) GM_setValue(MK_AP_D + z.id + '_' + i, s.slice(i * AP_PORCJA, (i + 1) * AP_PORCJA));
+                stan({ id: z.id, etap: 'wynik', ok: true, porcji: n });
+                // Porcje niosa dane kupujacych — gdy pytajacy ich nie odbierze (zamknieta karta), nie zostaja w magazynie.
+                setTimeout(function (){
+                    apSprzatajPorcje(z.id, n);
+                    try {
+                        const t = String(GM_getValue(MK_AP_O, '') || '');
+                        if (t && t.indexOf('"' + z.id + '"') >= 0) GM_setValue(MK_AP_O, '');
+                    } catch (e){}
+                }, 180000);
+            } catch (e){
+                stan({ id: z.id, etap: 'wynik', ok: false, blad: String((e && e.message) || e) });
+            } finally { biegnie = false; }
+        };
+        let pulsKiedy = 0;
+        const puls = function (){
+            const t = Date.now();
+            if (t - pulsKiedy < AP_PULS) return;
+            pulsKiedy = t;
+            try { GM_setValue(MK_AP_P, t); } catch (e){}
+        };
+        const tyknij = function (){
+            puls();
+            let v = '';
+            try { v = String(GM_getValue(MK_AP_Z, '') || ''); } catch (e){ return; }
+            obsluz(v);
+        };
+        try { GM_addValueChangeListener(MK_AP_Z, function (k, s, n){ obsluz(n); }); } catch (e){}
+        try { window.addEventListener('pagehide', function (){ try { GM_setValue(MK_AP_P, 0); } catch (e){} }); } catch (e){}
+        // Zegar zapasowy w Web Workerze (karta w tle dlawi setInterval); gdy CSP panelu workera nie wpusci — zwykly setInterval.
+        let tykow = 0, zapas = false;
+        const zapasowy = function (){ if (zapas) return; zapas = true; setInterval(tyknij, 1000); };
+        try {
+            const url = URL.createObjectURL(new Blob(['setInterval(function(){ postMessage(1); }, 1000);'], { type: 'text/javascript' }));
+            const wk = new Worker(url);
+            wk.onmessage = function (){ tykow++; tyknij(); };
+            wk.onerror = zapasowy;
+            setTimeout(function (){ if (tykow < 1) zapasowy(); }, 4000);
+        } catch (e){ zapasowy(); }
+        tyknij();
+        try {
+            if (!sessionStorage.getItem('hub_alle_api_gotowa')){
+                sessionStorage.setItem('hub_alle_api_gotowa', '1');
+                mkToast('HUB ' + MK_VER + ': ta karta podaje operacje Allegro do prologistics (Marketplace → ➕ Dodaj → ⚡ Bezpośrednio → Allegro PL). Nic tu nie trzeba klikać — wystarczy, że jest otwarta.');
+            }
+        } catch (e){}
+    }
+
+    // ----- pytajacy: prologistics -----
+    const apCzeka = {};
+    function apOdbior(txt){
+        if (!txt) return;
+        let o = null;
+        try { o = JSON.parse(txt); } catch (e){ return; }
+        if (o && o.id && apCzeka[o.id]) apCzeka[o.id](o);
+    }
+    if (onProlo){
+        try { GM_addValueChangeListener(MK_AP_O, function (k, s, n){ apOdbior(n); }); } catch (e){}
+    }
+    function apPulsSwiezy(){
+        let p = 0;
+        try { p = Number(GM_getValue(MK_AP_P, 0)) || 0; } catch (e){}
+        return !!p && Date.now() - p < 5 * AP_PULS;
+    }
+    // Oddaje wynik pobrania; null, gdy zadna karta panelu nie przyjela zlecenia; rzuca, gdy przyjela i padla.
+    function apMost(zad, postep){
+        return new Promise(function (resolve, reject){
+            if (typeof GM_setValue === 'undefined' || typeof GM_getValue === 'undefined'){ resolve(null); return; }
+            const t0 = Date.now();
+            const id = t0.toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+            let koniec = false, przyjete = 0, ostatni = t0, zegar = null, powiedziane = false;
+            const ack = apPulsSwiezy() ? AP_ACK_SPI : AP_ACK;
+            function sprzataj(){
+                koniec = true;
+                delete apCzeka[id];
+                if (zegar) clearInterval(zegar);
+                try { GM_setValue(MK_AP_Z, ''); } catch (e){}
+            }
+            apCzeka[id] = function (o){
+                if (koniec) return;
+                if (!przyjete) przyjete = Date.now();
+                ostatni = Date.now();
+                if (o.etap === 'postep'){ if (postep && o.tekst) { try { postep(String(o.tekst)); } catch (e){} } return; }
+                if (o.etap !== 'wynik') return;
+                sprzataj();
+                try { GM_setValue(MK_AP_O, ''); } catch (e){}
+                if (!o.ok){ reject(new Error(String(o.blad || 'karta panelu Allegro nie wykonała pobierania'))); return; }
+                let s = '';
+                const n = Number(o.porcji) || 0;
+                try { for (let i = 0; i < n; i++) s += String(GM_getValue(MK_AP_D + id + '_' + i, '') || ''); } catch (e){}
+                apSprzatajPorcje(id, n);
+                let w = null;
+                try { w = JSON.parse(s); } catch (e){}
+                if (!w || !Array.isArray(w.ops) || !w.mapa){
+                    reject(new Error('karta panelu Allegro oddała niepełny wynik (' + s.length + ' znaków w ' + n + ' porcjach) — spróbuj jeszcze raz'));
+                    return;
+                }
+                resolve(w);
+            };
+            zegar = setInterval(function (){
+                try { apOdbior(String(GM_getValue(MK_AP_O, '') || '')); } catch (e){}
+                if (koniec) return;
+                const dt = Date.now() - t0;
+                if (!przyjete && dt > ack){ sprzataj(); resolve(null); }
+                else if (!przyjete && dt > AP_ACK && !powiedziane){
+                    powiedziane = true;
+                    try { say('Allegro — karta ' + AP_HOST + ' jest otwarta, ale śpi w tle. Czekam, aż się odezwie (do '
+                              + Math.round(ack / 1000) + ' s); szybciej będzie, gdy na nią zajrzysz.', '#c47f00'); } catch (e){}
+                }
+                else if (przyjete && Date.now() - ostatni > AP_CISZA_MAX){
+                    sprzataj();
+                    reject(new Error('karta panelu Allegro przestała odpowiadać w trakcie pobierania (' + Math.round(AP_CISZA_MAX / 1000) + ' s ciszy)'));
+                }
+                else if (przyjete && dt > AP_MAX_MS){
+                    sprzataj();
+                    reject(new Error('pobieranie z panelu Allegro trwa ponad ' + Math.round(AP_MAX_MS / 60000) + ' min — przerywam'));
+                }
+            }, 250);
+            try { GM_setValue(MK_AP_Z, JSON.stringify({ id: id, kiedy: t0, zad: zad })); }
+            catch (e){ sprzataj(); resolve(null); }
+        });
+    }
+    // Plik paczki importu (surowy CSV) -> identyfikatory platnosci i najpozniejsza data (kolumna A).
+    async function apPaczka(id){
+        const r = await fetch('/api/importPayments/getFileContent/?id=' + encodeURIComponent(id), { credentials: 'same-origin' });
+        if (!r.ok) throw new Error('HTTP ' + r.status + ' przy pliku paczki ' + id);
+        const txt = mkDecode(await r.arrayBuffer());
+        if (/<html|type=["']?password/i.test(txt.slice(0, 600))) throw new Error('plik paczki ' + id + ': zamiast pliku przyszła strona (wygasła sesja prologistics?)');
+        const rows = mkCsvRows(txt) || [];
+        const pidy = {};
+        let max = '', n = 0;
+        rows.forEach(function (w, k){
+            if (!k || !w || w.length < 9) return;
+            const pid = String(w[2] || '').trim().replace(/-wpłata\s*$/i, '').trim();
+            const d = String(w[0] || '').trim().match(/^(\d{2})\.(\d{2})\.(\d{4})(?:\s+(\d{2}):(\d{2}))?/);
+            // Wiersze probne („TEST-HUB") i obce — bez identyfikatora w ksztalcie UUID — nie wyznaczaja daty.
+            if (!d || !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(pid)) return;
+            n++;
+            pidy[pid] = 1;
+            const ymd = d[3] + '-' + d[2] + '-' + d[1] + ' ' + (d[4] || '00') + ':' + (d[5] || '00');
+            if (ymd > max) max = ymd;
+        });
+        return { id: String(id), pidy: pidy, max: max, n: n };
+    }
+    // Stan importu konta: 3 najnowsze aktywne paczki + nieaktywne nowsze od trzeciej (jak kflStanImportu).
+    async function apStanImportu(konto){
+        const K = AP_KONTA[konto];
+        const c = setLoad()[setKey('Allegro', K.nazwa)] || {};
+        const bank = /^\d+$/.test(String(c.bank || '').trim()) ? String(c.bank).trim() : K.bank;
+        const akt = (await impListaBanku(bank)).lista;
+        if (!akt.length) throw new Error('Allegro ' + konto + ': na ustawieniu importu ' + bank + ' nie ma żadnej paczki — nie wiem, od kiedy pobierać');
+        const trzy = akt.slice(0, 3);
+        const prog = Number(trzy[trzy.length - 1].file_id) || 0;
+        const nieakt = (await kflListaNieaktywnych(bank)).filter(function (x){ return (Number(x.file_id) || 0) > prog; }).slice(0, 10);
+        const pidy = {}, paczki = [];
+        let max = '';
+        const lista = trzy.concat(nieakt);
+        for (let i = 0; i < lista.length; i++){
+            const p = await apPaczka(lista[i].file_id);
+            Object.keys(p.pidy).forEach(function (k){ pidy[k] = p.id; });
+            if (p.max > max) max = p.max;
+            paczki.push({ id: p.id, n: p.n, max: p.max });
+        }
+        if (!max) throw new Error('Allegro ' + konto + ': w plikach najnowszych paczek ustawienia ' + bank + ' nie znalazłem wpłat — nie wiem, od kiedy pobierać');
+        return { bank: bank, start: max, pidy: pidy, paczki: paczki };
+    }
+    // Co pobrac: wplaty od dnia ostatniej paczki do wczoraj (bez juz zaimportowanych), zwroty od dnia po niej.
+    function apPlan(konto, st, jobs, wczoraj){
+        const startDz = String(st.start || '').slice(0, 10);
+        const pomin = {};
+        Object.keys(st.pidy || {}).forEach(function (k){ pomin[k] = 'paczka ' + st.pidy[k]; });
+        let jobDoo = '', wZlec = 0;
+        Object.keys(jobs || {}).forEach(function (k){
+            const j = jobs[k];
+            const p = j && j.kind === 'alle' && j.data && j.data.alle;
+            if (!p || String(p.konto || '') !== konto) return;
+            (p.wOrd || []).forEach(function (x){
+                const id = String((x && x.r && x.r[2]) || '').replace(/-wpłata\s*$/i, '').trim();
+                if (id && !pomin[id]){ pomin[id] = 'zlecenie HUB-a ' + k; wZlec++; }
+            });
+            if (p.doo && p.doo > jobDoo) jobDoo = String(p.doo).slice(0, 10);
+        });
+        const ostTxt = apDmyZYmd(startDz) + ' ' + String(st.start || '').slice(11, 16);
+        const plan = { konto: konto, startDz: startDz, wczoraj: wczoraj, pomin: pomin, wZlec: wZlec, jobDoo: jobDoo, bank: st.bank, od: '' };
+        if (!startDz || startDz > wczoraj){
+            plan.opis = 'nic do pobrania — ostatnia paczka (' + st.bank + ') sięga ' + ostTxt + ', a pobieram tylko do wczoraj';
+            return plan;
+        }
+        const zwrotyDz = apDzien((jobDoo && jobDoo > startDz) ? jobDoo : startDz, 1);
+        plan.od = startDz;
+        plan.odIso = apIso(startDz, false);
+        plan.dooIso = apIso(wczoraj, true);
+        plan.oknoIso = apIso(apDzien(startDz, -AP_OKNO_DNI), false);
+        plan.zwrotyDz = zwrotyDz;
+        plan.zwrotyIso = zwrotyDz <= wczoraj ? apIso(zwrotyDz, false) : '';
+        plan.opis = 'wpłaty ' + apDmyZYmd(startDz) + ' – ' + apDmyZYmd(wczoraj) + ' (bez ' + Object.keys(st.pidy || {}).length + ' już w paczkach'
+                  + (wZlec ? (' i ' + wZlec + ' w zleceniach HUB-a') : '') + '), zwroty '
+                  + (plan.zwrotyIso ? ('od ' + apDmyZYmd(zwrotyDz)) : 'nie — dzień po ostatniej paczce to dopiero dziś')
+                  + ' · ostatnia paczka ' + st.bank + ': ' + ostTxt;
+        return plan;
+    }
+    // Wiersz w ukladzie pliku operacji (kolumny A-K) — mkParseAlle czyta go tak samo jak wiersz z pliku.
+    function apWiersz(o){
+        const operacja = (o.t === 'w' && o.typ === 'contribution') ? 'wpłata'
+                       : (o.t === 'z' && o.typ === 'refund_charge') ? 'zwrot'
+                       : ('inne: ' + (o.typ || '?'));          // nie „wpłata" ani „zwrot" — mkParseAlle wypisze je jako pominięte
+        const kup = o.login ? [o.login, o.imie, o.adres, o.kod].join(';') : '';
+        return [apDmyHm(o.a), apDmy(o.b), o.pid, operacja, AP_OPERATOR[String(o.op || '').toLowerCase()] || o.op || '', kup,
+                o.prod || '', apZl(o.dost), apZl(o.kw), apZl(o.saldo), ''];
+    }
+    // Zlecenie z jednego miesiaca — te same pola co alleZbuduj, zrodlo „api".
+    function apZlecenie(konto, p){
+        const K = AP_KONTA[konto];
+        const jobs = jobsLoad();
+        const klucz = 'ALLEGRO-' + konto + '-' + (p.od || '') + (p.doo && p.doo !== p.od ? ('..' + p.doo) : '');
+        const zakres = apDmyZYmd(p.od) + (p.doo && p.doo !== p.od ? (' – ' + apDmyZYmd(p.doo)) : '');
+        if (jobs[klucz] && jobs[klucz].status === 'done')
+            return { opis: 'Allegro ' + konto + ' ' + zakres + ': zlecenie o tym zakresie jest już zaimportowane — nie nadpisuję', log: klucz + ' już zaimportowane' };
+        if (!jobs[klucz]){
+            jobs[klucz] = { ref: klucz, date: p.doo || p.od || '', dateSrc: p.doo || p.od || '', amount: null, cur: 'PLN',
+                            mp: 'Allegro', brand: 'Allegro', short: 'Allegro', host: MK_ALLE_HOST, kind: 'alle', shop: K.nazwa,
+                            docs: null, payer: '', txId: '', status: 'new', msg: '' };
+        }
+        const j = jobs[klucz];
+        j.shop = K.nazwa;
+        j.data = { alle: p, shop: K.nazwa, gross: p.sumaWpl, refund: p.sumaZwr, net: p.sumaWpl, netOk: true,
+                   ord: p.ord, ref: p.ref, refNote: p.refNote, refData: p.refData, typOrd: p.typOrd,
+                   unknown: {}, skipped: {}, full: true, both: [], pays: 1, split: false,
+                   rows: p.nWpl + p.nZwr, total: p.nWpl + p.nZwr, pages: 1, how: 'api' };
+        const bad = [];
+        if (p.brakMap.length) bad.push(p.brakMap.length + ' operacji bez numeru zamówienia (panel go nie podał)');
+        if (p.bezTypu) bad.push(p.bezTypu + ' zamówień, o których billing nic nie wie');
+        j.status = bad.length ? 'partial' : 'ready';
+        j.msg = bad.join(' · ');
+        const nB2c = Object.keys(p.typOrd).filter(function (k){ return p.typOrd[k] === 'B2C'; }).length;
+        const nB2b = Object.keys(p.typOrd).filter(function (k){ return p.typOrd[k] === 'B2B'; }).length;
+        j.note = 'z panelu Allegro (druga droga, bez plików) · wpłat ' + p.nWpl + ' na ' + f2(p.sumaWpl) + ' PLN · zwrotów ' + p.nZwr + ' na ' + f2(p.sumaZwr)
+               + ' · B2C ' + nB2c + ' / B2B ' + nB2b
+               + (p.odjete.length ? (' · reguła 6 zł: ' + p.odjete.length + ' wierszy') : '')
+               + ' · pominięte operacje: ' + (Object.keys(p.pominiete).join(', ') || 'brak')
+               + ' · zwroty idą na listę zwrotów z DATĄ Z WIERSZA';
+        jobsSave(jobs);
+        return { opis: 'Allegro ' + konto + ' ' + zakres + ': wpłat ' + p.nWpl + ' na ' + f2(p.sumaWpl) + ', zwrotów ' + p.nZwr + (j.msg ? (' — ' + j.msg) : ''),
+                 log: klucz + ' ' + j.status + ' · ' + j.note };
+    }
+    // Trzy wejscia mkParseAlle z wyniku karty panelu: wiersze w ukladzie pliku operacji, slownik zamowien (jak z raportu
+    // zamowien) i billing (B2C = VEP, znane = wpis pierwotny albo pytanie pojedyncze). Wspolne dla importu i dla Sald.
+    function apWejscia(konto, lista, wyn){
+        const K = AP_KONTA[konto];
+        const rows = [AP_NAGL.slice()].concat(lista.map(apWiersz));
+        const mapa = Object.create(null), dost = Object.create(null);
+        let nZam = 0;
+        lista.forEach(function (o){
+            const oid = wyn.mapa[o.pid];
+            if (!oid) return;
+            if (!mapa[o.pid]) nZam++;
+            mapa[o.pid] = oid;
+            mapa[oid] = oid;
+            if (o.met){ dost[o.pid] = o.met; if (!dost[oid]) dost[oid] = o.met; }
+        });
+        const sprz = {};
+        sprz[K.login] = nZam;
+        const b2c = Object.create(null), znane = Object.create(null);
+        (wyn.b2c || []).forEach(function (id){ b2c[id] = 1; znane[id] = 1; });
+        (wyn.znane || []).forEach(function (id){ znane[id] = 1; });
+        return { rows: rows, mapa: { mapa: mapa, dost: dost, sprz: sprz, nZam: nZam },
+                 bill: { b2c: b2c, znane: znane, nVat: Object.keys(b2c).length, nZnane: Object.keys(znane).length } };
+    }
+    // Wynik z karty panelu -> trzy wejscia mkParseAlle (operacje, slownik zamowien, billing) -> zlecenia, po jednym na miesiac.
+    function apZbuduj(konto, wyn, plan){
+        const K = AP_KONTA[konto];
+        if (String(wyn.konto || '') !== K.id) throw new Error('karta panelu oddała dane innego konta (' + wyn.konto + ') niż ' + K.login + ' ' + K.id);
+        let wPaczkach = 0;
+        const ops = (wyn.ops || []).filter(function (o){
+            if (o.t === 'w' && plan.pomin[o.pid]){ wPaczkach++; return false; }
+            return true;
+        });
+        const mies = {};
+        ops.forEach(function (o){ const k = apYm(o.a) || '?'; (mies[k] = mies[k] || []).push(o); });
+        const opisy = [], logi = [];
+        Object.keys(mies).sort().forEach(function (ym){
+            const lista = mies[ym].slice().sort(function (a, b){ return a.a < b.a ? -1 : (a.a > b.a ? 1 : 0); });
+            const we = apWejscia(konto, lista, wyn);
+            const p = mkParseAlle(we.rows, [we.mapa], we.bill, konto);
+            if (p.err) throw new Error('Allegro ' + konto + ' ' + ym + ': ' + p.err);
+            const r = apZlecenie(konto, p);
+            opisy.push(r.opis);
+            logi.push(r.log);
+        });
+        if (!ops.length) opisy.push('Allegro ' + konto + ': nic nowego w panelu (' + plan.opis.split(' · ')[0] + ')');
+        const log = (logi.join(' | ') || 'bez zleceń') + ' · zapytań do panelu: ' + wyn.zapytan + ' (pojedynczo: zamówienia ' + wyn.pojedZam
+                  + ', billing ' + wyn.pojedBil + ')' + (wPaczkach ? (' · pominięte, bo już w paczkach/zleceniach: ' + wPaczkach) : '')
+                  + (wyn.wiele && wyn.wiele.length ? (' · płatności z kilkoma zamówieniami: ' + wyn.wiele.length) : '')
+                  + (wyn.obceMp ? (' · operacje innych rynków pominięte: ' + wyn.obceMp) : '');
+        return { opis: opisy.join(' · '), log: log };
+    }
+    // Karta panelu otwierana z klikniecia — SYNCHRONICZNIE, zanim cokolwiek poczeka; inaczej przegladarka zablokuje okno.
+    function apOtworzKarte(){
+        if (apPulsSwiezy()) return false;
+        try { return !!window.open('https://' + AP_HOST + '/funds-and-operations-history', '_blank'); } catch (e){ return false; }
+    }
+    let apBieg = false;
+    // „➕ Dodaj" → „⚡ Bezpośrednio" → „Allegro PL — 1069 i 1071".
+    async function apStart(){
+        if (!onProlo) return;
+        if (apBieg){ say('Allegro z panelu: pobieranie już trwa — poczekaj na jego koniec.', '#c47f00'); return; }
+        apBieg = true;
+        const otwarta = apOtworzKarte();
+        const t0 = Date.now();
+        const wynik = [];
+        let blad = '';
+        try {
+            mkLog('start', 'Allegro PL z panelu (druga droga): konta ' + AP_KOLEJ.join(', ') + (otwarta ? (' — otworzyłem kartę ' + AP_HOST) : ''));
+            if (otwarta) say('Otworzyłem kartę ' + AP_HOST + ' — zostaw ją otwartą i zalogowaną. Sprawdzam paczki importu…', '#c47f00');
+            const wczoraj = apDzien(apYmd(new Date()), -1);
+            for (let i = 0; i < AP_KOLEJ.length; i++){
+                const konto = AP_KOLEJ[i];
+                say('Allegro ' + konto + ': sprawdzam ostatnie paczki importu…');
+                const st = await apStanImportu(konto);
+                const plan = apPlan(konto, st, jobsLoad(), wczoraj);
+                mkLog('plan', 'Allegro ' + konto + ': ' + plan.opis + ' · paczki ' + st.paczki.map(function (x){ return x.id + ' (' + x.n + ', do ' + x.max + ')'; }).join(', '));
+                if (!plan.od){ wynik.push('Allegro ' + konto + ': ' + plan.opis); continue; }
+                say('Allegro ' + konto + ': ' + plan.opis.split(' · ')[0] + ' — pytam kartę panelu…');
+                const wyn = await apMost({ konto: AP_KONTA[konto].id, mp: 'allegro-pl', od: plan.odIso, doo: plan.dooIso,
+                                           okno: plan.oknoIso, zwrotyOd: plan.zwrotyIso || '' },
+                                         function (t){ say('Allegro ' + konto + ' (panel): ' + t + '…'); });
+                if (!wyn) throw new Error('żadna karta ' + AP_HOST + ' nie odpowiedziała. Otwórz https://' + AP_HOST + '/ w tej przeglądarce (zalogowaną), '
+                                        + 'zostaw ją otwartą i kliknij jeszcze raz');
+                const z = apZbuduj(konto, wyn, plan);
+                mkLog('wynik', 'Allegro ' + konto + ': ' + z.opis + ' · ' + z.log);
+                wynik.push(z.opis);
+            }
+        } catch (e){
+            blad = String((e && e.message) || e);
+            mkLog('blad', '✖ Allegro z panelu: ' + blad);
+        } finally {
+            apBieg = false;
+            try { render(); } catch (e){}
+            mkLog('koniec', 'Allegro z panelu — ' + mkLogSek(t0));
+            say(wynik.join(' · ') + (blad ? ((wynik.length ? ' · ' : '') + '✖ ' + blad) : ''), blad ? '#c00' : '#0a7a2f');
+        }
+    }
+    // Salda → „Allegro ↔ Export payments" → „⬇ Z panelu Allegro" (prosba uzytkownika 04.12.2026): te same dane co trzy pliki,
+    // ale z panelu — wplaty i zwroty konta za zakres dat ekranu (bez wyjatkow z paczek: kontrola oglada CALY okres). Oddaje
+    // skladnice w ksztalcie alleZbierz z gotowym slownikiem i billingiem w `api`; raport() bierze je zamiast plikow.
+    // Wolane WPROST z klikniecia (pierwsze polecenie przed jakimkolwiek await), wiec karta panelu moze sie jeszcze otworzyc.
+    async function apDlaSald(konto, od, doo, postep){
+        konto = String(konto || '').trim();
+        const K = AP_KONTA[konto];
+        if (!K) throw new Error('wybierz konto 1069 albo 1071');
+        const ymd = /^\d{4}-\d{2}-\d{2}$/;
+        if (!ymd.test(String(od || '')) || !ymd.test(String(doo || '')) || od > doo) throw new Error('ustaw zakres dat „od” – „do”');
+        const otwarta = apOtworzKarte();
+        if (otwarta && postep) postep('otworzyłem kartę ' + AP_HOST + ' — zostaw ją otwartą i zalogowaną');
+        const wyn = await apMost({ konto: K.id, mp: 'allegro-pl', od: apIso(od, false), doo: apIso(doo, true),
+                                   okno: apIso(apDzien(od, -AP_OKNO_DNI), false), zwrotyOd: apIso(od, false), saldo: true }, postep);
+        if (!wyn) throw new Error('żadna karta ' + AP_HOST + ' nie odpowiedziała. Otwórz https://' + AP_HOST + '/ w tej przeglądarce (zalogowaną), '
+                                + 'zostaw ją otwartą i kliknij jeszcze raz');
+        if (String(wyn.konto || '') !== K.id) throw new Error('karta panelu oddała dane innego konta (' + wyn.konto + ') niż ' + K.login + ' ' + K.id);
+        const lista = (wyn.ops || []).slice().sort(function (a, b){ return a.a < b.a ? -1 : (a.a > b.a ? 1 : 0); });
+        const we = apWejscia(konto, lista, wyn);
+        const nW = lista.filter(function (o){ return o.t === 'w'; }).length, nZ = lista.length - nW;
+        try { mkLog('salda', 'Salda · Allegro ' + konto + ' z panelu ' + od + ' – ' + doo + ': wpłat ' + nW + ', zwrotów ' + nZ
+                    + ', zapytań ' + wyn.zapytan + ' (pojedynczo: zamówienia ' + wyn.pojedZam + ', billing ' + wyn.pojedBil + ')'); } catch (e){}
+        return { ops: we.rows, opsNazwa: 'panel Allegro ' + konto + ' · ' + apDmyZYmd(od) + ' – ' + apDmyZYmd(doo) + ' (wpłat ' + nW + ', zwrotów ' + nZ + ')',
+                 mapy: [], mapyNazwy: [], bill: null, billNazwa: '', nieznane: [],
+                 api: { konto: konto, mapa: we.mapa, bill: we.bill, zapytan: wyn.zapytan, od: od, doo: doo,
+                        wiele: (wyn.wiele || []).length,
+                        // Do Excela: operacje (z saldem portfela po kazdej), billing okresu wg miesiaca i typu, faktury.
+                        saldo: wyn.saldo ? { ops: lista, inne: wyn.saldo.inne || [], billing: wyn.saldo.billing || {}, pok: wyn.saldo.pok || [],
+                                             faktury: wyn.saldo.faktury || [], bladFaktur: wyn.saldo.bladFaktur || '' } : null } };
+    }
+    // Ostatni dzien miesiaca 'RRRR-MM' jako 'RRRR-MM-DD'.
+    function apOstatniDzien(ym){
+        const m = String(ym || '').match(/^(\d{4})-(\d{2})$/);
+        return m ? apYmd(new Date(Number(m[1]), Number(m[2]), 0)) : '';
+    }
+    // Salda, „⬇ Pliki do Sage z panelu" (prosba 07.12.2026: „od razu pobierało odpowiednie pliki… dla 1069 i 1071"): dla JEDNEGO konta tylko
+    // to, czego trzeba do plikow do Sage — wyplaty z od – doo i billing PELNYCH miesiecy od miesiaca „od" do miesiaca „do" (faktura Allegro
+    // jest miesieczna, kawalek miesiaca dalby zla kwote). otworz = false przy drugim koncie: karte panelu otwiera tylko pierwsze wywolanie,
+    // jeszcze w kliknieciu (blokada okien). Starsza karta panelu (bez tylkoSage) robi pelne pobranie z saldem za od – doo — wtedy billing
+    // obejmuje tylko od – doo i apSageZestaw sam pominie miesiace, ktorych zakres nie pokrywa w calosci.
+    async function apSageZPanelu(konto, od, doo, postep, otworz){
+        konto = String(konto || '').trim();
+        const K = AP_KONTA[konto];
+        if (!K) throw new Error('nieznane konto Allegro ' + konto);
+        const ymd = /^\d{4}-\d{2}-\d{2}$/;
+        if (!ymd.test(String(od || '')) || !ymd.test(String(doo || '')) || od > doo) throw new Error('ustaw zakres dat „od” – „do”');
+        if (otworz !== false){
+            const otwarta = apOtworzKarte();
+            if (otwarta && postep) postep('otworzyłem kartę ' + AP_HOST + ' — zostaw ją otwartą i zalogowaną');
+        }
+        const bilOd = od.slice(0, 8) + '01', bilDo = apOstatniDzien(doo.slice(0, 7));
+        const wyn = await apMost({ konto: K.id, mp: 'allegro-pl', od: apIso(od, false), doo: apIso(doo, true), okno: apIso(od, false), zwrotyOd: '',
+                                   saldo: true, tylkoSage: true, bilOd: apIso(bilOd, false), bilDo: apIso(bilDo, true) }, postep);
+        if (!wyn) throw new Error('żadna karta ' + AP_HOST + ' nie odpowiedziała. Otwórz https://' + AP_HOST + '/ w tej przeglądarce (zalogowaną), '
+                                + 'zostaw ją otwartą i kliknij jeszcze raz');
+        if (String(wyn.konto || '') !== K.id) throw new Error('karta panelu oddała dane innego konta (' + wyn.konto + ') niż ' + K.login + ' ' + K.id);
+        if (!wyn.saldo) throw new Error('karta panelu Allegro nie oddała wypłat i billingu — odśwież ją (F5) i kliknij jeszcze raz');
+        const pelne = !!wyn.tylkoSage;
+        const s = wyn.saldo;
+        try { mkLog('salda', 'Salda · Allegro ' + konto + ' pliki do Sage z panelu ' + od + ' – ' + doo + ': wypłat '
+                    + (s.inne || []).filter(function (o){ return o.lista === 'outcome'; }).length + ', billing ' + Object.keys(s.billing || {}).join(' ')
+                    + ', faktur ' + (s.faktury || []).length + ', zapytań ' + wyn.zapytan + (pelne ? '' : ' (stara karta panelu — pełne pobranie)')); } catch (e){}
+        return { api: { konto: konto, od: od, doo: doo, bilOd: pelne ? bilOd : od, bilDo: pelne ? bilDo : doo, zapytan: wyn.zapytan, tylkoSage: pelne,
+                        saldo: { ops: [], inne: s.inne || [], billing: s.billing || {}, pok: s.pok || [], faktury: s.faktury || [], bladFaktur: s.bladFaktur || '' } } };
+    }
+    // Ktore dokumenty ida do plikow: faktura tylko za miesiac zamkniety, w calosci objety billingiem i z numerem faktury; wyplata — bez
+    // uwag. Reszta do „pominiete" z powodem. dzis — do testow. Kolejnosc: faktury wg konta i miesiaca, wyplaty wg daty, konta, portfela.
+    function apSageZestaw(lista, dzis){
+        dzis = String(dzis || apYmd(new Date()));
+        const F = [], W = [], pom = [];
+        (lista || []).forEach(function (S){
+            const a = S && S.api;
+            if (!a || !a.saldo) return;
+            const konto = String(a.konto);
+            apSageDokumenty(konto, a.saldo).forEach(function (d){
+                const mies = d.ym.slice(5, 7) + '.' + d.ym.slice(0, 4), ost = apOstatniDzien(d.ym);
+                let pow = '';
+                if (ost >= dzis) pow = 'miesiąc jeszcze trwa — faktura Allegro będzie po jego końcu';
+                else if (d.ym + '-01' < String(a.bilOd || a.od) || ost > String(a.bilDo || a.doo)) pow = 'zakres „od – do” nie obejmuje całego miesiąca';
+                else if (d.uwagi.length) pow = d.uwagi.join('; ');
+                if (pow) pom.push({ konto: konto, co: 'faktura ' + mies, powod: pow, doc: d });
+                else F.push(Object.assign(d, { konto: konto }));
+            });
+            apSageWyplaty(konto, a.saldo).forEach(function (d){
+                if (d.uwagi.length) pom.push({ konto: konto, co: 'wypłata ' + apDmyZYmd(d.dzienWyplaty) + ' ' + f2(d.kwota) + ' zł', powod: d.uwagi.join('; '), doc: d });
+                else W.push(Object.assign(d, { konto: konto }));
+            });
+        });
+        const por = function (x, y){ return x < y ? -1 : (x > y ? 1 : 0); };
+        F.sort(function (x, y){ return por(x.konto, y.konto) || por(x.ym, y.ym); });
+        W.sort(function (x, y){ return por(x.data, y.data) || por(x.konto, y.konto) || por(x.portfel, y.portfel); });
+        return { faktury: F, wyplaty: W, pominiete: pom };
+    }
+
+    // ---------- Salda: Excel z wynikiem kontroli Allegro (prosba uzytkownika 07.12.2026) ----------
+    // „Im wiecej informacji tym lepiej, np. ile jest 6 zl transportowych; z kolorami i odnosnikami; czy dojdziesz do tych samych sald".
+    // Model skoroszytu skladamy TU (dane kontroli, slownik billingu, konta Sage); zapis XLSX robi modul Salda (salXlsxWiele).
+    //
+    // SALDO (zmierzone 07.12.2026 w bazie Sage spolki 1004 i w panelu, pazdziernik i listopad 2026, oba konta — zgodne co do grosza):
+    //   saldo 1069/1071 w Sage na koniec miesiaca M = saldo portfeli Allegro (Allegro Finance + PayU/P24) na koniec M
+    //                                               + oplaty Allegro z billingu za M (wszystkie typy).
+    // Oplaty M wchodza do Sage dopiero w nastepnym miesiacu, z faktury Allegro „0000xxxx/PL/N/PLN/RRRR/MM" (ksieguje Skrzypiec, data
+    // = pierwszy dzien roboczy miesiaca M+1): 1069 H / 6613 S — oplaty (billing bez VAT e-commerce), 1069 H / 13004 S (1071: 13005)
+    // — VAT e-commerce (VEP + VRF + VEC), 1172 S / 2211 H „rc" — 8,1 % od oplat (bez ruchu na 1069). Wyplaty z portfeli (1. i 14.–16.)
+    // ksieguje Stolarek: 1069 H / 1099 S przelew + 6892 S oplata za wyplate („Payu Allegro payment").
+    const AP_BILLING_NAZWY = {
+        VEP: 'Naliczenie VAT e-commerce', VRF: 'Zwrot VAT e-commerce', VEC: 'Korekta VAT e-commerce', SUC: 'Prowizja od sprzedaży',
+        NSP: 'Opłata za kampanię Ads', PAD: 'Pobranie opłat z wpływów', SB1: 'Abonament podstawowy', POK: 'Allegro Ochrona Kupujących',
+        CB2: 'Bonus z Kampanii', VAT: 'Korekta opłat z tytułu VAT', COR: 'Korekta rachunku', DHR: 'Opłata dodatkowa za dostawę DHL',
+        DTR: 'Opłata dodatkowa za dostawę DPD', ILF: 'Opłata utrzymaniowa', HB8: 'Opłata za dostawę DHL', HB1: 'Opłata za dostawę DPD',
+        CPF: 'Opłata za monety', BD3: 'Opłata za oznaczenie Nowość', BD2: 'Opłata za oznaczenie Okazja', DPG: 'Opłata za promowanie na stronie działu',
+        APF: 'Opłata za udostępnienie metody płatności Allegro Pay', BQ1: 'Opłata za udział w kampanii', FEA: 'Opłata za wyróżnienie',
+        BRF: 'Opłata za wystawienie w Strefie okazji', SUM: 'Podsumowanie miesiąca', FSF: 'Prowizja od sprzedaży oferty wyróżnionej',
+        BRG: 'Prowizja od sprzedaży w Kampanii', PSA: 'Rabat AlleObniżka z oznaczeniem', PS1: 'Rabat transakcyjny w programie Allegro Ceny',
+        RET: 'Rozliczenie akcji promocyjnej', LIS: 'Wystawienie przedmiotu', REF: 'Zwrot kosztów', RCP: 'Zwrot opłaty za monety'
+    };   // 33 typy z filtra „typy operacji" strony „Rozliczenia z Allegro" (07.12.2026); inne kody pokazujemy kodem
+    const AP_BILLING_VAT = { VEP: 1, VRF: 1, VEC: 1 };     // VAT e-commerce → 13004 / 13005
+    const AP_BILLING_POMIN = { SUM: 1 };                    // „Podsumowanie miesiąca" — nie doliczamy (nie widziane z kwotą)
+    const AP_SAGE = { oplaty: '6613', rcS: '1172', rcH: '2211', rc: 0.081, vat: { '1069': '13004', '1071': '13005' } };
+    const AP_PORTFELE = { af: 'Allegro Finance', af_payu: 'PayU — Allegro Finance', af_p24: 'Przelewy24 — Allegro Finance',
+                          payu: 'PayU', p24: 'Przelewy24' };
+    const AP_LISTY = { income: 'wpłaty', refund: 'zwroty', outcome: 'wypłaty', deduction: 'należności (opłaty Allegro)', blockades: 'zabezpieczone' };
+
+    // Pierwszy dzien roboczy miesiaca po RRRR-MM (sobota/niedziela przesuwaja; swiat nie — tak bylo 1.09, 1.10 i 2.11.2026).
+    function apDzienRoboczyPo(ym){
+        const m = String(ym || '').match(/^(\d{4})-(\d{2})$/);
+        if (!m) return '';
+        const d = new Date(Number(m[1]), Number(m[2]), 1);
+        while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+        return apYmd(d);
+    }
+    // Saldo portfeli z operacji okresu: otwarcie = saldo po pierwszej operacji − jej kwota, zamkniecie = saldo po ostatniej;
+    // ciaglosc = kazda kolejna operacja (po numerze wpisu portfela) daje saldo poprzednie + kwota.
+    function apSaldoPortfeli(ops){
+        const po = {};
+        (ops || []).forEach(function (o){
+            if (o.saldo === '' || o.saldo == null || !o.op) return;
+            (po[o.op] = po[o.op] || []).push(o);
+        });
+        const out = [];
+        Object.keys(po).sort().forEach(function (k){
+            const L = po[k].slice().sort(function (a, b){ return (a.wl - b.wl) || (a.a < b.a ? -1 : (a.a > b.a ? 1 : 0)); });
+            let przerw = 0;
+            for (let i = 1; i < L.length; i++)
+                if (Math.abs(r2(Number(L[i - 1].saldo) + Number(L[i].kw)) - Number(L[i].saldo)) > 0.005) przerw++;
+            const sumy = {};
+            L.forEach(function (o){ sumy[o.lista] = r2((sumy[o.lista] || 0) + Number(o.kw)); });
+            out.push({ portfel: k, nazwa: AP_PORTFELE[k] || k, n: L.length,
+                       otwarcie: r2(Number(L[0].saldo) - Number(L[0].kw)), zamkniecie: r2(Number(L[L.length - 1].saldo)),
+                       sumy: sumy, przerw: przerw, cur: '' });
+        });
+        return out;
+    }
+    // Billing okresu: miesiac → { vat, oplaty, pominiete, typy:[{kod,nazwa,n,kw}] }.
+    function apBillingMiesiace(bil){
+        const out = {};
+        Object.keys(bil || {}).sort().forEach(function (m){
+            const t = bil[m] || {};
+            const o = { vat: 0, oplaty: 0, pominiete: 0, typy: [] };
+            Object.keys(t).sort().forEach(function (kod){
+                const e = t[kod];
+                o.typy.push({ kod: kod, nazwa: AP_BILLING_NAZWY[kod] || kod, n: e.n, kw: r2(e.kw),
+                              grupa: AP_BILLING_POMIN[kod] ? 'pominięte' : (AP_BILLING_VAT[kod] ? 'VAT e-commerce' : 'opłaty') });
+                if (AP_BILLING_POMIN[kod]) o.pominiete = r2(o.pominiete + e.kw);
+                else if (AP_BILLING_VAT[kod]) o.vat = r2(o.vat + e.kw);
+                else o.oplaty = r2(o.oplaty + e.kw);
+            });
+            out[m] = o;
+        });
+        return out;
+    }
+
+    // Dokumenty faktur Allegro do Sage — jeden na kazdy miesiac billingu okresu. Kwoty w PLN (CHF dolicza modul Salda kursem
+    // Monatsmittelkurs BAZG z miesiaca DATY dokumentu: 1.09, 1.10 i 2.11.2026 w Sage = BAZG 09, 10 i 11 co do 4. miejsca, sprawdzone 07.12.2026).
+    function apSageDokumenty(konto, sal){
+        const out = [];
+        if (!sal) return out;
+        const bilM = apBillingMiesiace(sal.billing);
+        Object.keys(bilM).forEach(function (m){
+            if (!/^\d{4}-\d{2}$/.test(m)) return;
+            const b = bilM[m];
+            const suf = '/' + m.slice(0, 4) + '/' + m.slice(5, 7);
+            const nrF = (sal.faktury || []).filter(function (f){ return f.slice(-suf.length) === suf; })[0] || '';
+            const opl = r2(-b.oplaty), vat = r2(-b.vat), rc = r2(opl * AP_SAGE.rc);
+            const vk = AP_SAGE.vat[konto] || '';
+            const mies = m.slice(5, 7) + '.' + m.slice(0, 4);
+            // „Skad to sie bierze" — skladniki z billingu wprost, zeby z Excela dalo sie odtworzyc kazda kwote.
+            const skl = function (grupa){
+                return b.typy.filter(function (t){ return t.grupa === grupa && Math.abs(t.kw) >= 0.005; })
+                    .map(function (t){ return t.kod + ' ' + t.nazwa + ' ' + f2(t.kw); }).join(' + ');
+            };
+            const skOpl = 'suma billingu za ' + mies + ' bez VAT e-commerce: ' + (skl('opłaty') || '—') + ' = ' + f2(b.oplaty) + ' → ' + f2(opl) + ' zł';
+            const skVat = 'VAT e-commerce z billingu za ' + mies + ': ' + (skl('VAT e-commerce') || '—') + ' = ' + f2(b.vat) + ' → ' + f2(vat) + ' zł';
+            const skRc = 'VAT odwrotnie obciążony (rc): 8,1 % × opłaty ' + f2(opl) + ' = ' + f2(rc) + ' zł';
+            const L = [];
+            const dodaj = function (kto, sh, pln, tx2, co, skad){ if (Math.abs(pln) >= 0.005) L.push({ kto: kto, sh: sh, pln: pln, tx2: tx2, co: co, skad: skad }); };
+            dodaj(konto, 'H', opl, nrF, 'opłaty Allegro', skOpl + ' — schodzi z konta ' + konto + ' (Allegro pobrało je z pieniędzy ze sprzedaży)');
+            dodaj(AP_SAGE.oplaty, 'S', opl, nrF, 'opłaty Allegro', skOpl + ' — koszt na ' + AP_SAGE.oplaty);
+            dodaj(konto, 'H', vat, nrF, 'VAT e-commerce (VEP + VRF + VEC)', skVat + ' — schodzi z konta ' + konto);
+            dodaj(vk, 'S', vat, nrF, 'VAT e-commerce', skVat + ' — na konto VAT ' + vk + ' (Umsatzsteuer Allegro)');
+            dodaj(AP_SAGE.rcS, 'S', rc, nrF + ' rc', 'VAT odwrotnie obciążony 8,1 % od opłat', skRc + ' — po obu stronach (' + AP_SAGE.rcS + ' / ' + AP_SAGE.rcH + '), konta ' + konto + ' nie rusza');
+            dodaj(AP_SAGE.rcH, 'H', rc, nrF + ' rc', 'VAT odwrotnie obciążony 8,1 % od opłat', skRc);
+            out.push({ rodzaj: 'faktura', tx1: 'Allegro', ym: m, data: apDzienRoboczyPo(m), nrF: nrF, oplaty: opl, vat: vat, rc: rc, linie: L, typy: b.typy,
+                       skadData: 'data = pierwszy dzień roboczy po ' + mies + ' (faktura Allegro za ' + mies + ' wchodzi do Sage w następnym miesiącu)',
+                       uwagi: [].concat(nrF ? [] : ['brak numeru faktury za ' + m.slice(5, 7) + '.' + m.slice(0, 4) + ' (miesiąc niezamknięty albo strona „Faktury” nieodczytana)'],
+                                        vk ? [] : ['nie znam konta VAT e-commerce dla ' + konto],
+                                        Math.abs(b.pominiete) >= 0.005 ? ['„Podsumowanie miesiąca” z kwotą ' + f2(b.pominiete) + ' — pominięte, sprawdź ręcznie'] : []) });
+        });
+        return out;
+    }
+
+    // Wyplaty z portfeli Allegro do Sage — tak jak ksieguje je Irena Stolarek (dokument „Payu Allegro payment" na kazda wyplate,
+    // z kazdego portfela osobno). Zmierzone 07.12.2026 na 48 wyplatach VI–XI 2026 (1069 i 1071) wobec bazy spolki 1004:
+    //   konto H = cala wyplata · 1099 S = wyplata − oplata (48/48) · 6892 S = oplata 1 % wyplaty, najmniej 80, najwyzej 350 zl (48/48);
+    //   data = dzien wyplaty w czasie polskim, w sobote / niedziele — poniedzialek (44/48; 1.06.2026 Irena dala 2.06 — dzien wplywu);
+    //   CHF: konto i 6892 kursem BAZG miesiaca daty, 1099 = roznica (tak wyrownuje Sage: 46/48).
+    const AP_SAGE_WYP = { przelew: '1099', oplata: '6892', min: 80, max: 350, proc: 0.01, tekst: 'Payu Allegro payment' };
+    function apDzienRoboczyOd(ymd){
+        const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (!m) return '';
+        const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+        while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+        return apYmd(d);
+    }
+    function apSageWyplaty(konto, sal){
+        const out = [];
+        ((sal && sal.inne) || []).filter(function (o){ return o.lista === 'outcome'; })
+            .sort(function (a, b){ return a.a < b.a ? -1 : (a.a > b.a ? 1 : 0); })
+            .forEach(function (o){
+                const kw = r2(-Number(o.kw));
+                const c = apCzesci(o.a);
+                if (!(kw > 0) || !c) return;
+                const opl = Math.min(AP_SAGE_WYP.max, Math.max(AP_SAGE_WYP.min, r2(kw * AP_SAGE_WYP.proc)));
+                const dzien = c.y + '-' + c.m + '-' + c.d;
+                const dzw = c.d + '.' + c.m + '.' + c.y + ' ' + c.H + ':' + c.M, nz = AP_PORTFELE[o.op] || o.op;
+                const pr = r2(kw * AP_SAGE_WYP.proc);
+                const skOpl = 'opłata za wypłatę: 1 % × ' + f2(kw) + ' = ' + f2(pr) + (pr < AP_SAGE_WYP.min ? (' → najmniej ' + AP_SAGE_WYP.min) : (pr > AP_SAGE_WYP.max ? (' → najwyżej ' + AP_SAGE_WYP.max) : '')) + ' = ' + f2(opl) + ' zł';
+                out.push({ rodzaj: 'wyplata', data: apDzienRoboczyOd(dzien), dzienWyplaty: dzien, portfel: o.op, nazwa: nz,
+                           kwota: kw, oplata: opl, przelew: r2(kw - opl), tx1: AP_SAGE_WYP.tekst,
+                           skadData: 'data = dzień wypłaty w Allegro (czas polski)' + (apDzienRoboczyOd(dzien) !== dzien ? (', a że to weekend — poniedziałek ' + apDmyZYmd(apDzienRoboczyOd(dzien))) : ''),
+                           linie: [{ kto: konto, sh: 'H', pln: kw, tx2: '', co: 'wypłata z portfela ' + nz,
+                                     skad: 'operacja „wypłata” w Allegro ' + dzw + ', portfel ' + nz + ': ' + f2(-kw) + ' zł — cała kwota schodzi z konta ' + konto },
+                                   { kto: AP_SAGE_WYP.przelew, sh: 'S', pln: r2(kw - opl), tx2: '', co: 'przelew na konto', wyrownaj: true,
+                                     skad: 'wypłata − opłata: ' + f2(kw) + ' − ' + f2(opl) + ' = ' + f2(r2(kw - opl)) + ' zł (tyle przychodzi przelewem); w CHF wyrównuje grosze dokumentu' },
+                                   { kto: AP_SAGE_WYP.oplata, sh: 'S', pln: opl, tx2: '', co: 'opłata za wypłatę (1 %, 80–350 zł)', skad: skOpl }],
+                           uwagi: kw <= AP_SAGE_WYP.min ? ['wypłata ' + f2(kw) + ' zł nie większa niż najniższa opłata — sprawdź ręcznie'] : [] });
+            });
+        return out;
+    }
+
+    // CHF dokumentu — JEDNA funkcja dla Excela i dla pliku do Sage: kazda linia PLN × kurs / jednostka do groszy; gdy dokument nie
+    // bilansuje sie w CHF, roznice bierze linia „wyrownaj" (1099 przy wyplatach — tak wyrownuje Sage). k = { kurs, jedn } z BAZG.
+    function apSageChf(doc, k){
+        const L = (doc && doc.linie) || [];
+        const ch = L.map(function (l){ return Math.round(Number((l.pln * k.kurs / k.jedn).toFixed(6)) * 100) / 100; });
+        const bilans = function (){ let b = 0; L.forEach(function (l, i){ b = r2(b + (l.sh === 'S' ? ch[i] : -ch[i])); }); return b; };
+        const b0 = bilans();
+        if (Math.abs(b0) >= 0.005){
+            const i = L.findIndex(function (l){ return l.wyrownaj; });
+            if (i >= 0) ch[i] = r2(ch[i] - (L[i].sh === 'S' ? b0 : -b0));
+        }
+        const b1 = bilans();
+        return { chf: ch, bilans: b1, wyrownano: Math.abs(b0) >= 0.005 && Math.abs(b1) < 0.005 ? r2(b0) : 0 };
+    }
+
+    function alleExcelModel(p, k, ex, S, kursy, opc){
+        opc = opc || {};
+        const konto = String((p && p.konto) || '?');
+        const K = AP_KONTA[konto] || null;
+        const zl = function (v){ const n = Number(v); return isFinite(n) ? { v: r2(n), f: 'pln' } : ''; };
+        const il = function (v){ return { v: Number(v) || 0, f: 'int' }; };
+        const lnkAl = function (nr){ return nr ? { v: String(nr), h: 'https://' + MK_ALLE_HOST + '/orders?query=' + encodeURIComponent(nr) } : ''; };
+        const lnkAuf = function (auf){
+            const t = String(auf || '').trim(), m = t.match(/\d{6,}/);
+            return m ? { v: t, h: 'https://www.prologistics.info/auction.php?number=' + m[0] + '&txnid=3' } : t;
+        };
+        const kolor = function (w, s){ return w.map(function (c){ return (c && typeof c === 'object') ? Object.assign({}, c, { s: c.s || s }) : { v: c, s: s }; }); };
+        const api = S && S.api ? S.api : null;
+        // Z panelu: zakres, o ktory pytano (od – do ekranu), a nie daty pierwszej i ostatniej operacji; z plikow — zakres pliku.
+        const od0 = String((api && api.od) || p.od || ''), do0 = String((api && api.doo) || p.doo || '');
+        const zakres = apDmyZYmd(od0) + (do0 && do0 !== od0 ? (' – ' + apDmyZYmd(do0)) : '');
+        const poFf = Object.create(null);
+        (ex || []).forEach(function (r){ if (r.ff){ const kl = alleFfBaza(r.ff); (poFf[kl] || (poFf[kl] = [])).push(r); } });
+
+        // ---- wynik kontroli per zamowienie: najgorszy status wygrywa ----
+        const RANGA = { ok: 0, info: 1, uw: 2, zle: 3 };
+        const stan = Object.create(null);
+        const daj = function (id, s, opis){
+            if (!id) return;
+            const x = stan[id];
+            if (!x || RANGA[s] > RANGA[x.s]) stan[id] = { s: s, opis: [opis] };
+            else if (x.opis.indexOf(opis) < 0) x.opis.push(opis);
+        };
+        const aufOpis = function (id){
+            const st = (typeof alleAufState !== 'undefined') ? alleAufState[id] : null;
+            if (!st) return '';
+            if (st.stan === 'brak') return 'nie ma auftragu o tym numerze';
+            return (st.kand || []).map(function (c){ return c.num + (c.deleted ? ' DELETED' : ' istnieje'); }).join(', ');
+        };
+        const okZle = {};
+        (k.zleKontoOk || []).forEach(function (x){ okZle[x.id + '|' + x.auf] = x; });
+        (k.brakuje || []).forEach(function (x){
+            const a = aufOpis(x.id);
+            daj(x.id, 'zle', 'brak płatności w prologistics' + (x.tylkoNoty ? ' (są tylko noty)' : '') + (a ? (' — ' + a) : ''));
+        });
+        (k.zlaKwota || []).forEach(function (x){ daj(x.id, 'zle', 'zła kwota: w prologistics ' + f2(x.wExporcie) + ', w Allegro ' + f2(x.wRaporcie) + ' (różnica ' + f2(x.roznica) + ')'); });
+        (k.zleKonto || []).forEach(function (x){
+            if (okZle[x.id + '|' + x.auf]) daj(x.id, 'info', 'konto w eksporcie ' + x.konto + ' nieaktualne — na auftragu właściwe');
+            else daj(x.id, 'zle', 'złe konto sprzedaży: ' + x.konto + ' (powinno ' + x.ocz + ')');
+        });
+        (k.bezTypu || []).forEach(function (x){ daj(x.id, 'uw', 'typ klienta nierozstrzygnięty (billing nic o nim nie wie)'); });
+        (k.znoszaSie || []).forEach(function (x){
+            daj(x.id, x.wyjasnione ? 'info' : 'zle', 'wpłata i zwrot znoszą się' + (x.pelne ? '' : (x.dostawa ? (' (różnica ' + f2(x.roznica) + ' — dostawa 6 zł)') : (' — różnica ' + f2(x.roznica) + ' bez wyjaśnienia'))));
+        });
+        (k.przeks || []).forEach(function (x){ daj(x.id, x.zle ? 'zle' : 'info', x.zle ? 'przeksięgowanie, a zwrot w prologistics inny niż w Allegro' : 'przeksięgowanie (storno i ta sama kwota od nowa)'); });
+        (k.obce || []).forEach(function (x){ daj(x.id, 'uw', 'wiersz zestawienia bez konta sprzedaży (' + (x.deb || '') + '/' + (x.cre || '') + ')'); });
+        const zwrBez = {};
+        (k.brakZwrot || []).forEach(function (x){ zwrBez[x.id] = x; });
+        // „Skasowane" (prosba 07.12.2026: „opcja bez delete, bo one zakłamują — suma się nie zgadza"): pary „wpłata i zwrot znoszą się"
+        // — auftrag Deleted albo bez auftragu, w prologistics nie ma ani wpłaty, ani zwrotu, a w Allegro są obie operacje. Listopad 1069:
+        // 16 par, wpłaty 8 062,99 / zwroty 8 086,99 — po ich odjęciu sumy zgadzają się z Export payments (z przeksięgowaniem 479,00).
+        // opc.bezSkas: arkusze „Wpłaty” i „Zwroty” oraz sumy podsumowania bez nich; same pary zawsze w arkuszu „Skasowane”.
+        const skas = Object.create(null);
+        (k.znoszaSie || []).forEach(function (x){ skas[x.id] = x; });
+        const bezSkas = !!opc.bezSkas;
+        // Data zwrotu bywa 'RRRR-MM-DD…' (pliki) albo juz 'DD.MM.RRRR GG:MM' (panel) — do wyswietlenia i do sortowania.
+        const dataPok = function (s){ s = String(s || ''); return /^\d{4}-\d{2}-\d{2}/.test(s) ? (apDmyZYmd(s.slice(0, 10)) + s.slice(10)) : s; };
+        const odm = function (n, a, b, c){ const d = n % 10, s = n % 100; return n + ' ' + (n === 1 ? a : ((d >= 2 && d <= 4 && (s < 10 || s >= 20)) ? b : c)); };
+        const dataKl = function (s){ s = String(s || ''); const m = s.match(/^(\d{2})\.(\d{2})\.(\d{4})(.*)$/); return m ? (m[3] + '-' + m[2] + '-' + m[1] + m[4]) : s; };
+
+        // ---- liczby do podsumowania ----
+        const metodaPid = (api && api.mapa && api.mapa.dost) || {};
+        const metodaNr = {};
+        (p.odjete || []).forEach(function (x){ if (x && x.nr && x.dostawa && !metodaNr[x.nr]) metodaNr[x.nr] = x.dostawa; });
+        let n6 = 0, nPacz = 0, nInne = 0, sumaAllegro = 0, sumaImp = 0, nB2c = 0, nB2b = 0, nBez = 0, sB2c = 0, sB2b = 0, sBez = 0;
+        let sumaImpWsz = 0;
+        const wplaty = [], wDane = {};
+        (p.wOrd || []).forEach(function (x){
+            const r = x.r || [], uw = String(r[10] || '');
+            sumaImpWsz = r2(sumaImpWsz + Number(x.kwota));
+            wDane[x.nr] = String(r[0] || '');
+            if (bezSkas && skas[x.nr]) return;
+            const odj = uw === 'Odjęto 6', pacz = uw === 'Allegro InPost';
+            if (odj) n6++; else if (pacz) nPacz++; else nInne++;
+            const kAll = r2(Number(x.kwota) + (odj ? 6 : 0));
+            sumaAllegro = r2(sumaAllegro + kAll);
+            sumaImp = r2(sumaImp + Number(x.kwota));
+            const typ = String(r[12] || '');
+            if (typ === 'B2C'){ nB2c++; sB2c = r2(sB2c + Number(x.kwota)); }
+            else if (typ === 'B2B'){ nB2b++; sB2b = r2(sB2b + Number(x.kwota)); }
+            else { nBez++; sBez = r2(sBez + Number(x.kwota)); }
+            const w = (poFf[x.nr] || []).filter(function (e){ return e.sprzedaz; });
+            const st = stan[x.nr] || { s: 'ok', opis: ['zgodne z prologistics'] };
+            wplaty.push(kolor([
+                String(r[0] || ''), lnkAl(r[2]), lnkAl(x.nr), alleLoginZKomorki(r[5]) || (p.kupOrd && p.kupOrd[x.nr]) || '',
+                zl(kAll), zl(alleNum(r[7])), metodaPid[r[2]] || metodaNr[x.nr] || '',
+                odj ? 'odjęto 6 zł' : (pacz ? 'Paczkomat — 6 zł zostaje' : ''), zl(x.kwota),
+                typ, String(r[14] || ''),
+                w.length ? zl(w.reduce(function (a, e){ return a + Number(e.kwota); }, 0)) : '',
+                w.map(function (e){ return e.konto; }).filter(function (v, i, a){ return v && a.indexOf(v) === i; }).join(', '),
+                w.length === 1 ? lnkAuf(w[0].auf) : w.map(function (e){ return e.auf; }).filter(Boolean).join(', '),
+                st.s === 'ok' ? 'OK' : (st.s === 'info' ? 'OK — uwaga' : (st.s === 'uw' ? 'do sprawdzenia' : 'BŁĄD')),
+                st.opis.join('; ')
+            ], st.s));
+        });
+        const zwroty = [];
+        let sumaZwrPok = 0;
+        Object.keys(p.ref || {}).sort(function (a, b){ return dataKl(p.refData[a]) < dataKl(p.refData[b]) ? -1 : 1; }).forEach(function (id){
+            if (bezSkas && skas[id]) return;
+            sumaZwrPok = r2(sumaZwrPok + Math.abs(Number(p.ref[id]) || 0));
+            const w = (poFf[id] || []).filter(function (e){ return e.zwrot; });
+            let s = 'ok', opis = 'jest ślad w prologistics';
+            const zn = (k.znoszaSie || []).filter(function (x){ return x.id === id; })[0];
+            if (zn){ s = zn.wyjasnione ? 'info' : 'zle'; opis = 'wpłata i zwrot znoszą się' + (zn.dostawa ? ' (zwrot wyższy o 6 zł — oddana opłata za dostawę)' : ''); }
+            else if (zwrBez[id]){ s = 'zle'; opis = 'zwrot bez śladu w prologistics'; }
+            const pz = (k.przeks || []).filter(function (x){ return x.id === id; })[0];
+            if (pz && pz.zle){ s = 'zle'; opis = 'zwrot w prologistics inny niż w Allegro (przeksięgowanie)'; }
+            zwroty.push(kolor([
+                dataPok(p.refData[id]), lnkAl(id), zl(p.ref[id]),
+                String(p.typOrd[id] || ''),
+                w.length ? zl(w.reduce(function (a, e){ return a + Number(e.kwota); }, 0)) : '',
+                w.length === 1 ? lnkAuf(w[0].auf) : w.map(function (e){ return e.auf; }).filter(Boolean).join(', '),
+                s === 'ok' ? 'OK' : (s === 'info' ? 'OK — uwaga' : 'BŁĄD'), opis, String(p.refNote[id] || '').replace(/\n+/g, ' | ')
+            ], s));
+        });
+        const doSpr = [];
+        Object.keys(stan).forEach(function (id){
+            const x = stan[id];
+            if (x.s === 'ok' || x.s === 'info') return;
+            const w = poFf[id] || [];
+            doSpr.push(kolor([
+                x.s === 'zle' ? 'BŁĄD' : 'do sprawdzenia', lnkAl(id), ((p.zrodlo && p.zrodlo[id]) || []).join(', '),
+                p.ord[id] != null ? zl(p.ord[id]) : '', p.ref[id] != null ? zl(p.ref[id]) : '',
+                w.map(function (e){ return e.auf; }).filter(Boolean).join(', '), x.opis.join('; ')
+            ], x.s));
+        });
+        Object.keys(zwrBez).forEach(function (id){
+            if (stan[id]) return;
+            doSpr.push(kolor(['BŁĄD', lnkAl(id), ((p.zrodlo && p.zrodlo[id]) || []).join(', '), '', zl(zwrBez[id].kwota), '', 'zwrot bez śladu w prologistics'], 'zle'));
+        });
+        const wolneZbior = {};
+        (k.wolne || []).forEach(function (r){ wolneZbior[(r.ff || '') + '|' + (r.auf || '') + '|' + r.kwota] = 1; });
+        const prolo = (ex || []).map(function (r){
+            const wol = !!wolneZbior[(r.ff || '') + '|' + (r.auf || '') + '|' + r.kwota];
+            return kolor([String(r.data || ''), String(r.ff || ''), lnkAuf(r.auf), String(r.deb || ''), String(r.cre || ''), zl(r.kwota),
+                          r.sprzedaz ? 'sprzedaż' : (r.zwrot ? 'zwrot / korekta' : 'inne'), String(r.paid || ''),
+                          wol ? 'nie ma w Allegro za ten okres' : 'jest w Allegro'], wol ? 'uw' : '');
+        });
+        // ---- skasowane (pary „znoszą się") i uzgodnienie sum z Export payments ----
+        let nSkas = 0, skasW = 0, skasZ = 0;
+        const skasow = [];
+        (k.znoszaSie || []).slice().sort(function (a, b){ return dataKl(wDane[a.id]) < dataKl(wDane[b.id]) ? -1 : 1; }).forEach(function (x){
+            nSkas++;
+            skasW = r2(skasW + Math.abs(Number(x.wplata) || 0));
+            skasZ = r2(skasZ + Math.abs(Number(x.zwrot) || 0));
+            const a = aufOpis(x.id);
+            skasow.push(kolor([lnkAl(x.id), String(x.typ || ''), wDane[x.id] || '', zl(Math.abs(Number(x.wplata) || 0)), dataPok(p.refData && p.refData[x.id]),
+                               zl(Math.abs(Number(x.zwrot) || 0)), zl(x.roznica),
+                               x.pelne ? 'zwrot = wpłata' : (x.dostawa ? 'zwrot wyższy o 6 zł — oddana opłata za dostawę' : ('różnica ' + f2(x.roznica) + ' bez wyjaśnienia')),
+                               a || 'w prologistics brak wpłaty i zwrotu (auftrag skasowany albo go nie ma)'], x.wyjasnione ? 'info' : 'zle'));
+        });
+        let proloS = 0, proloZ = 0, wolS = 0, wolZ = 0;
+        (ex || []).forEach(function (r){
+            const kw = Math.abs(Number(r.kwota) || 0), wol = !!wolneZbior[(r.ff || '') + '|' + (r.auf || '') + '|' + r.kwota];
+            if (r.sprzedaz){ proloS = r2(proloS + kw); if (wol) wolS = r2(wolS + kw); }
+            else if (r.zwrot){ proloZ = r2(proloZ + kw); if (wol) wolZ = r2(wolZ + kw); }
+        });
+        let przeksKw = 0, nPrzeksPar = 0;
+        (k.przeks || []).forEach(function (x){ (x.pary || []).forEach(function (q){ nPrzeksPar++; przeksKw = r2(przeksKw + Math.abs(Number(q.kwota) || 0)); }); });
+        const sumaZwrWsz = r2(Math.abs(Number(p.sumaZwr) || 0));
+        const oczS = r2(sumaImpWsz - skasW + przeksKw + wolS), oczZ = r2(sumaZwrWsz - skasZ + przeksKw + wolZ);
+        const rozS = r2(proloS - oczS), rozZ = r2(proloZ - oczZ);
+
+        // ---- saldo i billing (tylko z panelu) ----
+        const sal = api && api.saldo ? api.saldo : null;
+        const portfele = sal ? apSaldoPortfeli((sal.ops || []).concat(sal.inne || [])) : [];
+        const bilM = sal ? apBillingMiesiace(sal.billing) : {};
+        const fakt = function (ym){
+            const suf = '/' + String(ym).slice(0, 4) + '/' + String(ym).slice(5, 7);
+            return ((sal && sal.faktury) || []).filter(function (f){ return f.slice(-suf.length) === suf; })[0] || '';
+        };
+        let bilRazem = 0;
+        Object.keys(bilM).forEach(function (m){ bilRazem = r2(bilRazem + bilM[m].vat + bilM[m].oplaty); });
+        const otw = r2(portfele.reduce(function (a, x){ return a + x.otwarcie; }, 0));
+        const zam = r2(portfele.reduce(function (a, x){ return a + x.zamkniecie; }, 0));
+        const sumyL = {};
+        portfele.forEach(function (x){ Object.keys(x.sumy).forEach(function (l){ sumyL[l] = r2((sumyL[l] || 0) + x.sumy[l]); }); });
+        const przerw = portfele.reduce(function (a, x){ return a + x.przerw; }, 0);
+        const pelneMiesiace = /^\d{4}-\d{2}-01$/.test(od0) && /^\d{4}-\d{2}-\d{2}$/.test(do0) && apDzien(do0, 1).slice(8, 10) === '01';
+
+        // ---- arkusz: Podsumowanie ----
+        const P = [];
+        const sek = function (t){ P.push([{ v: t, s: 'n' }, { v: '', s: 'n' }, { v: '', s: 'n' }]); };
+        const poz = function (a, b, c, s){ P.push(kolor([a, b, c || ''], s || '')); };
+        P.push([{ v: 'Allegro ' + konto + (K ? (' (' + K.login + ')') : '') + ' — kontrola za ' + zakres + (bezSkas ? ' (bez skasowanych)' : ''), s: 'tyt' }]);
+        P.push(['Źródło operacji', api ? ('panel Allegro (' + (api.zapytan || 0) + ' zapytań)') : 'pliki (operacje, raporty zamówień, billing)']);
+        P.push(['Wygenerowano', new Date().toLocaleString('pl-PL') + ' · HUB ' + MK_VER]);
+        if (nSkas) P.push(kolor(['Skasowane (wpłata i zwrot znoszą się)', il(nSkas), bezSkas
+            ? ('POMINIĘTE w arkuszach „Wpłaty”, „Zwroty” i w sumach niżej — wpłaty ' + f2(skasW) + ', zwroty ' + f2(skasZ) + ' zł; lista w arkuszu „Skasowane”')
+            : ('LICZONE w sumach niżej (wpłaty ' + f2(skasW) + ', zwroty ' + f2(skasZ) + ' zł), choć w prologistics ich nie ma — sumy bez nich: sekcja „Uzgodnienie sum”, lista: arkusz „Skasowane”')], 'info'));
+        P.push([]);
+        sek('Wpłaty Allegro' + (bezSkas && nSkas ? ' (bez skasowanych)' : ''));
+        poz('Wpłat (zamówień)', il(bezSkas ? wplaty.length : p.nWpl), bezSkas ? 'zamówień z wpłatą w okresie, bez skasowanych' : 'operacji „wpłata” w okresie');
+        poz('Suma wpłat w Allegro (z opłatą za dostawę)', zl(sumaAllegro), 'tyle wpłynęło do portfela Allegro');
+        poz('Opłata za dostawę 6 zł — odjęta (reguła 6 zł)', il(n6), 'wpłaty, od których import odejmuje 6 zł');
+        poz('… kwota odjętych 6 zł', zl(6 * n6), n6 + ' × 6,00 zł');
+        poz('Paczkomat — 6 zł zostaje w kwocie', il(nPacz), 'dostawa 6 zł, ale Paczkomat InPost');
+        poz('Bez opłaty 6 zł', il(nInne), 'dostawa 0 zł albo inna');
+        poz('Suma do importu (po regule 6 zł)', zl(sumaImp), 'tyle idzie do prologistics', 'suma');
+        poz('B2C — wpłat / suma', il(nB2c), f2(sB2c) + ' zł · konto VAT 3292');
+        poz('B2B — wpłat / suma', il(nB2b), f2(sB2b) + ' zł · konto VAT 3209 (albo 3204)');
+        if (nBez) poz('Bez typu klienta', il(nBez), f2(sBez) + ' zł — billing nic o nich nie wie', 'uw');
+        P.push([]);
+        sek('Zwroty Allegro' + (bezSkas && nSkas ? ' (bez skasowanych)' : ''));
+        poz('Zwrotów (zamówień)', il(bezSkas ? zwroty.length : Object.keys(p.ref || {}).length), bezSkas ? ('bez ' + nSkas + ' skasowanych') : ((p.nZwr || 0) + ' operacji „zwrot”'));
+        poz('Suma zwrotów', zl(bezSkas ? sumaZwrPok : p.sumaZwr));
+        poz('Zwrot = wpłata + oddane 6 zł za dostawę', il((k.znoszaSie || []).filter(function (x){ return x.dostawa; }).length), 'pary „znoszą się” z różnicą 6 zł');
+        if (sal && sal.pok && sal.pok.length) poz('Allegro Ochrona Kupujących (zwroty przez billing, poza operacjami „zwrot”)', il(sal.pok.length), f2(sal.pok.reduce(function (a, x){ return a + Number(x.kw); }, 0)) + ' zł — w Sage idą z fakturą Allegro na 6613', 'uw');
+        P.push([]);
+        sek('Kontrola z prologistics (Export payments)');
+        const nBl = (k.brakuje || []).length + (k.zlaKwota || []).length + (k.zleKonto || []).length - (k.zleKontoOk || []).length
+                  + (k.brakZwrot || []).length + (k.znoszaZle || 0) + (k.przeksZle || 0);
+        poz('Zamówień w Allegro', il(k.nOrd), 'z wpłatą w okresie');
+        poz('Wierszy w zestawieniu prologistics', il(k.nEx));
+        poz('Pozycji do sprawdzenia razem', il(nBl), nBl ? 'szczegóły w arkuszu „Do sprawdzenia”' : 'wszystko się zgadza', nBl ? 'zle' : 'ok');
+        poz('Brak płatności w prologistics', il((k.brakuje || []).length), '', (k.brakuje || []).length ? 'zle' : '');
+        poz('Zła kwota', il((k.zlaKwota || []).length), '', (k.zlaKwota || []).length ? 'zle' : '');
+        poz('Złe konto sprzedaży', il((k.zleKonto || []).length - (k.zleKontoOk || []).length),
+            (k.zleKontoOk || []).length ? ((k.zleKontoOk || []).length + ' z eksportu poprawione odczytem auftragu') : '', ((k.zleKonto || []).length - (k.zleKontoOk || []).length) ? 'zle' : '');
+        poz('Typ klienta nierozstrzygnięty', il((k.bezTypu || []).length), '', (k.bezTypu || []).length ? 'uw' : '');
+        poz('Zwroty bez śladu w prologistics', il((k.brakZwrot || []).length), '', (k.brakZwrot || []).length ? 'zle' : '');
+        poz('Wpłata i zwrot znoszą się', il((k.znoszaSie || []).length), (k.znoszaZle || 0) ? ((k.znoszaZle || 0) + ' z różnicą bez wyjaśnienia') : 'wszystkie wyjaśnione', (k.znoszaZle || 0) ? 'zle' : 'info');
+        poz('Przeksięgowania (storno i od nowa)', il((k.przeks || []).length), (k.przeksZle || 0) ? ((k.przeksZle || 0) + ' ze zwrotem innym niż w Allegro') : '', (k.przeksZle || 0) ? 'zle' : 'info');
+        poz('W prologistics, a nie w Allegro za ten okres', il((k.wolne || []).length), 'arkusz „Prologistics”', (k.wolne || []).length ? 'uw' : '');
+        P.push([]);
+        // Uzgodnienie sum zawsze na pelnych kwotach Allegro (niezaleznie od opc.bezSkas) — krok po kroku do sumy z Export payments.
+        sek('Uzgodnienie sum z prologistics (Export payments)');
+        poz('Wpłaty: suma do importu w Allegro (ze skasowanymi)', zl(sumaImpWsz), odm((p.wOrd || []).length, 'zamówienie', 'zamówienia', 'zamówień'));
+        poz('− skasowane (wpłata i zwrot znoszą się)', zl(-skasW), odm(nSkas, 'zamówienie', 'zamówienia', 'zamówień') + ' — w prologistics ich nie ma; arkusz „Skasowane”', nSkas ? 'info' : '');
+        poz('= wpłaty Allegro bez skasowanych', zl(r2(sumaImpWsz - skasW)), '', 'suma');
+        if (przeksKw) poz('+ przeksięgowania (w prologistics sprzedaż dwa razy: storno i od nowa)', zl(przeksKw), odm(nPrzeksPar, 'para', 'pary', 'par') + ' storno + sprzedaż', 'info');
+        if (wolS) poz('+ sprzedaż w prologistics, której nie ma w Allegro za ten okres', zl(wolS), 'arkusz „Prologistics”', 'uw');
+        poz('= powinno być w prologistics (sprzedaż)', zl(oczS), '', 'suma');
+        poz('Prologistics: sprzedaż w Export payments', zl(proloS), Math.abs(rozS) < 0.005 ? 'zgadza się co do grosza' : ('RÓŻNICA ' + f2(rozS) + ' zł — sprawdź arkusze „Do sprawdzenia” i „Prologistics”'), Math.abs(rozS) < 0.005 ? 'ok' : 'zle');
+        poz('Zwroty: suma zwrotów w Allegro (ze skasowanymi)', zl(sumaZwrWsz), odm(Object.keys(p.ref || {}).length, 'zamówienie', 'zamówienia', 'zamówień'));
+        poz('− skasowane (wpłata i zwrot znoszą się)', zl(-skasZ), odm(nSkas, 'zamówienie', 'zamówienia', 'zamówień'), nSkas ? 'info' : '');
+        poz('= zwroty Allegro bez skasowanych', zl(r2(sumaZwrWsz - skasZ)), '', 'suma');
+        if (przeksKw) poz('+ storna przeksięgowań (w prologistics jako zwrot / korekta)', zl(przeksKw), odm(nPrzeksPar, 'storno', 'storna', 'storn'), 'info');
+        if (wolZ) poz('+ zwroty w prologistics, których nie ma w Allegro za ten okres', zl(wolZ), 'arkusz „Prologistics”', 'uw');
+        poz('= powinno być w prologistics (zwroty / korekty)', zl(oczZ), '', 'suma');
+        poz('Prologistics: zwroty / korekty w Export payments', zl(proloZ), Math.abs(rozZ) < 0.005 ? 'zgadza się co do grosza' : ('RÓŻNICA ' + f2(rozZ) + ' zł — sprawdź arkusze „Zwroty”, „Do sprawdzenia” i „Prologistics”'), Math.abs(rozZ) < 0.005 ? 'ok' : 'uw');
+        P.push([]);
+        sek('Saldo konta ' + konto + ' (portfele Allegro)');
+        if (!sal && api) poz('Saldo i dokument do Sage', 'brak — karta panelu Allegro miała starszą wersję HUB-a', 'odśwież kartę ' + AP_HOST + ' (F5) i kliknij „⬇ Z panelu Allegro” jeszcze raz — wtedy przyjdą saldo, billing i arkusz „Do Sage”', 'uw');
+        else if (!sal) poz('Saldo i dokument do Sage', 'tylko przy „⬇ Z panelu Allegro”', 'z plików nie da się policzyć sald portfeli', 'uw');
+        else {
+            portfele.forEach(function (x){
+                poz(x.nazwa + ' — otwarcie', zl(x.otwarcie), x.n + ' operacji');
+                poz(x.nazwa + ' — zamknięcie', zl(x.zamkniecie), x.przerw ? ('UWAGA: ' + x.przerw + ' przerw ciągłości salda') : 'ciągłość salda zgodna', x.przerw ? 'zle' : '');
+            });
+            poz('Saldo otwarcia (wszystkie portfele)', zl(otw), '', 'suma');
+            Object.keys(AP_LISTY).forEach(function (l){ if (sumyL[l] != null) poz('+ ' + AP_LISTY[l], zl(sumyL[l])); });
+            poz('Saldo zamknięcia (wszystkie portfele)', zl(zam), przerw ? 'saldo z przerwami — sprawdź arkusz „Saldo i billing”' : 'otwarcie + operacje = zamknięcie', 'suma');
+            poz('Opłaty Allegro z billingu za okres', zl(-bilRazem), 'wejdą do Sage z fakturą w następnym miesiącu (arkusz „Do Sage”)');
+            poz('Saldo, które powinno być w Sage na koniec okresu', zl(r2(zam - bilRazem)),
+                pelneMiesiace ? 'saldo Allegro + opłaty okresu (zasada sprawdzona na X i XI 2026 co do grosza)'
+                              : 'zakres nie jest pełnym miesiącem — porównuj ostrożnie', pelneMiesiace ? 'info' : 'uw');
+            if (sal.bladFaktur) poz('Numery faktur Allegro', 'nie odczytane', sal.bladFaktur, 'uw');
+        }
+
+        // ---- arkusz: Saldo i billing ----
+        const SB = [];
+        if (sal){
+            SB.push([{ v: 'Portfel', s: 'n' }, { v: 'Operacji', s: 'n' }, { v: 'Otwarcie', s: 'n' }, { v: 'wpłaty', s: 'n' }, { v: 'zwroty', s: 'n' },
+                     { v: 'wypłaty', s: 'n' }, { v: 'należności', s: 'n' }, { v: 'zabezpieczone', s: 'n' }, { v: 'Zamknięcie', s: 'n' }, { v: 'Ciągłość', s: 'n' }]);
+            portfele.forEach(function (x){
+                SB.push(kolor([x.nazwa, il(x.n), zl(x.otwarcie), zl(x.sumy.income || 0), zl(x.sumy.refund || 0), zl(x.sumy.outcome || 0),
+                               zl(x.sumy.deduction || 0), zl(x.sumy.blockades || 0), zl(x.zamkniecie), x.przerw ? (x.przerw + ' przerw') : 'OK'], x.przerw ? 'zle' : ''));
+            });
+            SB.push([]);
+            SB.push([{ v: 'Wypłaty na konto (outcome)', s: 'n' }, { v: 'Portfel', s: 'n' }, { v: 'Kwota', s: 'n' }, { v: 'Saldo po', s: 'n' }]);
+            (sal.inne || []).filter(function (o){ return o.lista === 'outcome'; }).forEach(function (o){
+                SB.push([apDmyHm(o.a), AP_PORTFELE[o.op] || o.op, zl(o.kw), zl(o.saldo)]);
+            });
+            Object.keys(bilM).forEach(function (m){
+                const b = bilM[m], nrF = fakt(m);
+                SB.push([]);
+                SB.push([{ v: 'Billing ' + m.slice(5, 7) + '.' + m.slice(0, 4) + (nrF ? (' — faktura ' + nrF) : ''), s: 'n' }, { v: 'Kod', s: 'n' },
+                         { v: 'Wpisów', s: 'n' }, { v: 'Kwota', s: 'n' }, { v: 'Grupa (do Sage)', s: 'n' }]);
+                b.typy.forEach(function (t){ SB.push(kolor([t.nazwa, t.kod, il(t.n), zl(t.kw), t.grupa], t.kod === 'POK' ? 'uw' : '')); });
+                SB.push(kolor(['Razem opłaty (→ ' + AP_SAGE.oplaty + ')', '', '', zl(b.oplaty), ''], 'suma'));
+                SB.push(kolor(['Razem VAT e-commerce (→ ' + (AP_SAGE.vat[konto] || '?') + ')', '', '', zl(b.vat), ''], 'suma'));
+            });
+            if ((sal.pok || []).length){
+                SB.push([]);
+                SB.push([{ v: 'Allegro Ochrona Kupujących', s: 'n' }, { v: 'Zamówienie', s: 'n' }, { v: 'Kwota', s: 'n' }]);
+                sal.pok.forEach(function (x){ SB.push(kolor([apDmyHm(x.data), lnkAl(x.oid), zl(x.kw)], 'uw')); });
+            }
+        }
+
+        // ---- arkusz: Do Sage — dwa pliki (faktura Allegro i wyplaty) i wyjasnienie, co z czego wynika (prosba 07.12.2026) ----
+        const DS = sal ? apSageArkusz(konto, apSageDokumenty(konto, sal), apSageWyplaty(konto, sal), kursy, zakres, null) : [];
+
+        const arkusze = [
+            { nazwa: 'Podsumowanie', szer: [52, 22, 70], wiersze: P },
+            { nazwa: 'Wpłaty', naglowek: ['Data wpłaty', 'Nr płatności (Allegro)', 'Nr zamówienia', 'Kupujący', 'Kwota w Allegro', 'Dostawa',
+                                         'Sposób dostawy', 'Reguła 6 zł', 'Kwota do importu', 'Typ', 'Konto VAT', 'Prologistics: kwota',
+                                         'Prologistics: konto', 'Auftrag', 'Wynik', 'Opis'],
+              szer: [17, 38, 38, 18, 13, 9, 28, 22, 14, 6, 9, 14, 12, 16, 13, 60], wiersze: wplaty, filtr: true },
+            { nazwa: 'Zwroty', naglowek: ['Data zwrotu', 'Nr zamówienia', 'Kwota zwrotu', 'Typ', 'Prologistics: kwota', 'Auftrag', 'Wynik', 'Opis', 'Operacje'],
+              szer: [17, 38, 13, 6, 14, 16, 12, 50, 60], wiersze: zwroty, filtr: true },
+            { nazwa: 'Skasowane', naglowek: ['Nr zamówienia', 'Typ', 'Data wpłaty', 'Wpłata (do importu)', 'Data zwrotu', 'Zwrot', 'Różnica', 'Opis', 'Prologistics'],
+              szer: [38, 6, 17, 14, 17, 12, 10, 44, 60], wiersze: skasow, filtr: true },
+            { nazwa: 'Do sprawdzenia', naglowek: ['Wynik', 'Nr zamówienia', 'Nr operacji Allegro', 'Wpłata', 'Zwrot', 'Auftrag', 'Opis'],
+              szer: [14, 38, 38, 12, 12, 16, 80], wiersze: doSpr, filtr: true },
+            { nazwa: 'Prologistics', naglowek: ['Data', 'Fulfillment', 'Auftrag', 'Debit', 'Credit', 'Kwota', 'Rodzaj', 'Paid', 'Allegro'],
+              szer: [12, 40, 16, 8, 8, 12, 16, 10, 30], wiersze: prolo, filtr: true }
+        ];
+        if (!skasow.length) arkusze.splice(3, 1);   // bez par „znoszą się” arkusza „Skasowane” nie ma
+        if (sal){
+            arkusze.push({ nazwa: 'Saldo i billing', szer: [46, 12, 13, 13, 13, 13, 13, 13, 13, 12], wiersze: SB });
+            arkusze.push({ nazwa: 'Do Sage', szer: [12, 8, 14, 11, 13, 13, 44, 110], wiersze: DS });
+        }
+        return { nazwaPliku: 'Allegro ' + konto + ' kontrola ' + zakres.replace(/ – /g, '-') + (bezSkas && nSkas ? ' bez skasowanych' : '') + '.xlsx', arkusze: arkusze,
+                 // do testow i do paska stanu
+                 liczby: { n6: n6, nPacz: nPacz, nInne: nInne, sumaAllegro: sumaAllegro, sumaImp: sumaImp, otw: otw, zam: zam,
+                           bilRazem: bilRazem, sage: sal ? r2(zam - bilRazem) : null, przerw: przerw, doSpr: doSpr.length,
+                           nSkas: nSkas, skasW: skasW, skasZ: skasZ, proloS: proloS, proloZ: proloZ, oczS: oczS, oczZ: oczZ, rozS: rozS, rozZ: rozZ,
+                           przeksKw: przeksKw, bezSkas: bezSkas } };
+    }
+
+    // Arkusz „Do Sage" jednego konta: zasady 1–6, potem dokumenty faktury (Beata) i wyplat (Irena) linia po linii z CHF i „skad to sie
+    // bierze". Wspolny dla Excela z kontroli (opc = null) i dla Excela „Pliki do Sage z panelu" (opc.samodzielny: bez odwolan do arkuszy
+    // kontroli, z lista pominietych dokumentow tego konta).
+    function apSageArkusz(konto, docsF, docsW, kursy, zakres, opc){
+        opc = opc || {};
+        const DS = [];
+        const zl = function (v){ const n = Number(v); return isFinite(n) ? { v: r2(n), f: 'pln' } : ''; };
+        const kolor = function (w, s){ return w.map(function (c){ return (c && typeof c === 'object') ? Object.assign({}, c, { s: c.s || s }) : { v: c, s: s }; }); };
+        const vk = AP_SAGE.vat[konto] || '?';
+        const kursTxt = function (ym){ const kk = kursy && kursy[ym]; return kk ? (kk.jedn + ' PLN = ' + kk.kurs + ' CHF (BAZG ' + ym.slice(5, 7) + '.' + ym.slice(0, 4) + ')') : ''; };
+        const nag8 = function (){ return ['Data', 'Konto', 'Konto przeciwstawne', 'Strona', 'Kwota PLN', 'Kwota CHF', 'Tekst w Sage', 'Skąd to się bierze'].map(function (h){ return { v: h, s: 'n' }; }); };
+        DS.push([{ v: 'Pliki do Sage — co z czego wynika (konto ' + konto + ', spółka 1004 Beliani (PL) GmbH, ' + zakres + ')', s: 'tyt' }]);
+        [
+            'Jak to działa:',
+            '1. Saldo konta ' + konto + ' w Sage na koniec miesiąca = saldo portfeli Allegro + opłaty Allegro z tego miesiąca. Sprawdzone w bazie Sage na październiku i listopadzie 2026 (1069 i 1071) co do grosza'
+                + (opc.samodzielny ? ' — pełne saldo pokazuje Excel z „🔍 Sprawdź” (Salda → Allegro).' : ' — arkusz „Podsumowanie”, sekcja „Saldo”.'),
+            '2. Opłaty (billing) Allegro pobiera od razu z pieniędzy ze sprzedaży, ale do Sage wchodzą dopiero z fakturą Allegro za miesiąc: dokument z datą pierwszego dnia roboczego następnego miesiąca (dziś księguje go Beata Skrzypiec) — plik „Sage: faktura Allegro”.',
+            '3. Faktura: opłaty (wszystkie typy billingu poza VAT e-commerce) → ' + konto + ' Ma / ' + AP_SAGE.oplaty + ' Winien; VAT e-commerce (VEP + VRF + VEC) → ' + konto + ' Ma / ' + vk
+                + ' Winien; VAT odwrotnie obciążony 8,1 % od opłat → ' + AP_SAGE.rcS + ' Winien / ' + AP_SAGE.rcH + ' Ma (bez ruchu na ' + konto + '). Tekst: „Allegro” + numer faktury ze strony „Faktury” w panelu.',
+            '4. Wypłaty z portfeli (1. i 14. dnia, osobno z każdego portfela; dziś księguje je Irena Stolarek) — plik „Sage: wypłaty”: ' + konto + ' Ma cała wypłata / ' + AP_SAGE_WYP.przelew
+                + ' Winien przelew / ' + AP_SAGE_WYP.oplata + ' Winien opłata = 1 % wypłaty, najmniej 80, najwyżej 350 zł. Data = dzień wypłaty, w weekend poniedziałek. Sprawdzone na 48 wypłatach VI–XI 2026.',
+            '5. CHF = PLN × Monatsmittelkurs BAZG z miesiąca DATY dokumentu (tak liczy Sage: IX–XI 2026 co do 4. miejsca). Przy wypłatach grosze CHF wyrównuje linia ' + AP_SAGE_WYP.przelew + ', jak w Sage.',
+            '6. Format pliku: Sesam (przecinek, CRLF), jeden dokument (Blg) na fakturę albo wypłatę, Kto = GKto, Netto = CHF, FW-Betrag = PLN, tekst w Tx1 / Tx2.'
+        ].forEach(function (t, i){ DS.push([{ v: t, s: i ? 'info' : 'n' }]); });
+        DS.push([]);
+        const rysuj = function (d, gk){
+            const ym = String(d.data).slice(0, 7), kk = kursy && kursy[ym];
+            const ch = kk ? apSageChf(d, kk) : null;
+            const sk = d.uwagi.length ? 'uw' : '';
+            d.linie.forEach(function (l, i){
+                DS.push(kolor([apDmyZYmd(d.data), l.kto, gk(l), l.sh === 'S' ? 'S (Winien)' : 'H (Ma)', zl(l.pln), ch ? zl(ch.chf[i]) : '',
+                               d.tx1 + (l.tx2 ? (' ' + l.tx2) : ''),
+                               l.skad + (i === 0 ? ('; ' + d.skadData) : '') + (ch && l.wyrownaj && ch.wyrownano ? ('; w CHF wyrównane o ' + f2(-ch.wyrownano)) : '')], sk));
+            });
+            d.uwagi.forEach(function (u){ DS.push(kolor(['', '', '', '', '', '', 'UWAGA', u], 'uw')); });
+            if (kk) DS.push([{ v: '' }, '', '', '', '', { v: 'kurs: ' + kursTxt(ym), s: 'info' }]);
+            else DS.push(kolor(['', '', '', '', '', 'kurs BAZG za ' + ym + ' nie pobrany — CHF policzy plik do Sage', '', ''], 'uw'));
+        };
+        DS.push([{ v: 'Plik „Sage: faktura Allegro” (Beata Skrzypiec)', s: 'n' }]);
+        DS.push(nag8());
+        if (!docsF.length) DS.push([opc.samodzielny ? 'w tym pliku nie ma faktury tego konta (powód niżej, w „Pominięte”)' : 'brak billingu w okresie — brak dokumentu faktury']);
+        docsF.forEach(function (d){
+            DS.push([{ v: 'Faktura ' + (d.nrF || '(brak numeru)') + ' za ' + d.ym.slice(5, 7) + '.' + d.ym.slice(0, 4)
+                        + ': opłaty ' + f2(d.oplaty) + ', VAT e-commerce ' + f2(d.vat) + ', rc ' + f2(d.rc) + ' zł — składniki w arkuszu „' + (opc.samodzielny ? 'Billing' : 'Saldo i billing') + '”', s: 'suma' }]);
+            rysuj(d, function (l){
+                if (l.kto === konto) return l.co.indexOf('VAT') === 0 ? vk : AP_SAGE.oplaty;
+                return l.kto === AP_SAGE.rcS ? AP_SAGE.rcH : (l.kto === AP_SAGE.rcH ? AP_SAGE.rcS : konto);
+            });
+            DS.push([]);
+        });
+        DS.push([{ v: 'Plik „Sage: wypłaty” (Irena Stolarek)', s: 'n' }]);
+        DS.push(nag8());
+        if (!docsW.length) DS.push(['w okresie nie było wypłat z portfeli Allegro']);
+        docsW.forEach(function (d){
+            DS.push([{ v: 'Wypłata ' + d.nazwa + ' z ' + apDmyZYmd(d.dzienWyplaty) + ': ' + f2(d.kwota) + ' zł → przelew ' + f2(d.przelew) + ' + opłata ' + f2(d.oplata), s: 'suma' }]);
+            rysuj(d, function (l){ return l.kto === konto ? (AP_SAGE_WYP.przelew + ' / ' + AP_SAGE_WYP.oplata) : konto; });
+            DS.push([]);
+        });
+        DS.push(kolor(['Datę wypłaty plik bierze z dnia wypłaty w Allegro (w weekend poniedziałek). Jeśli przelew wpłynął do banku później — jak 1.06.2026, zaksięgowany 2.06 — popraw datę w pliku przed importem.'], 'uw'));
+        const pom = (opc.pominiete || []);
+        if (opc.samodzielny && pom.length){
+            DS.push([]);
+            DS.push([{ v: 'Pominięte — nie weszły do plików', s: 'n' }, { v: '', s: 'n' }, { v: 'Powód', s: 'n' }]);
+            pom.forEach(function (x){ DS.push(kolor([x.co, '', x.powod], 'uw')); });
+        }
+        return DS;
+    }
+    // Excel do „⬇ Pliki do Sage z panelu": arkusz „Pliki" (co weszło do plików, z jakich danych, co pominięte), „Do Sage <konto>" dla
+    // kazdego konta (apSageArkusz) i „Billing" (typy billingu miesiecy wszystkich kont — z nich skladaja sie kwoty faktury).
+    function apSageExcelModel(lista, kursy, z, pliki){
+        const zl = function (v){ const n = Number(v); return isFinite(n) ? { v: r2(n), f: 'pln' } : ''; };
+        const il = function (v){ return { v: Number(v) || 0, f: 'int' }; };
+        const kolor = function (w, s){ return w.map(function (c){ return (c && typeof c === 'object') ? Object.assign({}, c, { s: c.s || s }) : { v: c, s: s }; }); };
+        const L = (lista || []).filter(function (S){ return S && S.api && S.api.saldo; });
+        const a0 = L.length ? L[0].api : { od: '', doo: '' };
+        const zakres = apDmyZYmd(a0.od) + (a0.doo && a0.doo !== a0.od ? (' – ' + apDmyZYmd(a0.doo)) : '');
+        const konta = L.map(function (S){ return String(S.api.konto); });
+        const P = [];
+        P.push([{ v: 'Allegro → Sage: pliki dla kont ' + konta.join(' i ') + ' (spółka 1004 Beliani (PL) GmbH), ' + zakres, s: 'tyt' }]);
+        P.push([]);
+        P.push([{ v: 'Plik', s: 'n' }, { v: 'Dokumentów', s: 'n' }, { v: 'Kwota PLN', s: 'n' }, { v: 'Co w środku', s: 'n' }]);
+        (pliki || []).forEach(function (f){ P.push([f.nazwa, il(f.n), zl(f.pln), f.opis]); });
+        if (!(pliki || []).length) P.push(kolor(['żaden plik do Sage nie powstał — powody niżej', '', '', ''], 'uw'));
+        P.push([]);
+        P.push([{ v: 'Konto', s: 'n' }, { v: 'Wypłat', s: 'n' }, { v: 'Billing (miesiące)', s: 'n' }, { v: 'Numery faktur ze strony „Faktury”', s: 'n' }, { v: 'Zapytań do panelu', s: 'n' }]);
+        L.forEach(function (S){
+            const a = S.api, s = a.saldo;
+            P.push([a.konto, il((s.inne || []).filter(function (o){ return o.lista === 'outcome'; }).length),
+                    Object.keys(s.billing || {}).sort().join(', ') + ' (billing ' + apDmyZYmd(a.bilOd) + ' – ' + apDmyZYmd(a.bilDo) + ')',
+                    (s.faktury || []).join(', ') + (s.bladFaktur ? (' · strona nieodczytana: ' + s.bladFaktur) : ''), il(a.zapytan)]);
+        });
+        P.push([]);
+        P.push([{ v: 'Pominięte', s: 'n' }, { v: 'Konto', s: 'n' }, { v: 'Powód', s: 'n' }]);
+        if (!(z.pominiete || []).length) P.push(kolor(['nic — wszystko z zakresu weszło do plików', '', ''], 'ok'));
+        (z.pominiete || []).forEach(function (x){ P.push(kolor([x.co, x.konto, x.powod], 'uw')); });
+        P.push([]);
+        P.push(kolor(['Każda linia plików z wyjaśnieniem — arkusze „Do Sage ' + konta.join('”, „Do Sage ') + '”. Kwoty faktur rozbite na typy billingu — arkusz „Billing”.'], 'info'));
+        const arkusze = [{ nazwa: 'Pliki', szer: [62, 12, 40, 70, 12], wiersze: P }];
+        L.forEach(function (S){
+            const k = String(S.api.konto);
+            const z1 = function (d){ return d.konto === k; };
+            arkusze.push({ nazwa: 'Do Sage ' + k, szer: [12, 8, 14, 11, 13, 13, 44, 110],
+                           wiersze: apSageArkusz(k, z.faktury.filter(z1), z.wyplaty.filter(z1), kursy, zakres,
+                                                 { samodzielny: true, pominiete: (z.pominiete || []).filter(function (x){ return x.konto === k; }) }) });
+        });
+        const B = [];
+        L.forEach(function (S){
+            const k = String(S.api.konto), s = S.api.saldo, bilM = apBillingMiesiace(s.billing);
+            Object.keys(bilM).forEach(function (m){
+                const b = bilM[m], suf = '/' + m.slice(0, 4) + '/' + m.slice(5, 7);
+                const nrF = (s.faktury || []).filter(function (f){ return f.slice(-suf.length) === suf; })[0] || '';
+                B.push([{ v: 'Konto ' + k + ' — billing ' + m.slice(5, 7) + '.' + m.slice(0, 4) + (nrF ? (' — faktura ' + nrF) : ''), s: 'n' }, { v: 'Kod', s: 'n' },
+                        { v: 'Wpisów', s: 'n' }, { v: 'Kwota', s: 'n' }, { v: 'Grupa (do Sage)', s: 'n' }]);
+                b.typy.forEach(function (t){ B.push(kolor([t.nazwa, t.kod, il(t.n), zl(t.kw), t.grupa], t.kod === 'POK' ? 'uw' : '')); });
+                B.push(kolor(['Razem opłaty (→ ' + AP_SAGE.oplaty + ')', '', '', zl(b.oplaty), ''], 'suma'));
+                B.push(kolor(['Razem VAT e-commerce (→ ' + (AP_SAGE.vat[k] || '?') + ')', '', '', zl(b.vat), ''], 'suma'));
+                B.push([]);
+            });
+        });
+        if (!B.length) B.push(['brak billingu w zakresie']);
+        arkusze.push({ nazwa: 'Billing', szer: [46, 8, 10, 14, 18], wiersze: B });
+        return { nazwaPliku: 'Allegro ' + konta.join('+') + ' do Sage ' + zakres.replace(/ – /g, '-') + '.xlsx', arkusze: arkusze };
     }
 
     // ================= MANOMANO =================
@@ -74973,9 +76485,11 @@
         + '<li><b>Wpłaty.</b> „➕ Dodaj” → „📎 Dodaj pliki”: wyciąg bankowy zakłada zlecenia — po jednym na wpłatę z marketplace’u. '
         +   'Te same wpłaty da się wziąć z arkusza („➕ Dodaj” → „⬇ Z arkusza”) albo dopisać ręcznie („⋯ Więcej”). '
         +   '„➕ Dodaj” → „⚡ Bezpośrednio” → <b>Kaufland DE, AT, SK, CZ albo PL</b>: raporty z Seller Portalu (musisz być tam zalogowany) — '
-        +   'jedno zlecenie na okres od ostatniego importu na bank tego kraju (DE „Real DE” 55, AT 194, SK 170, CZ 174, PL 193), bez wpłaty z banku.</li>'
+        +   'jedno zlecenie na okres od ostatniego importu na bank tego kraju (DE „Real DE” 55, AT 194, SK 170, CZ 174, PL 193), bez wpłaty z banku. '
+        +   '„⚡ Bezpośrednio” → <b>Allegro PL — 1069 i 1071</b>: wpłaty i zwroty prosto z panelu salescenter.allegro.com (karta panelu ma być otwarta '
+        +   'i zalogowana; HUB sam ją otworzy) — od ostatniej paczki importu do wczoraj, bez trzech plików. Stara droga plikami działa dalej.</li>'
         + '<li><b>Zestawienia.</b> „⬇ Pobierz zestawienia” ściąga rozliczenia z paneli marketplace’ów — musisz być tam zalogowany. '
-        +   'Amazon, Allegro, Limango i OBI CH nie mają pobierania: ich raport wgrywasz plikiem przez „📎 Dodaj pliki” '
+        +   'Amazon, Allegro, Limango i OBI CH nie mają pobierania w tym kroku: ich raport wgrywasz plikiem przez „📎 Dodaj pliki” (Allegro PL także „⚡ Bezpośrednio”) '
         +   '(eBay też — krok 2 tylko rozpoznaje jego wypłatę). '
         +   'OBI DE pobiera się z karty panelu OBI albo wgrywa plikami CSV z panelu (data z nazwy pliku, do zmiany w kolumnie Data; kwot nie kontroluję).</li>'
         + '<li><b>Import.</b> „⬆ Importuj zaznaczone” wgrywa do prologistics paczki importu dla zleceń „gotowe do importu”. '
@@ -75069,6 +76583,9 @@
               +   KFL_KOLEJ.map(function (sf){ const K = KFL_KRAJE[sf];
                     return '<button class="mk-bezp-zr mk-k1-poz" data-zr="kfl-' + sf + '" title="Seller Portal → Reports → Bookings, kanał ' + K.kod + '" style="display:block;width:100%;text-align:left;padding:4px 9px;border:none;border-radius:6px;background:none;cursor:pointer;color:#5b21b6;font-size:12px;font-family:inherit"><b>' + K.nazwa + '</b>'
                          + ' <span style="font-size:10px;color:#6b7280">import na „' + K.bankNazwa + '” (' + K.bank + ')' + (K.cur !== 'EUR' ? (', ' + K.cur) : '') + '</span></button>'; }).join('')
+              // Allegro PL z panelu (04.12.2026) — druga droga obok trzech plikow; oba konta jednym kliknieciem (blok „ALLEGRO PL Z PANELU").
+              +   '<button class="mk-bezp-zr mk-k1-poz" data-zr="alle-pl" title="Wpłaty i zwroty z panelu salescenter.allegro.com (karta panelu otwarta i zalogowana) — od ostatniej paczki importu do wczoraj, bez plików" style="display:block;width:100%;text-align:left;padding:4px 9px;border:none;border-radius:6px;background:none;cursor:pointer;color:#5b21b6;font-size:12px;font-family:inherit"><b>Allegro PL — 1069 i 1071</b>'
+              +     ' <span style="font-size:10px;color:#6b7280">z panelu, bez plików (import na 196 / 185)</span></button>'
               + '</div>'
               + '</div>'
               + '</span>'
@@ -75209,7 +76726,7 @@
     // Portal bol.com — jak Wayfair: bez guzika i bez panelu, karta tylko odpowiada na zapytania z prologistics.
     // Portal Shöpping, panel Altex i Seller Portal Kauflanda — tak samo.
     // Panel Robert Dyas (app.virtualstock.com) — tak samo: karta tylko oddaje faktury i debit notes.
-    if (!onMirakl && !onWayf && !onBolP && !onShpP && !onAlxP && !onKflP && !onVsP){
+    if (!onMirakl && !onWayf && !onBolP && !onShpP && !onAlxP && !onKflP && !onVsP && !onAlleP){
         (document.body || document.documentElement).appendChild(btn);
         (document.body || document.documentElement).appendChild(panel);
     }
@@ -79209,8 +80726,34 @@
     // plikow i osobno zlozenie z nich raportu.
     window.__TM_ALLE_KONTROLA = {
         zbierz: alleZbierz,
+        // Ta sama skladnica, ale z panelu Allegro (blok „ALLEGRO PL Z PANELU", 04.12.2026) — zamiast trzech plikow.
+        zPanelu: apDlaSald,
+        // Excel z wynikiem (model arkuszy; zapis XLSX robi modul Salda) i dokumenty faktur Allegro do Sage (07.12.2026).
+        excel: alleExcelModel,
+        sageDok: function (S){ return (S && S.api && S.api.saldo) ? apSageDokumenty(S.api.konto, S.api.saldo) : []; },
+        // Wyplaty z portfeli (jak ksieguje Irena Stolarek) i CHF dokumentu — ta sama funkcja dla Excela i pliku (07.12.2026).
+        sageWyp: function (S){ return (S && S.api && S.api.saldo) ? apSageWyplaty(S.api.konto, S.api.saldo) : []; },
+        sageChf: apSageChf,
+        // „⬇ Pliki do Sage z panelu" (07.12.2026): oba konta naraz, z panelu tylko wyplaty, billing pelnych miesiecy i numery faktur.
+        sageKonta: function (){ return AP_KOLEJ.slice(); },
+        sageZPanelu: apSageZPanelu,
+        sageZestaw: apSageZestaw,
+        sageExcel: apSageExcelModel,
         raport: function (S, konto){
             if (!S || !S.ops) return { err: 'brak pliku operacji Allegro' };
+            if (S.api){
+                // Z panelu: slownik zamowien i billing sa juz zlozone; konto jest konta, z ktorego pobrano — innego nie udajemy.
+                if (konto && String(konto) !== String(S.api.konto))
+                    return { err: 'operacje z panelu są konta ' + S.api.konto + ', a wybrane jest ' + konto + ' — wybierz ' + S.api.konto
+                                + ' albo pobierz z panelu jeszcze raz' };
+                const pa = mkParseAlle(S.ops, [S.api.mapa], S.api.bill, S.api.konto);
+                if (pa && !pa.err){
+                    pa.uwagi = [];
+                    if (pa.brakMap && pa.brakMap.length) pa.uwagi.push(pa.brakMap.length + ' operacji bez numeru zamówienia (panel go nie podał)');
+                    if (S.api.wiele) pa.uwagi.push(S.api.wiele + ' płatności z kilkoma zamówieniami — sprawdź je ręcznie');
+                }
+                return pa;
+            }
             const mapy = (S.mapy || []).map(function (t){ return mkParseAlleMapa(t); });
             const zle = mapy.filter(function (m){ return m && m.err; });
             const bill = S.bill ? mkParseAlleBilling(S.bill) : null;
@@ -85105,6 +86648,8 @@
                 b.onclick = function (ev){
                     ev.preventDefault();
                     zamknij();
+                    // Allegro: apStart otwiera karte panelu JESZCZE w tym kliknieciu (przed pierwszym await) — inaczej blokada okien.
+                    if (b.getAttribute('data-zr') === 'alle-pl'){ apStart(); return; }
                     const zr = String(b.getAttribute('data-zr') || '').match(/^kfl-([a-z]{2})$/);
                     if (zr && kflKraj(zr[1])) kflStart(kflKraj(zr[1]));
                 };
@@ -96504,10 +98049,15 @@
             fxUstPobierz().then(function (o){
                 // Otwarta tabela kursow albo przelot — nie przerysowujemy pod reka; nowe waluty wejda przy nastepnym otwarciu.
                 if (panel.style.display !== 'block' || running || EXP_FX) return;
-                render();
+                // renderZachowaj, nie render: odswiezenie konczy sie zwykle chwile po pobraniu pliku i kasowalo komunikat
+                // „Gotowe…”, tabelke postepu i liste ticketow (07.12.2026). Komunikat o walutach tylko przy rozjezdzie
+                // albo gdy pasek stanu jest pusty — inaczej zaslanial wynik pobierania albo oznaczania.
+                renderZachowaj();
                 const rozj = expAccounts().filter(function (a){ return fxGuess(a.v, a.txt).rozjazd; }).length;
-                say('Waluty z ustawień importu w prologistics odświeżone (' + Object.keys(o.konta).length + ' kont)'
-                    + (rozj ? ' — rozjazd waluty: ' + rozj + ', wybierz w czerwonej ramce.' : '.'), rozj ? '#c47f00' : '#666');
+                const st = $('#exp-status');
+                if (rozj || !st || !st.textContent)
+                    say('Waluty z ustawień importu w prologistics odświeżone (' + Object.keys(o.konta).length + ' kont)'
+                        + (rozj ? ' — rozjazd waluty: ' + rozj + ', wybierz w czerwonej ramce.' : '.'), rozj ? '#c47f00' : '#666');
             }, function (){ /* bez sieci albo sesji — zostaje poprzedni zapis, ↻ pokaze blad */ });
         }
     };
@@ -96521,7 +98071,65 @@
     function say(t, c){ const e = $('#exp-status'); if (e){ e.textContent = t || ''; e.style.color = c || '#666'; } }
 
     let running = false;
+    // Co trwa, gdy running: 'pobieranie', 'oznaczanie' albo 'cofanie' — pudelko oznaczania i komunikaty mowia wtedy wprost.
+    let EXP_CO = '';
+    // PRZERYSOWANIE W TRAKCIE. Zgloszenie 04.12.2026: „oznacza, ale panel nic nie pokazuje”. Ponowne otwarcie panelu
+    // (guzik 📤, menu „Narzedzia”, po Escape z launchera) robilo render() takze w trakcie pracy: postep szedl dalej do starych,
+    // niewidocznych elementow, a na wierzchu wracal aktywny guzik „Oznacz”, ktorego klikniecie nic nie robilo. Teraz render()
+    // w trakcie tylko odnotowuje prosbe, a panel przerysowuje sie raz, po zakonczeniu (renderZachowaj).
+    let EXP_RENDER_PO = false;
     let uiFirm = '', uiSellerQ = '', uiAccQ = '', uiAccNowe = false;
+
+    // Przerysowanie, ktore nie gubi tego, co panel wlasnie pokazuje: komunikatu, tabelki postepu pobierania i listy
+    // ticketow (sam HTML z odnosnikami, bez podpietych zdarzen — wolno go przeniesc).
+    function renderZachowaj(){
+        const keep = {};
+        ['#exp-status', '#exp-prog', '#exp-tickrap'].forEach(function (s){
+            const e = $(s);
+            if (e) keep[s] = { h: e.innerHTML, st: e.getAttribute('style') };
+        });
+        render();
+        Object.keys(keep).forEach(function (s){
+            const e = $(s);
+            if (!e) return;
+            e.innerHTML = keep[s].h;
+            if (keep[s].st != null) e.setAttribute('style', keep[s].st);
+        });
+    }
+
+    // ZNAK ZYCIA OZNACZANIA — miedzy kartami tej przegladarki. Migawka jest wspolna (GM), wiec druga karta prologistics
+    // musi wiedziec, ze ten plik wlasnie ktos oznacza: nie puszcza drugiego oznaczania i nie bierze trwajacego za przerwane.
+    // Karta odswieza znak co 20 s; znak starszy niz 90 s = karta zamknieta albo przeszla na inna strone.
+    const EXP_KARTA = 'k' + Math.random().toString(36).slice(2, 10);
+    const EXP_TRWA_KEY = 'expp_mark_trwa';
+    const EXP_TRWA_MS = 90000;
+    function trwaLoad(){ try { return JSON.parse(GM_getValue(EXP_TRWA_KEY, 'null')); } catch (e){ return null; } }
+    function trwaSet(o){
+        try { GM_setValue(EXP_TRWA_KEY, JSON.stringify(Object.assign({}, o, { karta: EXP_KARTA, t: Date.now() }))); } catch (e){}
+    }
+    function trwaKoniec(){
+        try { const h = trwaLoad(); if (h && h.karta === EXP_KARTA) GM_setValue(EXP_TRWA_KEY, 'null'); } catch (e){}
+    }
+    function trwaInna(ts){
+        const h = trwaLoad();
+        return (h && h.ts === ts && h.karta !== EXP_KARTA && Date.now() - (Number(h.t) || 0) < EXP_TRWA_MS) ? h : null;
+    }
+    // Zamkniecie, odswiezenie albo przejscie na inna strone prologistics w trakcie oznaczania urywa je w polowie: czesc
+    // wierszy w prologistics jest juz przestawiona, reszta nie. Przegladarka pyta wtedy „Opuscic strone?” (dziala, gdy
+    // w karcie bylo klikniecie — a guzik „Oznacz” nim jest). Pobierania to nie dotyczy: przerwane niczego nie zmienia.
+    window.addEventListener('beforeunload', function (e){
+        if (!running || (EXP_CO !== 'oznaczanie' && EXP_CO !== 'cofanie')) return;
+        const t = 'Export payments: trwa ' + (EXP_CO === 'cofanie' ? 'cofanie oznaczenia' : 'oznaczanie jako wyeksportowane')
+                + '. Zamknięcie karty przerwie je w połowie.';
+        e.preventDefault();
+        e.returnValue = t;
+        return t;
+    });
+    // Strona naprawde odchodzi (ktos potwierdzil „Opusc”) — znak zycia tej karty kasujemy od razu. Inaczej po odswiezeniu
+    // ta sama karta (z nowym EXP_KARTA) przez 90 s widzialaby wlasne urwane oznaczanie jako „trwa w innej karcie”.
+    window.addEventListener('pagehide', function (){
+        if (running && (EXP_CO === 'oznaczanie' || EXP_CO === 'cofanie')) trwaKoniec();
+    });
 
     // Filtrowanie NIE przerysowuje panelu. Wczesniej kazdy znak w polu szukania
     // budowal panel od nowa i ustawial kursor na poczatku swiezego pola — przez co
@@ -96584,6 +98192,14 @@
                                      .reduce(function (n, a){ return n + a.vals.length; }, 0) : (m ? m.ok : 0);
         const oznZ = perKonto ? S.accs.filter(function (a){ return !a.bad; })
                                      .reduce(function (n, a){ return n + a.vals.length; }, 0) : (m ? m.need : 0);
+        // Stan oznaczania (od 07.12.2026): trwa w tej karcie, trwa w innej karcie albo sie urwalo. „Urwalo sie” poznajemy
+        // po m.wToku zapisanym w migawce bez zywego znaku z jakiejkolwiek karty — zostaje po zamknieciu, odswiezeniu albo
+        // przejsciu na inna strone w trakcie, a wtedy w prologistics czesc wierszy jest juz oznaczona.
+        const markuje = running && (EXP_CO === 'oznaczanie' || EXP_CO === 'cofanie');
+        const pobiera = running && EXP_CO === 'pobieranie';
+        const inna = running ? null : trwaInna(S.ts);
+        const przerwane = !running && !inna && !!(m && m.wToku);
+        const zajete = running || !!inna;
 
         let h = '<div style="border:1px solid ' + (zrobione ? '#86efac' : '#99f6e4') + ';border-radius:8px;'
               + 'background:' + (zrobione ? '#f0fdf4' : '#f0fdfa') + ';padding:8px">'
@@ -96598,9 +98214,17 @@
 
         if (zrobione){
             h += '<div style="font-weight:700;color:#0a7a2f">✔ oznaczone ' + oznN + ' z ' + oznZ + '</div>';
+        } else if (markuje){
+            h += '<div style="padding:8px 14px;border-radius:8px;background:#ccfbf1;color:#0f766e;font:bold 12px Arial,sans-serif">⏳ '
+               + (EXP_CO === 'cofanie' ? 'Cofam oznaczenie…' : 'Oznaczam…') + '</div>';
+        } else if (inna){
+            h += '<div style="padding:8px 14px;border-radius:8px;background:#fef3c7;color:#92400e;font:bold 12px Arial,sans-serif">'
+               + '⏳ Oznacza inna karta</div>';
         } else {
-            h += '<button id="exp-mark" style="padding:8px 14px;border:none;border-radius:8px;background:#0f766e;'
-               + 'color:#fff;font:bold 12px Arial,sans-serif;cursor:pointer">✔ Oznacz jako wyeksportowane</button>';
+            h += '<button id="exp-mark"' + (pobiera ? ' disabled title="Trwa pobieranie — oznaczysz po jego końcu"' : '')
+               + ' style="padding:8px 14px;border:none;border-radius:8px;background:#0f766e;'
+               + 'color:#fff;font:bold 12px Arial,sans-serif;cursor:' + (pobiera ? 'not-allowed;opacity:.5' : 'pointer') + '">'
+               + '✔ Oznacz jako wyeksportowane</button>';
         }
         h += '</div>';
 
@@ -96619,7 +98243,8 @@
                     h += '<span style="color:#0a7a2f">✔ ' + esc(a.label) + ile + ' — oznaczone</span>';
                 else
                     h += '<label style="cursor:pointer' + (a.skip ? ';color:#999;text-decoration:line-through' : '') + '">'
-                       + '<input type="checkbox" class="exp-mk" data-i="' + i + '"' + (a.skip ? '' : ' checked') + '> '
+                       + '<input type="checkbox" class="exp-mk" data-i="' + i + '"' + (a.skip ? '' : ' checked')
+                       + (zajete ? ' disabled' : '') + '> '
                        + esc(a.label) + ile + '</label>';
             });
             h += '</div>';
@@ -96642,12 +98267,33 @@
         if (S.profId && S.profId !== profLoad().cur)
             h += '<div style="margin-top:6px;font-size:11px;color:#c47f00">⚠ Powstał na profilu „' + esc(S.profName)
                + '", a teraz masz wybrany inny.</div>';
-        if (!zrobione)
+        if (markuje)
+            h += '<div style="margin-top:6px;padding:5px 7px;border-radius:5px;background:#ccfbf1;font-size:11px;color:#0f766e;font-weight:700">'
+               + '⏳ Nie zamykaj i nie odświeżaj tej karty ani nie przechodź na inną stronę prologistics, dopóki nie skończę.'
+               + ' <span style="font-weight:400">Każde konto to trzy wyszukiwania w export.php (stan przed, oznaczenie,'
+               + ' sprawdzenie), więc przy wielu kontach to kilka minut. Panel możesz w tym czasie zamknąć i otworzyć.</span></div>';
+        if (inna)
+            h += '<div style="margin-top:6px;font-size:11px;color:#92400e">Ten plik oznacza teraz inna karta prologistics'
+               + (inna.n ? ' (konto ' + (inna.i || 1) + ' z ' + inna.n + ')' : '')
+               + ' — wynik zobaczysz tu po jej końcu: zamknij i otwórz panel.</div>';
+        if (przerwane)
+            h += '<div style="margin-top:6px;padding:5px 7px;border-radius:5px;background:#fef3c7;font-size:11px;color:#92400e">⚠ '
+               + (m.dir === 'not_exported' ? 'Cofanie oznaczenia' : 'Oznaczanie') + ' z ' + esc(expWhen(m.ts)) + ' nie dokończyło się'
+               + (m.n ? ' — skończone ' + (m.i || 0) + ' z ' + m.n + ' ' + plural(m.n, 'konta', 'kont', 'kont') : '')
+               + (m.blad ? ' (błąd: ' + esc(m.blad) + ')' : ' (karta zamknięta, odświeżona albo przeszła na inną stronę)') + '. '
+               + (m.dir === 'not_exported'
+                   ? 'Kliknij „cofnij oznaczenie”, żeby dokończyć.'
+                   : 'Konta z ✔ są oznaczone i potwierdzone. Kliknij „Oznacz”, żeby dokończyć resztę — wiersze, które zdążyły'
+                   + ' się zapisać w prologistics, policzę jako „już wcześniej”, nic nie pójdzie drugi raz.')
+               + '</div>';
+        if (!zrobione && !zajete)
             h += '<div style="margin-top:6px;font-size:11px;color:#555">Klikaj dopiero wtedy, gdy plik jest już'
                + ' wciągnięty do programu księgowego — eksport sam z siebie niczego nie zmienia.</div>';
 
-        h += '<div id="exp-markrep" style="margin-top:6px;font-size:11px">' + EXP_MARKREP + '</div>';
-        if (doCofniecia)
+        // Raport z migawki, nie z pamieci karty: zostaje po odswiezeniu i nalezy do TEGO pliku (wczesniej karta potrafila
+        // pokazac raport z innego eksportu, a po odswiezeniu nie pokazywala zadnego).
+        h += '<div id="exp-markrep" style="margin-top:6px;font-size:11px">' + (S.markRep || '') + '</div>';
+        if (doCofniecia && !zajete)
             h += '<div style="margin-top:6px"><button id="exp-unmark" style="padding:2px 7px;border:1px solid #ddd;'
                + 'border-radius:5px;background:#fff;color:#888;font-size:10px;cursor:pointer">cofnij oznaczenie</button>'
                + '<span style="font-size:10px;color:#aaa;margin-left:6px">tylko te wiersze, które ten panel oznaczył</span></div>';
@@ -96675,6 +98321,8 @@
     }
 
     function render(){
+        // W trakcie pobierania albo oznaczania NIE przerysowujemy (opis przy EXP_RENDER_PO) — zrobi to koniec pracy.
+        if (running){ EXP_RENDER_PO = true; return; }
         const d = profLoad(), p = profCur(d);
         const sellers = expSellers(), accounts = expAccounts();
         const firms = {};
@@ -97069,10 +98717,21 @@
     // po drugiej stronie — wolimy wiedziec dokladnie, ktore poszlo i w jakiej
     // kolejnosci, niz zaoszczedzic kilkanascie sekund raz w miesiacu.
     async function expDoMark(undo, b){
-        if (running) return;
+        // Drugie klikniecie w trakcie konczylo sie cicho niczym — teraz mowi, co trwa.
+        if (running){
+            say(EXP_CO === 'pobieranie' ? 'Trwa pobieranie — oznaczysz po jego końcu.'
+                                        : 'Oznaczanie już trwa — postęp jest w ramce wyżej, poczekaj na koniec.', '#c47f00');
+            return;
+        }
         const disk = snapLoad();
         if (!disk || !disk.accs || !disk.accs.length){
             say('Nie ma czego oznaczać — najpierw pobierz plik.', '#c47f00'); return;
+        }
+        // Ten sam plik oznacza wlasnie inna karta — drugie oznaczanie naraz pomieszaloby zapis tego, co wolno cofnac.
+        if (trwaInna(disk.ts)){
+            EXP_SNAP = disk; markRender();
+            say('Ten plik oznacza teraz inna karta prologistics — poczekaj, aż skończy.', '#c47f00');
+            return;
         }
         // Dwie karty prologistics dziela jeden zapis. Jesli panel pokazuje inny
         // przelot niz ten zapisany, nie zgadujemy ktory jest wlasciwy.
@@ -97135,7 +98794,8 @@
                    + total + ' ' + plural(total, 'wiersz', 'wiersze', 'wierszy') + '?\n\n'
                    + 'Z pliku: ' + S.fileName + '\n'
                    + 'Pobranego: ' + czas + '\n'
-                   + 'Kont: ' + plan.length + '\n'
+                   + 'Kont: ' + plan.length + ' — każde to trzy wyszukiwania w export.php, przy wielu kontach kilka minut;'
+                   + ' nie zamykaj i nie odświeżaj karty do końca' + '\n'
                    + 'Profil: ' + S.profName + '\n'
                    + (weak.length ? ('\n' + weak.length + ' ' + plural(weak.length, 'wiersz nie ma', 'wiersze nie mają', 'wierszy nie ma')
                                      + ' numeru płatności — te dopasuję po całej treści wiersza.\n') : '')
@@ -97146,20 +98806,51 @@
                            + 'gdy plik jest już w programie księgowym.'))) return;
 
         running = true;
-        if (b) b.disabled = true;
-        const other = $(undo ? '#exp-mark' : '#exp-unmark'); if (other) other.disabled = true;
+        EXP_CO = undo ? 'cofanie' : 'oznaczanie';
         const run = $('#exp-run'); if (run) run.disabled = true;
-        const rep = $('#exp-markrep');
         const lines = [];
         const t0 = Date.now();
-        const draw = function (extra){
-            // Raport trzymamy tez poza DOM-em, bo markRender() przerysowuje pudelko
-            // po zakonczeniu i inaczej skasowalby wlasnie to, po co ktos przyszedl.
-            EXP_MARKREP = '<div style="font-size:11px;color:#666;margin-bottom:4px">'
-                        + esc(extra || '') + '</div>' + lines.join('');
-            if (rep) rep.innerHTML = EXP_MARKREP;
-        };
         let okAll = 0, alreadyAll = 0, badAll = [];
+        // STAN W MIGAWCE OD PIERWSZEGO KROKU (07.12.2026). Do 5.63.40 wynik oznaczania (marked, flipped, S.mark) trafial
+        // na dysk raz, po OSTATNIM koncie. Kazde konto to trzy wyszukiwania w export.php, wiec przy kilkunastu kontach
+        // to kilka do kilkunastu minut — zamkniecie, odswiezenie albo przejscie na inna strone w tym czasie zostawialo
+        // w prologistics oznaczone wiersze, a panel po powrocie pokazywal plik jak nieoznaczony. Teraz: wToku od startu,
+        // zapis po kazdym koncie i przed kazda paczka (a.wyslane = paczka w drodze; potwierdzona przechodzi do flipped).
+        S.mark = { ts: t0, dir: undo ? 'not_exported' : 'exported', need: total, ok: 0, already: 0,
+                   bad: [], done: false, wToku: true, i: 0, n: plan.length };
+        S.markRep = '';
+        let obcy = false;       // w innej karcie zrobiono w miedzyczasie nowy eksport — jego migawki nie nadpisujemy
+        const zapisz = function (){
+            if (obcy) return false;
+            const d = snapLoad();
+            if (d && d.ts !== S.ts){ obcy = true; return false; }
+            S.mark.ok = okAll; S.mark.already = alreadyAll; S.mark.bad = badAll;
+            return snapSave(S);
+        };
+        const scal = function (a1, a2){
+            const out = (a1 || []).slice();
+            (a2 || []).forEach(function (v){ if (out.indexOf(v) < 0) out.push(v); });
+            return out;
+        };
+        const krok = { i: 1, n: plan.length };
+        let ostFrac = 0;
+        const draw = function (extra, frac){
+            // Raport idzie do migawki (S.markRep), a markRender() rysuje go z niej — takze po odswiezeniu karty.
+            // Element szukamy za kazdym razem od nowa: wczesniej trzymany od klikniecia odrywal sie od ekranu
+            // przy przerysowaniu i postep szedl do niewidocznej ramki.
+            if (frac != null) ostFrac = Math.max(0, Math.min(1, frac));
+            EXP_MARKREP = '<div style="font-size:11px;color:#666;margin-bottom:2px">' + esc(extra || '') + '</div>'
+                        + '<div style="height:5px;background:#e5e7eb;border-radius:99px;overflow:hidden;margin:2px 0 4px">'
+                        + '<div style="width:' + Math.round(ostFrac * 100) + '%;height:100%;background:#0f766e"></div></div>'
+                        + lines.join('');
+            S.markRep = EXP_MARKREP;
+            const rep = $('#exp-markrep');
+            if (rep) rep.innerHTML = EXP_MARKREP;
+            trwaSet({ ts: S.ts, co: EXP_CO, i: krok.i, n: krok.n });
+        };
+        // Znak zycia dla innych kart: co 20 s, takze gdy jedno wyszukiwanie ciagnie sie minute.
+        trwaSet({ ts: S.ts, co: EXP_CO, i: krok.i, n: krok.n });
+        const bicie = setInterval(function (){ trwaSet({ ts: S.ts, co: EXP_CO, i: krok.i, n: krok.n }); }, 20000);
         if (weak.length)
             lines.push('<div style="color:#8a6d00;padding:3px 0">' + weak.length + ' '
                      + plural(weak.length, 'wiersz bez numeru płatności', 'wiersze bez numeru płatności', 'wierszy bez numeru płatności')
@@ -97167,10 +98858,16 @@
                      + esc(weak[0].slice(0, 120)) + '</code></div>');
 
         try {
+            // W try, nie przed nim: wyjatek tutaj nie moze zostawic running = true na stale.
+            zapisz();
+            markRender();       // pudelko w stanie „⏳ Oznaczam…”: bez aktywnego guzika i ptaszkow
             for (let i = 0; i < plan.length; i++){
+              krok.i = i + 1;
+              // try/finally wokol konta: zapis wyniku po kazdym koncie, takze po „continue” z bledem.
+              try {
                 const x = plan[i], a = x.a;
                 const head = '<div style="border-top:1px solid #eee;padding:3px 0"><b>' + esc(a.label) + '</b> ';
-                draw('konto ' + (i + 1) + ' z ' + plan.length + ' — ' + a.label + ': sprawdzam stan przed');
+                draw('konto ' + (i + 1) + ' z ' + plan.length + ' — ' + a.label + ': sprawdzam stan przed', i / plan.length);
 
                 const NEED = expBag(x.vals);
                 let BEFORE;
@@ -97194,6 +98891,10 @@
                     lines.push(head + '<span style="color:#0a7a2f">wszystkie ' + x.vals.length
                              + ' już ' + (undo ? 'nieoznaczone' : 'oznaczone') + ' — nic nie wysyłałem</span></div>');
                     a.marked = !undo;
+                    // Cofanie: wszystkie juz nieoznaczone, wiec nie ma czego cofac (wczesniej zostawaly w flipped i guzik
+                    // „cofnij” wisial bez konca). Oznaczanie: paczka wyslana przez urwane oznaczanie (a.wyslane) jest nasza.
+                    if (undo) a.flipped = [];
+                    else { a.flipped = scal(a.flipped, a.wyslane); a.wyslane = []; }
                     okAll += x.vals.length;
                     draw(''); continue;
                 }
@@ -97205,14 +98906,18 @@
                     const chunk = todo.slice(p, p + size);
                     if (!chunk.length) continue;
                     draw('konto ' + (i + 1) + ' z ' + plan.length + ' — ' + a.label
-                       + ': wysyłam ' + (sent + chunk.length) + ' z ' + todo.length);
+                       + ': wysyłam ' + (sent + chunk.length) + ' z ' + todo.length, (i + 1 / 3) / plan.length);
+                    // Paczka w drodze zapisana PRZED wysylka: gdy karta zniknie w trakcie, nastepne oznaczanie zobaczy
+                    // te wiersze jako „juz oznaczone” i dopisze je do tego, co wolno cofnac.
+                    if (!undo){ a.wyslane = scal(a.wyslane, chunk); zapisz(); }
                     try {
                         expAssertForm(await expPost(expMarkBody(a.body, chunk, undo, S.system), false));
                         sent += chunk.length;
                     } catch (e){ err = (e && e.message) || e; }
                 }
 
-                draw('konto ' + (i + 1) + ' z ' + plan.length + ' — ' + a.label + ': sprawdzam, czy się zapisało');
+                draw('konto ' + (i + 1) + ' z ' + plan.length + ' — ' + a.label + ': sprawdzam, czy się zapisało',
+                     (i + 2 / 3) / plan.length);
                 let AFTER;
                 try {
                     AFTER = expBag(expRows(expAssertForm(await expPost(expWithState(a.body, target), false))));
@@ -97231,8 +98936,13 @@
                 // Przy oznaczaniu dopisujemy do tego, co juz bylo przestawione: po
                 // dooznaczeniu odznaczonego konta wczesniejsze wiersze wracaja jako
                 // „juz oznaczone" i nie wolno im odebrac prawa do cofniecia.
-                if (!undo) a.flipped = (a.flipped || []).concat(good.filter(function (v){
-                    return (a.flipped || []).indexOf(v) < 0; }));
+                if (!undo){
+                    // „Juz wczesniej” z paczki wyslanej przez urwane oznaczanie (a.wyslane) to tez nasze wiersze.
+                    const nasze = x.vals.filter(function (v){
+                        return todo.indexOf(v) < 0 && (a.wyslane || []).indexOf(v) >= 0; });
+                    a.flipped = scal(scal(a.flipped, nasze), good);
+                    a.wyslane = [];
+                }
                 else a.flipped = (a.flipped || []).filter(function (v){ return bad.indexOf(v) >= 0; });
                 a.marked = !undo && !bad.length;
                 okAll += good.length + already;
@@ -97246,13 +98956,16 @@
                     lines.push(head + '<span style="color:#0a7a2f">potwierdzone ' + good.length + '</span> '
                              + '<span style="color:#888">' + (already ? ('· już wcześniej ' + already) : '') + '</span></div>');
                 }
-                draw('');
+                draw('', (i + 1) / plan.length);
+              } finally {
+                S.mark.i = i + 1;
+                zapisz();
+              }
             }
 
-            S.mark = { ts: Date.now(), dir: undo ? 'not_exported' : 'exported',
-                       need: total, ok: okAll, already: alreadyAll,
-                       bad: badAll, done: true };
-            snapSave(S);
+            S.mark.done = true; S.mark.wToku = false; S.mark.koniec = Date.now();
+            draw('koniec — ' + plan.length + ' ' + plural(plan.length, 'konto', 'konta', 'kont'), 1);
+            zapisz();
 
             const el = Math.round((Date.now() - t0) / 1000);
             if (!badAll.length){
@@ -97266,14 +98979,25 @@
                     + '. Szczegóły niżej — te wiersze NIE są ' + (undo ? 'cofnięte' : 'oznaczone')
                     + ', możesz kliknąć jeszcze raz.', '#c00');
             }
+            if (obcy){
+                const st = $('#exp-status');
+                if (st) st.textContent += ' Uwaga: w innej karcie zrobiono w międzyczasie nowy eksport — tego oznaczania'
+                                        + ' nie zapisałem w jego opisie, wynik jest tylko w raporcie niżej.';
+            }
         } catch (e){
+            // Migawka zostaje z wToku = urwane; pudelko powie, ile kont skonczylo sie przed bledem.
+            S.mark.blad = String((e && e.message) || e);
+            zapisz();
             say('Przerwane błędem: ' + ((e && e.message) || e) + '. To, co zdążyło pójść, jest opisane niżej.', '#c00');
         } finally {
             running = false;
-            if (b) b.disabled = false;
-            if (other) other.disabled = false;
-            if (run) run.disabled = false;
-            markRender();
+            EXP_CO = '';
+            clearInterval(bicie);
+            trwaKoniec();
+            const rn = $('#exp-run'); if (rn) rn.disabled = false;
+            // Prosba o przerysowanie z czasu pracy (ponowne otwarcie panelu, zmiana pola) — teraz, raz.
+            if (EXP_RENDER_PO){ EXP_RENDER_PO = false; renderZachowaj(); }
+            else markRender();
         }
     }
 
@@ -97364,7 +99088,11 @@
     }
 
     async function runAll(b){
-        if (running) return;
+        if (running){
+            say(EXP_CO === 'pobieranie' ? 'Pobieranie już trwa — poczekaj na koniec.'
+                                        : 'Trwa oznaczanie — pobierzesz po jego końcu.', '#c47f00');
+            return;
+        }
         const p = profCur(profLoad());
         const accs = (p.accounts || []).slice();
         if (!accs.length){ say('Nie wybrałeś żadnego konta.', '#c47f00'); return; }
@@ -97410,6 +99138,8 @@
 
         if (EXP_FX) EXP_FX.ok = false;   // potwierdzenie jest jednorazowe
         running = true; expAbort = false;
+        EXP_CO = 'pobieranie';
+        markRender();          // guzik „Oznacz” starego pliku wyszarzony na czas pobierania
         b.disabled = true;
         const stop = $('#exp-stop');
         if (stop){ stop.style.display = ''; stop.onclick = function (){ expAbort = true; say('Przerywam — kończę to, co już poszło w sieć…', '#c47f00'); }; }
@@ -97558,6 +99288,10 @@
 
         clearInterval(timer); draw();
         running = false; b.disabled = false;
+        EXP_CO = '';
+        // Prosba o przerysowanie z czasu pobierania — teraz, z zachowana tabelka postepu.
+        if (EXP_RENDER_PO){ EXP_RENDER_PO = false; renderZachowaj(); }
+        else markRender();     // guzik „Oznacz” znow aktywny — takze gdy nic nie przyszlo
         if (stop) stop.style.display = 'none';
 
         const got = files.filter(Boolean);
@@ -99458,7 +101192,7 @@
         // Allegro rozni sie od poprzednich tym, ze „rozliczenie" to nie jeden plik, tylko
         // TRZY: operacje, raporty zamowien i billing — te same, ktore idą do importu.
         { id: 'alle', grupa: 'mp', nazwa: 'Allegro ↔ Export payments',
-          opis: 'operacje Allegro kontra zestawienie z prologistics · te same pliki co do importu · sprawdza też konta sprzedaży B2B/B2C', gotowe: true },
+          opis: 'operacje Allegro kontra zestawienie z prologistics · te same pliki co do importu albo prosto z panelu Allegro · sprawdza też konta sprzedaży B2B/B2C', gotowe: true },
         // Wayfair: po stronie marketplace'u stoi WIELE plikow — po jednym rozliczeniu na
         // przelew — i kazde przykladamy do wlasnego dnia. Tu wychodza potracenia, ktorych
         // import nie niesie: brak noty, nota podwojona, oddane potracenie bez ksiegowania.
@@ -109159,6 +110893,10 @@
         const p = salPanel(), a = p.querySelector('#sal-alleinfo'), e = p.querySelector('#sal-aexpinfo');
         if (a){
             if (!SAL_ALLE) a.textContent = 'Pliki: nie wskazane.';
+            else if (SAL_ALLE.api){
+                a.textContent = 'Z panelu: ' + SAL_ALLE.opsNazwa + ' · numery zamówień i billing też z panelu · zapytań ' + SAL_ALLE.api.zapytan
+                    + ((SAL_ALLE_P && !SAL_ALLE_P.err) ? (' → zamówień ' + SAL_ALLE_P.nOrd + ', zwrotów ' + SAL_ALLE_P.nZwrOrd) : '');
+            }
             else {
                 const cz = [];
                 cz.push(SAL_ALLE.ops ? ('operacje: ' + SAL_ALLE.opsNazwa) : 'operacje: BRAK');
@@ -109216,8 +110954,27 @@
             + '— te same co do importu: operacje, raporty zamówień (mogą być w ZIP-ie) i billing</span></div>'
             + '<label style="font-size:11px;display:block">wrzuć wszystkie naraz '
             + '<input type="file" id="sal-falle" multiple style="font-size:11px"></label>'
+            // Druga droga (04.12.2026): te same dane prosto z panelu Allegro — bez trzech plikow.
+            + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">'
+            + '<span style="font-size:11px;color:#555">albo</span>'
+            + '<button id="sal-alpanel" style="padding:4px 12px;border:1px solid #750000;background:#fff;color:#750000;border-radius:6px;cursor:pointer;font-size:11px;font-weight:700" '
+            + 'title="Wpłaty i zwroty wybranego konta za zakres „od – do” prosto z panelu salescenter.allegro.com — numery zamówień i typ klienta też z panelu. Karta panelu ma być otwarta i zalogowana; jeśli jej nie ma, HUB ją otworzy.">⬇ Z panelu Allegro</button>'
+            + '<span style="font-size:10px;color:#888">wybrane konto, zakres „od – do”, bez plików</span>'
+            + '</div>'
             + '<div id="sal-alleinfo" style="font-size:11px;color:#888;margin-top:4px">Pliki: nie wskazane.</div>'
             + '</div>'
+
+            // 07.12.2026: pliki do Sage od razu, oba konta, bez sprawdzania — z panelu tylko wyplaty, billing i numery faktur.
+            + '<div style="border:1px solid #eee;border-radius:8px;padding:8px;margin-bottom:8px">'
+            + '<div style="font-weight:700;margin-bottom:4px">Pliki do Sage <span style="font-weight:400;color:#888;font-size:11px">'
+            + '— od razu, bez „Sprawdź”, bez Export payments i bez wyboru konta</span></div>'
+            + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+            + '<button id="sal-alsageoba" style="padding:5px 14px;border:none;border-radius:6px;background:#750000;color:#fff;font-weight:700;cursor:pointer;font-size:11px" '
+            + 'title="Dla kont 1069 i 1071 po kolei pyta kartę salescenter.allegro.com tylko o wypłaty z zakresu „od – do”, billing pełnych miesięcy i numery faktur (kilka–kilkanaście zapytań na konto) i od razu zapisuje: plik faktury Allegro (jak Beata Skrzypiec), plik wypłat (jak Irena Stolarek) — oba konta w jednym pliku, osobne dokumenty — i Excel z wyjaśnieniem, co z czego wynika. Faktura tylko za miesiąc zamknięty, objęty w całości i z numerem faktury.">⬇ Pliki do Sage z panelu: 1069 i 1071</button>'
+            + '<button id="sal-alpoprz" style="padding:4px 10px;border:1px solid #ddd;background:#fff;border-radius:6px;cursor:pointer;font-size:11px" '
+            + 'title="Ustawia „od – do” na cały poprzedni miesiąc">📅 poprzedni miesiąc</button>'
+            + '<span style="font-size:10px;color:#888">zakres „od – do”: faktura za każdy pełny, zamknięty miesiąc + wszystkie wypłaty</span>'
+            + '</div></div>'
 
             + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
             + '<button id="sal-alporownaj" style="padding:6px 16px;border:none;border-radius:6px;background:#750000;color:#fff;font-weight:700;cursor:pointer">🔍 Sprawdź</button>'
@@ -109226,6 +110983,15 @@
             + '<button id="sal-alkonta" style="padding:5px 12px;border:1px solid #ddd;background:#fff;border-radius:6px;cursor:pointer;font-size:11px;display:none" '
             + 'title="Numer konta w Export payments bywa nieaktualny. Ten guzik wchodzi na auftragi z listy złych kont i z nierozstrzygniętym typem klienta i czyta konto sprzedaży wprost z wiersza płatności. Po pięć auftragów naraz.">🔎 Sprawdź konta w auftragach</button>'
             + '<button id="sal-alkopiuj" style="padding:5px 12px;border:1px solid #ddd;background:#fff;border-radius:6px;cursor:pointer;font-size:11px;display:none">📋 Kopiuj wynik</button>'
+            // 07.12.2026: Excel z wynikiem (kolory, odnosniki, 6 zl, saldo) i plik do Sage z faktury Allegro (tylko z panelu).
+            + '<button id="sal-alexcel" style="padding:5px 12px;border:1px solid #0a7a2f;background:#fff;color:#0a7a2f;border-radius:6px;cursor:pointer;font-size:11px;font-weight:700;display:none" '
+            + 'title="Skoroszyt z wynikiem: podsumowanie (wpłaty, 6 zł za dostawę, Paczkomat, zwroty, B2B/B2C, kontrola, uzgodnienie sum z prologistics), wpłaty i zwroty wiersz po wierszu z kolorem wyniku i odnośnikami do Allegro i auftragów, skasowane, do sprawdzenia, prologistics; z panelu także saldo portfeli, billing i dokument do Sage">📊 Excel z wynikiem</button>'
+            + '<label id="sal-albezskas-l" style="font-size:11px;display:none;cursor:pointer" title="Pary „wpłata i zwrot znoszą się” (auftrag skasowany albo go nie ma — w prologistics nie ma ani wpłaty, ani zwrotu) nie wchodzą do arkuszy „Wpłaty” i „Zwroty” ani do sum podsumowania; zostają w arkuszu „Skasowane”. Uzgodnienie sum z prologistics jest w Excelu zawsze.">'
+            + '<input type="checkbox" id="sal-albezskas"' + (u.alBezSkas ? ' checked' : '') + ' style="vertical-align:middle"> bez skasowanych</label>'
+            + '<button id="sal-alsage" style="padding:5px 12px;border:1px solid #750000;background:#fff;color:#750000;border-radius:6px;cursor:pointer;font-size:11px;font-weight:700;display:none" '
+            + 'title="Plik Sesam do wczytania do Sage — jak księguje Beata Skrzypiec: dokument faktury Allegro za każdy miesiąc okresu — opłaty na 6613, VAT e-commerce na 13004/13005, rc 8,1 % (1172/2211); data = pierwszy dzień roboczy następnego miesiąca, CHF kursem BAZG tego miesiąca. Tylko z danych z panelu i tylko za miesiące, za które Allegro wystawiło już fakturę. Co z czego wynika — arkusz „Do Sage” w Excelu.">⬇ Sage: faktura Allegro (Beata)</button>'
+            + '<button id="sal-alsagew" style="padding:5px 12px;border:1px solid #750000;background:#fff;color:#750000;border-radius:6px;cursor:pointer;font-size:11px;font-weight:700;display:none" '
+            + 'title="Plik Sesam do wczytania do Sage — jak księguje Irena Stolarek: dokument „Payu Allegro payment” na każdą wypłatę z portfela Allegro w okresie — konto Ma cała wypłata, 1099 Winien przelew, 6892 Winien opłata 1 % (80–350 zł); data = dzień wypłaty, w weekend poniedziałek; CHF kursem BAZG miesiąca daty. Co z czego wynika — arkusz „Do Sage” w Excelu.">⬇ Sage: wypłaty (Irena)</button>'
             + '</div>'
             + '<div id="sal-status" style="font-size:11px;color:#666;margin-bottom:6px"></div>'
             + '<div id="sal-alwynik"></div>';
@@ -109234,6 +111000,12 @@
         p.querySelector('#sal-back').onclick = function (){ salWstecz(); };
         p.querySelector('#sal-apobierz').onclick = function (){ salPobierzAmzExp(this); };
         p.querySelector('#sal-falle').onchange = function (){ salWczytajAlle(this.files); };
+        p.querySelector('#sal-alpanel').onclick = function (){ salAllePanel(this); };
+        p.querySelector('#sal-alexcel').onclick = function (){ salAlleExcel(this); };
+        p.querySelector('#sal-alsage').onclick = function (){ salAlleSage(this, 'faktura'); };
+        p.querySelector('#sal-alsagew').onclick = function (){ salAlleSage(this, 'wyplaty'); };
+        p.querySelector('#sal-alsageoba').onclick = function (){ salAlleSageOba(this); };
+        p.querySelector('#sal-albezskas').onchange = function (){ const o = salUst(); o.alBezSkas = !!this.checked; salZapisz(o); };
         p.querySelector('#sal-alporownaj').onclick = function (){ salPorownajAlle(this); };
         p.querySelector('#sal-alauf').onclick = function (){ salAlleAuftragi(this); };
         p.querySelector('#sal-alkonta').onclick = function (){ salAlleKonta(this); };
@@ -109250,6 +111022,13 @@
         };
         p.querySelector('#sal-od').onchange = zapiszUst;
         p.querySelector('#sal-do').onchange = zapiszUst;
+        p.querySelector('#sal-alpoprz').onclick = function (){
+            const d = new Date(), z2 = function (n){ return (n < 10 ? '0' : '') + n; };
+            const a = new Date(d.getFullYear(), d.getMonth() - 1, 1), e = new Date(d.getFullYear(), d.getMonth(), 0);
+            p.querySelector('#sal-od').value = a.getFullYear() + '-' + z2(a.getMonth() + 1) + '-01';
+            p.querySelector('#sal-do').value = e.getFullYear() + '-' + z2(e.getMonth() + 1) + '-' + z2(e.getDate());
+            zapiszUst();
+        };
         salAlleInfo();
     }
     // Skladamy „rozliczenie" po kazdej zmianie wsadu ORAZ po zmianie konta — konto wchodzi
@@ -109289,6 +111068,300 @@
             SAL_ALLE = null; SAL_ALLE_P = null; salAlleInfo();
             salKoniec('plik', 'Nie mogę odczytać plików: ' + ((e && e.message) || e), '#c00');
         }
+    }
+    // „⬇ Z panelu Allegro" (04.12.2026): skladnica jak z plikow, ale z panelu salescenter — przez most modulu marketplace'ow
+    // (karta panelu pyta u siebie). most.zPanelu wolamy PRZED jakimkolwiek await: tylko tak karta panelu moze sie jeszcze otworzyc
+    // w tym samym kliknieciu (blokada okien).
+    async function salAllePanel(b){
+        const most = salAlleMost();
+        if (!most || typeof most.zPanelu !== 'function'){
+            salSay('Ta wersja modułu „Księgowanie Marketplace\'s” nie umie czytać panelu Allegro (albo moduł jest wyłączony).', '#c00'); return;
+        }
+        const p = salPanel();
+        const od = String(p.querySelector('#sal-od').value || ''), doo = String(p.querySelector('#sal-do').value || '');
+        const konto = String(p.querySelector('#sal-akonto').value || '').trim();
+        if (b) b.disabled = true;
+        salPraca('plik', 'panel Allegro ' + konto + ' — pytam kartę salescenter…');
+        try {
+            const S = await most.zPanelu(konto, od, doo, function (t){ salPraca('plik', 'panel Allegro ' + konto + ': ' + t); });
+            SAL_ALLE = S;
+            // Karta panelu ze starsza wersja HUB-a nie zna zad.saldo — wplaty i zwroty sa, ale bez salda, billingu i plikow do Sage
+            // (tak wyszedl Excel 1069 za XI z 07.12.2026: karta salescenter nieodswiezona po wklejeniu 5.63.40).
+            if (S.api && !S.api.saldo)
+                salKoniec('plik', 'z panelu: ' + S.opsNazwa + ' — ale BEZ salda, billingu i plików do Sage: karta ' + 'salescenter.allegro.com'
+                          + ' ma starszą wersję HUB-a. Odśwież ją (F5) i kliknij „⬇ Z panelu Allegro” jeszcze raz.', '#c47f00');
+            else salKoniec('plik', 'z panelu: ' + S.opsNazwa + '.');
+            salZlozAlle();
+        } catch (e){
+            SAL_ALLE = null; SAL_ALLE_P = null; salAlleInfo();
+            salKoniec('plik', 'Panel Allegro: ' + ((e && e.message) || e), '#c00');
+        } finally { if (b) b.disabled = false; }
+    }
+    // ---------- Allegro: Excel z wynikiem i plik do Sage (prosba uzytkownika 07.12.2026) ----------
+    // Model arkuszy i dokumenty faktur sklada modul marketplace'ow (most.excel / most.sageDok) — tu tylko zapis i kurs.
+    // Kurs PLN→CHF: Monatsmittelkurs BAZG z miesiaca DATY dokumentu. Tak liczy Sage: dokumenty Allegro z 1.09, 1.10 i 2.11.2026
+    // maja kurs BAZG PLN za 09 (21,9206), 10 (21,9650) i 11 (21,5775 za 100) — sprawdzone w bazie spolki 1004 07.12.2026.
+    const SAL_AL_KURS = {};      // 'RRRR-MM' -> { jedn, kurs }
+    function salBazgWaluta(mies, wal){
+        const m = String(mies || '').match(/^(\d{4})-(\d{2})$/);
+        if (!m) return Promise.reject(new Error('zły miesiąc „' + mies + '”'));
+        return new Promise(function (ok, zle){
+            if (typeof GM_xmlhttpRequest === 'undefined'){ zle(new Error('brak GM_xmlhttpRequest')); return; }
+            GM_xmlhttpRequest({ method: 'GET', url: SAL_CN_BAZG + '?j=' + m[1] + '&m=' + m[2], timeout: 30000,
+                onload: function (r){
+                    try {
+                        const doc = new DOMParser().parseFromString(r.responseText || '', 'text/xml');
+                        const T = function (el, n){ return el.getElementsByTagNameNS('*', n); };
+                        const mon = ((T(doc, 'monat')[0] || {}).textContent || '').trim();
+                        if (mon !== mies) throw new Error('BAZG oddał kursy za ' + (mon || '?') + ', a pytałem o ' + mies);
+                        let w = null;
+                        Array.prototype.forEach.call(T(doc, 'devise'), function (d){
+                            const t = ((T(d, 'waehrung')[0] || {}).textContent || '').trim();
+                            const k = Number(((T(d, 'kurs')[0] || {}).textContent || '').trim());
+                            const mm = t.match(/^(\d+)\s+([A-Z]{3})$/i);
+                            if (mm && mm[2].toUpperCase() === wal && k > 0) w = { jedn: Number(mm[1]), kurs: k };
+                        });
+                        if (!w) throw new Error('w odpowiedzi BAZG nie ma kursu ' + wal + ' za ' + mies);
+                        ok(w);
+                    } catch (e){ zle(e); }
+                },
+                onerror: function (){ zle(new Error('nie mogę połączyć się z BAZG')); },
+                ontimeout: function (){ zle(new Error('BAZG nie odpowiedział na czas')); } });
+        });
+    }
+    // Zapis XLSX z kilkoma arkuszami. Model: { arkusze: [{ nazwa, naglowek?, szer?, wiersze, filtr? }] }; komorka to liczba,
+    // napis albo { v, s (''|'n'|'tyt'|'ok'|'zle'|'uw'|'info'|'suma'), f ('pln'|'int'), h (odnosnik) }. Naglowek = pierwszy wiersz,
+    // zamrozony, z filtrem. Wlasny zapis, bo slXlsxBlob / salCnXlsxBlob znaja jeden arkusz i nie znaja kolorow ani filtra.
+    function salXlsxWiele(model){
+        const FILL = { '': 0, tyt: 0, n: 2, ok: 3, zle: 4, uw: 5, info: 6, suma: 7 };
+        const KOL = [null, null, 'FFD9E1F2', 'FFC6EFCE', 'FFFFC7CE', 'FFFFEB9C', 'FFDDEBF7', 'FFF2F2F2'];
+        const FMT = { '': 0, pln: 1, int: 2 }, FMTID = [0, 4, 3];
+        const xf = function (fill, fmt, font){ return ((fill * 3) + fmt) * 4 + font; };   // font: 0 zwykly, 1 pogrubiony, 2 odnosnik, 3 tytul
+        const xfs = [];
+        for (let fi = 0; fi < 8; fi++) for (let fm = 0; fm < 3; fm++) for (let fo = 0; fo < 4; fo++)
+            xfs.push('<xf numFmtId="' + FMTID[fm] + '" fontId="' + fo + '" fillId="' + fi + '" borderId="0" xfId="0"'
+                   + (fm ? ' applyNumberFormat="1"' : '') + (fo ? ' applyFont="1"' : '') + (fi ? ' applyFill="1"' : '') + '/>');
+        const P = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+        const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+        const nazwy = [];
+        const pliki = [], defNames = [];
+        const ark = (model.arkusze || []).map(function (a, ai){
+            let nm = String(a.nazwa || ('Arkusz' + (ai + 1))).replace(/[\[\]:*?\/\\]/g, ' ').slice(0, 31);
+            while (nazwy.indexOf(nm) >= 0) nm = nm.slice(0, 28) + ' ' + ai;
+            nazwy.push(nm);
+            const W = (a.naglowek ? [a.naglowek.map(function (h){ return { v: h, s: 'n' }; })] : []).concat(a.wiersze || []);
+            const linki = [];
+            let maxK = 0;
+            const xmlW = W.map(function (w, ri){
+                const kom = (w || []).map(function (c, ci){
+                    const o = (c && typeof c === 'object') ? c : { v: c };
+                    const s = o.s || '';
+                    const ref = slKolNazwa(ci) + (ri + 1);
+                    if (ci + 1 > maxK) maxK = ci + 1;
+                    const font = o.h ? 2 : (s === 'tyt' ? 3 : ((s === 'n' || s === 'suma' || o.b) ? 1 : 0));
+                    const st = xf(FILL[s] == null ? 0 : FILL[s], FMT[o.f || ''] || 0, font);
+                    const sa = st ? (' s="' + st + '"') : '';
+                    if (o.h) linki.push({ ref: ref, href: o.h });
+                    if (typeof o.v === 'number' && isFinite(o.v)) return '<c r="' + ref + '"' + sa + '><v>' + o.v + '</v></c>';
+                    if (o.v == null || o.v === '') return sa ? ('<c r="' + ref + '"' + sa + '/>') : '';
+                    return '<c r="' + ref + '" t="inlineStr"' + sa + '><is><t xml:space="preserve">' + slX(o.v) + '</t></is></c>';
+                }).join('');
+                return '<row r="' + (ri + 1) + '">' + kom + '</row>';
+            }).join('');
+            const cols = (a.szer || []).length
+                ? '<cols>' + a.szer.map(function (x, i){ return '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + x + '" customWidth="1"/>'; }).join('') + '</cols>'
+                : '';
+            const zamroz = a.naglowek ? '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+                                      : '<sheetViews><sheetView workbookViewId="0"/></sheetViews>';
+            const zakres = 'A1:' + slKolNazwa(Math.max(0, (a.naglowek ? a.naglowek.length : maxK) - 1)) + Math.max(1, W.length);
+            const filtr = (a.filtr && a.naglowek && W.length > 1) ? ('<autoFilter ref="' + zakres + '"/>') : '';
+            if (filtr) defNames.push('<definedName name="_xlnm._FilterDatabase" localSheetId="' + ai + '" hidden="1">\'' + slX(nm) + '\'!$'
+                                     + zakres.replace(':', ':$').replace(/([A-Z]+)(\d+)/g, '$1$$$2') + '</definedName>');
+            const hl = linki.length ? ('<hyperlinks>' + linki.map(function (x, i){ return '<hyperlink ref="' + x.ref + '" r:id="rId' + (i + 1) + '"/>'; }).join('') + '</hyperlinks>') : '';
+            pliki.push({ name: 'xl/worksheets/sheet' + (ai + 1) + '.xml', data: P + '<worksheet ' + NS + '>' + zamroz + cols
+                         + '<sheetData>' + xmlW + '</sheetData>' + filtr + hl + '</worksheet>' });
+            if (linki.length) pliki.push({ name: 'xl/worksheets/_rels/sheet' + (ai + 1) + '.xml.rels', data: P
+                + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + linki.map(function (x, i){ return '<Relationship Id="rId' + (i + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="'
+                                                  + slX(x.href) + '" TargetMode="External"/>'; }).join('') + '</Relationships>' });
+            return nm;
+        });
+        const fills = '<fills count="8"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+            + KOL.slice(2).map(function (c){ return '<fill><patternFill patternType="solid"><fgColor rgb="' + c + '"/><bgColor indexed="64"/></patternFill></fill>'; }).join('')
+            + '</fills>';
+        pliki.unshift(
+            { name: '[Content_Types].xml', data: P + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                + '<Default Extension="xml" ContentType="application/xml"/>'
+                + '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                + ark.map(function (x, i){ return '<Override PartName="/xl/worksheets/sheet' + (i + 1) + '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'; }).join('')
+                + '</Types>' },
+            { name: '_rels/.rels', data: P + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>' },
+            { name: 'xl/workbook.xml', data: P + '<workbook ' + NS + '><sheets>'
+                + ark.map(function (x, i){ return '<sheet name="' + slX(x) + '" sheetId="' + (i + 1) + '" r:id="rId' + (i + 1) + '"/>'; }).join('')
+                + '</sheets>' + (defNames.length ? ('<definedNames>' + defNames.join('') + '</definedNames>') : '') + '</workbook>' },
+            { name: 'xl/_rels/workbook.xml.rels', data: P + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + ark.map(function (x, i){ return '<Relationship Id="rId' + (i + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet' + (i + 1) + '.xml"/>'; }).join('')
+                + '<Relationship Id="rId' + (ark.length + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>' },
+            { name: 'xl/styles.xml', data: P + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                + '<fonts count="4"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font>'
+                + '<font><u/><color rgb="FF0563C1"/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts>'
+                + fills + '<borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs>'
+                + '<cellXfs count="' + xfs.length + '">' + xfs.join('') + '</cellXfs>'
+                + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>' });
+        return slZip(pliki);
+    }
+    // Kursy BAZG dla miesiecy dat dokumentow do Sage (faktury i wyplaty) — do Excela (kolumna CHF) i do plikow. Blad kursu nie zatrzymuje
+    // Excela: CHF zostaje wtedy puste, a arkusz mowi, ze policzy je plik.
+    async function salAlleKursy(docs){
+        const bledy = [];
+        const mies = {};
+        (docs || []).forEach(function (d){ if (/^\d{4}-\d{2}/.test(String(d.data || ''))) mies[String(d.data).slice(0, 7)] = 1; });
+        const lista = Object.keys(mies).sort();
+        for (let i = 0; i < lista.length; i++){
+            if (SAL_AL_KURS[lista[i]]) continue;
+            try { SAL_AL_KURS[lista[i]] = await salBazgWaluta(lista[i], 'PLN'); }
+            catch (e){ bledy.push(lista[i] + ': ' + ((e && e.message) || e)); }
+        }
+        return bledy;
+    }
+    async function salAlleExcel(b){
+        const most = salAlleMost();
+        if (!most || typeof most.excel !== 'function'){ salSay('Ta wersja modułu „Księgowanie Marketplace\'s” nie umie złożyć Excela.', '#c00'); return; }
+        if (!SAL_ALLE_P || !SAL_ALLE_K){ salSay('Najpierw „🔍 Sprawdź”.', '#c47f00'); return; }
+        if (b) b.disabled = true;
+        try {
+            let blK = [];
+            if (SAL_ALLE && SAL_ALLE.api && SAL_ALLE.api.saldo && typeof most.sageDok === 'function'){
+                const docs = most.sageDok(SAL_ALLE).concat(typeof most.sageWyp === 'function' ? most.sageWyp(SAL_ALLE) : []);
+                blK = await salAlleKursy(docs);
+            }
+            // „bez skasowanych” (07.12.2026): pary „wpłata i zwrot znoszą się” poza arkuszami „Wpłaty” / „Zwroty” i poza sumami.
+            const m = most.excel(SAL_ALLE_P, SAL_ALLE_K, (SAL_AEXP && SAL_AEXP.rows) || [], SAL_ALLE, SAL_AL_KURS, { bezSkas: !!salUst().alBezSkas });
+            salCnZapiszPlik(salXlsxWiele(m), m.nazwaPliku);
+            const L = m.liczby || {};
+            salSay('Zapisane: ' + m.nazwaPliku + ' — 6 zł za dostawę odjęte przy ' + L.n6 + ' wpłatach, Paczkomat ' + L.nPacz
+                 + ', do sprawdzenia ' + L.doSpr
+                 + (L.sage != null ? (' · saldo Allegro na koniec ' + salPln(L.zam) + ' zł, w Sage powinno być ' + salPln(L.sage) + ' zł') : '')
+                 + (blK.length ? (' · kursu BAZG nie pobrałem (' + blK.join('; ') + ') — w Excelu bez CHF') : ''), blK.length ? '#c47f00' : '#0a7a2f');
+        } catch (e){ salSay('Nie złożyłem Excela: ' + ((e && e.message) || e), '#c00'); }
+        finally { if (b) b.disabled = false; }
+    }
+    // Dwa pliki Sesam jak przy Cdiscount (salCnSesam): przecinek, CRLF, bez BOM, Kto = GKto, Netto = CHF, FW-Betrag = PLN, jeden dokument (Blg)
+    // na fakture miesiaca albo na wyplate. rodzaj 'faktura' — jak ksieguje Beata Skrzypiec („Allegro <nr faktury>”, rc z „ rc”);
+    // rodzaj 'wyplaty' — jak ksieguje Irena Stolarek („Payu Allegro payment”). CHF liczy most.sageChf — ta sama funkcja co w Excelu.
+    async function salAlleSage(b, rodzaj){
+        const most = salAlleMost();
+        const wyp = rodzaj === 'wyplaty';
+        if (!most || typeof most.sageDok !== 'function' || typeof most.sageChf !== 'function' || (wyp && typeof most.sageWyp !== 'function')){
+            salSay('Ta wersja modułu „Księgowanie Marketplace\'s” nie umie złożyć tego pliku do Sage.', '#c00'); return;
+        }
+        if (!SAL_ALLE || !SAL_ALLE.api){ salSay('Pliki do Sage składam tylko z danych „⬇ Z panelu Allegro” — potrzebne są wypłaty, billing i numery faktur.', '#c47f00'); return; }
+        const docs = wyp ? most.sageWyp(SAL_ALLE) : most.sageDok(SAL_ALLE);
+        if (!docs.length){ salSay(wyp ? 'W tym okresie nie było wypłat z portfeli Allegro.' : 'W tym okresie Allegro nie ma billingu — nie ma czego księgować.', '#c47f00'); return; }
+        const uw = [];
+        docs.forEach(function (d){ d.uwagi.forEach(function (u){ uw.push(u); }); });
+        if (uw.length){ salSay('Pliku nie składam: ' + uw.join('; ') + (wyp ? '.' : '. Zawęź zakres do zamkniętych miesięcy.'), '#c00'); return; }
+        if (b) b.disabled = true;
+        try {
+            const blK = await salAlleKursy(docs);
+            if (blK.length) throw new Error('brak kursu BAZG: ' + blK.join('; '));
+            const f = salAlleSesam(docs, most);
+            const a = SAL_ALLE.api;
+            const nazwa = wyp ? ('Allegro ' + a.konto + ' wyplaty ' + salCnData(a.od) + '-' + salCnData(a.doo) + '.csv')
+                              : ('Allegro ' + a.konto + ' faktura ' + docs.map(function (d){ return d.ym.slice(5, 7) + '.' + d.ym.slice(0, 4); }).join(' ') + '.csv');
+            salCnZapiszPlik(new Blob([f.tekst], { type: 'text/csv' }), nazwa);
+            salSay('Zapisane: ' + nazwa + ' — ' + salAlleDok(docs.length) + ' · ' + f.opis.join(' · '), '#0a7a2f');
+        } catch (e){ salSay('Pliku do Sage nie złożyłem: ' + ((e && e.message) || e), '#c00'); }
+        finally { if (b) b.disabled = false; }
+    }
+    function salAlleDok(n){ return n + (n === 1 ? ' dokument' : ((n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20)) ? ' dokumenty' : ' dokumentów')); }
+    // Tresc pliku Sesam z dokumentow (faktury albo wyplaty, jednego lub kilku kont): naglowek, linie dokumentu Blg = 1, 2, …; CHF
+    // linii z most.sageChf kursem z SAL_AL_KURS (miesiac daty dokumentu — kursy pobiera wczesniej salAlleKursy). Dokument, ktory nie
+    // bilansuje sie w CHF, zatrzymuje caly plik.
+    function salAlleSesam(docs, most){
+        const H = 'Blg,Datum,Kto,S/H,Grp,GKto,SId,SIdx,KIdx,BTyp,MTyp,Code,Netto,Steuer,FW-Betrag,Tx1,Tx2,PkKey,OpId,Flag';
+        const out = [H], opis = [];
+        let pln = 0;
+        docs.forEach(function (d, i){
+            const k = SAL_AL_KURS[d.data.slice(0, 7)];
+            if (!k) throw new Error('brak kursu BAZG za ' + d.data.slice(0, 7));
+            const ch = most.sageChf(d, k);
+            if (Math.abs(ch.bilans) >= 0.005) throw new Error('dokument z ' + d.data + ' nie bilansuje się w CHF (' + ch.bilans.toFixed(2) + ')');
+            const dat = d.data.slice(8, 10) + '/' + d.data.slice(5, 7) + '/' + d.data.slice(0, 4);
+            d.linie.forEach(function (l, j){
+                out.push([i + 1, dat, l.kto, l.sh, ' ', l.kto, '', 0, 0, 0, 1, '', ch.chf[j].toFixed(2), 0, l.pln.toFixed(2), d.tx1, l.tx2 || '', 0, '', 0].join(','));
+            });
+            const kt = d.konto ? (d.konto + ' ') : '', dmy = dat.replace(/\//g, '.');
+            if (d.rodzaj === 'wyplata'){
+                pln = Math.round((pln + d.kwota) * 100) / 100;
+                opis.push(kt + dmy + ' ' + d.nazwa + ' ' + salPln(d.kwota) + ' (opłata ' + salPln(d.oplata) + ')');
+            } else {
+                pln = Math.round((pln + d.oplaty + d.vat) * 100) / 100;
+                opis.push(kt + d.ym.slice(5, 7) + '.' + d.ym.slice(0, 4) + ': ' + d.nrF + ', opłaty ' + salPln(d.oplaty) + ', VAT e-commerce ' + salPln(d.vat)
+                          + ', rc ' + salPln(d.rc) + ' zł, data ' + dmy + ', kurs ' + k.kurs + '/' + k.jedn);
+            }
+        });
+        return { tekst: out.join('\r\n') + '\r\n', opis: opis, pln: pln };
+    }
+    // „⬇ Pliki do Sage z panelu" (prosba 07.12.2026: „zrób aby od razu pobierało odpowiednie pliki… niech działa dla 1069 i 1071"):
+    // bez sprawdzania i bez Export payments — z panelu Allegro tylko wyplaty z „od – do", billing pelnych miesiecy i numery faktur,
+    // dla obu kont po kolei; od razu zapis: plik faktur (Beata), plik wyplat (Irena) — oba konta w jednym pliku, osobne dokumenty —
+    // i Excel z wyjasnieniem. Faktura tylko za miesiac zamkniety, objety w calosci i z numerem; reszta idzie na liste „pominiete".
+    async function salAlleSageOba(b){
+        const most = salAlleMost();
+        if (!most || typeof most.sageZPanelu !== 'function' || typeof most.sageZestaw !== 'function' || typeof most.sageExcel !== 'function' || typeof most.sageChf !== 'function'){
+            salSay('Ta wersja modułu „Księgowanie Marketplace\'s” nie umie złożyć plików do Sage z panelu (albo moduł jest wyłączony).', '#c00'); return;
+        }
+        const p = salPanel();
+        const od = String(p.querySelector('#sal-od').value || ''), doo = String(p.querySelector('#sal-do').value || '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(od) || !/^\d{4}-\d{2}-\d{2}$/.test(doo) || od > doo){ salSay('Ustaw zakres „od – do” (np. cały poprzedni miesiąc).', '#c47f00'); return; }
+        const konta = typeof most.sageKonta === 'function' ? most.sageKonta() : ['1069', '1071'];
+        if (b) b.disabled = true;
+        const lista = [];
+        try {
+            for (let i = 0; i < konta.length; i++){
+                const kt = konta[i];
+                salPraca('plik', 'pliki do Sage: panel Allegro ' + kt + ' — pytam kartę salescenter…');
+                // Pierwsze wywolanie idzie przed jakimkolwiek await — tylko tak karta panelu moze sie jeszcze otworzyc w tym kliknieciu.
+                lista.push(await most.sageZPanelu(kt, od, doo, function (t){ salPraca('plik', 'pliki do Sage: panel Allegro ' + kt + ': ' + t); }, i === 0));
+            }
+            salKoniec('plik', 'pliki do Sage: z panelu pobrane konta ' + konta.join(', ') + ' (zapytań '
+                      + lista.reduce(function (s, S){ return s + (Number(S.api.zapytan) || 0); }, 0) + ').');
+        } catch (e){
+            salKoniec('plik', 'Pliki do Sage — panel Allegro: ' + ((e && e.message) || e), '#c00');
+            if (b) b.disabled = false;
+            return;
+        }
+        try {
+            const z = most.sageZestaw(lista);
+            const blK = await salAlleKursy(z.faktury.concat(z.wyplaty));
+            if (blK.length) throw new Error('brak kursu BAZG: ' + blK.join('; '));
+            const kt = konta.join('+'), zak = salCnData(od) + '-' + salCnData(doo);
+            const pliki = [];
+            if (z.faktury.length){
+                const f = salAlleSesam(z.faktury, most);
+                const mies = z.faktury.map(function (d){ return d.ym.slice(5, 7) + '.' + d.ym.slice(0, 4); }).filter(function (x, i, a){ return a.indexOf(x) === i; });
+                pliki.push({ nazwa: 'Allegro ' + kt + ' faktura ' + mies.join(' ') + '.csv', tekst: f.tekst, n: z.faktury.length, pln: f.pln,
+                             opis: 'faktura Allegro (Beata): ' + f.opis.join(' · ') });
+            }
+            if (z.wyplaty.length){
+                const f = salAlleSesam(z.wyplaty, most);
+                pliki.push({ nazwa: 'Allegro ' + kt + ' wyplaty ' + zak + '.csv', tekst: f.tekst, n: z.wyplaty.length, pln: f.pln,
+                             opis: 'wypłaty (Irena): ' + f.opis.join(' · ') });
+            }
+            pliki.forEach(function (f){ salCnZapiszPlik(new Blob([f.tekst], { type: 'text/csv' }), f.nazwa); });
+            const m = most.sageExcel(lista, SAL_AL_KURS, z, pliki);
+            salCnZapiszPlik(salXlsxWiele(m), m.nazwaPliku);
+            const pom = z.pominiete.map(function (x){ return x.konto + ' ' + x.co + ' — ' + x.powod; });
+            salSay((pliki.length ? ('Zapisane: ' + pliki.map(function (f){ return f.nazwa + ' (' + salAlleDok(f.n) + ')'; }).join(', ') + ' i ' + m.nazwaPliku)
+                                 : ('Plików do Sage nie ma — zapisany tylko ' + m.nazwaPliku + ' z wyjaśnieniem'))
+                   + (pom.length ? (' · pominięte: ' + pom.join('; ')) : ''),
+                   pliki.length ? (pom.length ? '#c47f00' : '#0a7a2f') : '#c47f00');
+        } catch (e){ salSay('Plików do Sage nie złożyłem: ' + ((e && e.message) || e), '#c00'); }
+        finally { if (b) b.disabled = false; }
     }
     // Wynik ostatniego porownania — zeby po sprawdzeniu auftragow narysowac go od nowa,
     // bez powtarzania calego uzgodnienia.
@@ -109376,7 +111449,7 @@
         const p = salPanel(), most = salAlleMost();
         const out = p.querySelector('#sal-alwynik'), kop = p.querySelector('#sal-alkopiuj');
         if (!most){ salSay('Moduł „Księgowanie Marketplace\'s" jest wyłączony.', '#c00'); return; }
-        if (!SAL_ALLE || !SAL_ALLE.ops){ salSay('Wskaż pliki Allegro — bez pliku operacji nie ma czego porównywać.', '#c47f00'); return; }
+        if (!SAL_ALLE || !SAL_ALLE.ops){ salSay('Wskaż pliki Allegro albo pobierz operacje „⬇ Z panelu Allegro” — bez nich nie ma czego porównywać.', '#c47f00'); return; }
         if (!SAL_ALLE_P || SAL_ALLE_P.err){ salSay((SAL_ALLE_P && SAL_ALLE_P.err) || 'Nie złożyłem rozliczenia z wgranych plików.', '#c00'); return; }
         if (!SAL_AEXP || !SAL_AEXP.rows.length){ salSay('Najpierw pobierz zestawienie z prologistics.', '#c47f00'); return; }
         // Konto z plikow i konto zestawienia MUSZA byc te same — inaczej porownanie oglada
@@ -109394,6 +111467,13 @@
             SAL_ALLE_WYNIK = most.tekst(SAL_ALLE_P, k, SAL_AEXP.zle);
             out.innerHTML = most.render(SAL_ALLE_P, k, SAL_AEXP.zle);
             kop.style.display = '';
+            const bx = p.querySelector('#sal-alexcel'), bs = p.querySelector('#sal-alsage'), bw = p.querySelector('#sal-alsagew');
+            const zPanelu = !!(SAL_ALLE && SAL_ALLE.api && SAL_ALLE.api.saldo);
+            if (bx) bx.style.display = (typeof most.excel === 'function') ? '' : 'none';
+            const bsk = p.querySelector('#sal-albezskas-l');
+            if (bsk) bsk.style.display = (typeof most.excel === 'function') ? '' : 'none';
+            if (bs) bs.style.display = (typeof most.sageDok === 'function' && zPanelu) ? '' : 'none';
+            if (bw) bw.style.display = (typeof most.sageWyp === 'function' && zPanelu) ? '' : 'none';
             // Guzik szukania auftragow ma sens dopiero wtedy, gdy jest czego szukac.
             const doSpr = most.doSprawdzenia(k);
             const auf = p.querySelector('#sal-alauf');
@@ -131484,7 +133564,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '7734b38 · 04.12.2026 11:28';
+    const HUB_BUDOWA = 'cdff758 · 07.12.2026 09:52';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -137062,7 +139142,7 @@
         { id: 'spmost',   name: 'Saferpay — most do panelu', test: onSaferpay,  init: init_spmost },
         { id: 'rec',      name: 'Rejestrator zapytań panelu', test: onOcto,   init: init_rec },
         { id: 'auftrag',  name: 'Ksiegowanie w auftragu',    test: onProlo,   init: init_auftrag },
-        { id: 'mkt',      name: "Ksiegowanie Marketplace's", test: () => onProlo() || onMirakl() || onVtex() || onWayfair() || onBol() || onShoep() || onAltex() || onKaufl() || onVivre() || onVs() || onKf(), init: init_mkt },
+        { id: 'mkt',      name: "Ksiegowanie Marketplace's", test: () => onProlo() || onMirakl() || onVtex() || onWayfair() || onBol() || onShoep() || onAltex() || onKaufl() || onVivre() || onVs() || onKf() || onAllegro(), init: init_mkt },
         { id: 'bank',     name: 'Bank Import',               test: onProlo,   init: init_bank },
         { id: 'ins',      name: 'Ksiegowanie INS',           test: onProlo,   init: init_ins },
         { id: 'ucod',     name: 'Unpaid COD',                test: onProlo,   init: init_ucod },
