@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.41
+// @version      5.63.42
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -9532,12 +9532,21 @@
     }
     // Komentarz idzie PO ANGIELSKU (czytają go zespoły z wielu krajów) i jest stały — bez pola do edycji (teksty użytkownika).
     // Auftrag bez ticketu: „Please open ticket for refund”. Ticket: tekst eskalacji — „Please add solution”, „Please add
-    // article”, „Please check category”… Od 07.12.2026 przebieg tego komentarza na tickecie NIE zostawia (bezKomentarza),
-    // więc odbicie niesie go dokładnie w tej postaci.
-    function ksOdbTekst(p) {
+    // article”, „Please check category”… Od 07.12.2026 przebieg tego komentarza na tickecie NIE zostawia (bezKomentarza).
+    // W nawiasie data i kwota zwrotu (użytkownik, 07.12.2026: „żeby ten, kto otworzy ticket, wiedział, jaka data i kwota”):
+    // „Please open ticket for refund (2026-12-04, 169.99)”. Dzięki temu kontrola dubla (ksOdbIleZTekstem) rozróżnia też
+    // dwa różne zwroty w jednej sprawie.
+    function ksOdbTekstBaza(p) {
         if (p.typ === 'auf') return 'Please open ticket for refund';
         return p.esk || 'Please add solution';
     }
+    function ksOdbDopisek(p) {
+        const cz = [];
+        if (p && p.data) cz.push(String(p.data).trim());
+        if (p && p.kwota != null && String(p.kwota).trim() !== '') cz.push(String(p.kwota).trim());
+        return cz.length ? ' (' + cz.join(', ') + ')' : '';
+    }
+    function ksOdbTekst(p) { return ksOdbTekstBaza(p) + ksOdbDopisek(p); }
     // Rejestruje pozycję listy i zwraca jej pudełko (pusty napis, gdy przy tej pozycji odbicia nie ma).
     function ksOdbPozycja(row, typ) {
         let p = null;
@@ -9801,7 +9810,7 @@
     }
     function ksOdbW(k) {
         const p = ksOdbPoz[k];
-        return ksOdbWybor[k] || (ksOdbWybor[k] = { tekst: p ? ksOdbTekst(p) : '', st: '', stKol: '' });
+        return ksOdbWybor[k] || (ksOdbWybor[k] = { tekst: p ? ksOdbTekst(p) : '', baza: p ? ksOdbTekstBaza(p) : '', st: '', stKol: '' });
     }
     // Pozycja listy: komentarz, który pójdzie, kto w niej pisał i stan odbicia.
     function ksOdbHtml(k) {
@@ -9859,9 +9868,12 @@
         });
         sel += '<option value="__inny"' + (g.inny ? ' selected' : '') + '>✎ inna osoba — szukaj w prologistics…</option></select>';
         // Jakie komentarze pójdą: każdy tekst z liczbą pozycji („Please open ticket for refund” ×15, „Please add solution” ×2).
+        // Grupujemy po treści BEZ dopisku (data, kwota) — dopisek jest inny przy każdej pozycji.
         const teksty = {};
-        klucze.forEach(function (k) { const t = ksOdbW(k).tekst; teksty[t] = (teksty[t] || 0) + 1; });
-        const kom = 'komentarz ' + Object.keys(teksty).map(function (t) { return '„' + t + '”' + (Object.keys(teksty).length > 1 ? ' ×' + teksty[t] : ''); }).join(', ');
+        klucze.forEach(function (k) { const t = ksOdbW(k).baza || ksOdbW(k).tekst; teksty[t] = (teksty[t] || 0) + 1; });
+        const kom = 'komentarz ' + Object.keys(teksty).map(function (t) {
+            return '„' + t + ' (data, kwota)”' + (Object.keys(teksty).length > 1 ? ' ×' + teksty[t] : '');
+        }).join(', ');
         const login = ksOdbLogin();
         const moze = got && !!login && !g.biegnie;
         // „Inna osoba”: wyszukiwarka jak pole „Responsible” w prologistics — wpisujesz kilka liter, klikasz osobę z listy.
@@ -134780,7 +134792,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = 'b3b3491 · 07.12.2026 13:46';
+    const HUB_BUDOWA = '647977d · 07.12.2026 14:36';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -135319,7 +135331,13 @@
         // 231 (numer;kwota, booking 3, przecinek), konto 1453 „COD NO LIMIT Beliani PL”. Ustawienie 273 „COD NO LIMIT” założył
         // użytkownik 27.11.2026 jako kopię 231 (konto poprawione na 1453 tego dnia, odczyt API). Bez numeru ustawienie() odmawia.
         nolimit: { nazwa: 'NoLimit', plik: 'NO LIMIT', waluta: 'PLN', bank: '273', booking: '3', konto: '1453',
-                  nazwaUst: /^cod\s*no\s*limit$/i,  kol: { opis: 1, kwota: 2 }, auf: true, track: true, przecinek: true, sumaWPliku: true }
+                  nazwaUst: /^cod\s*no\s*limit$/i,  kol: { opis: 1, kwota: 2 }, auf: true, track: true, przecinek: true, sumaWPliku: true },
+        // Rohlig SUUS (07.12.2026, tylko z Mailiani): raport „RaportRozliczonychCODzKlientem.xlsx” z rsl@suus.com — jeden przelew
+        // = jedno zestawienie. Istniejące ustawienie 72 „COD Rohling Suus” (konto 1076, CSV_TN_COD, booking 3, str_replace):
+        // „SKRI…;kwota z przecinkiem” — numer RSL jest numerem przesyłki na auftragu (16273492, 16298307); auftrag z „Nr zewnętrzny”
+        // („16273492-3-1”) do kontroli dopasowania. Zespół księgował SUUS ręcznie (od 06.2025) — mostOplacone pilnuje dubli.
+        rohlig: { nazwa: 'Rohlig SUUS', plik: 'Rohlig SUUS', waluta: 'PLN', bank: '72', booking: '3', konto: '1076',
+                  nazwaUst: /^cod\s*rohl?ing\s*suus$/i, kol: { opis: 1, kwota: 2 }, auf: true, track: true, przecinek: true, sumaWPliku: true }
     };
     var COD_KOLEJ = ['ambro', 'glspl', 'inpost', 'ptt', 'glshu', 'futar', 'hdt'];
     var COD_BLOCK = 'booking_without_assign';           // = przycisk „Book on main account"
@@ -137305,7 +137323,8 @@
                          glshu: /\bgls\b|general\s*log/i, hdt: /\bhdt\b|ge\s*logisztika/i, futar: /fut[aá]r/i,
                          ptt: /posta\s*tabita|\bptt\b/i, glsro: /\bgls\b|general\s*logistics/i, zadbano: /zadbano|\bdts\b/i,
                          zadbanopl: /zadbano|\bdts\b/i,   // Zadbano PL (26.11.2026): wpłata na BNP SP, bez importu — tylko wpłata i IRENKA
-                         nolimit: /no\s*-?\s*limit/i };   // NoLimit (27.11.2026): „NO LIMIT SPÓŁKA Z OGR…”, tytuł „COD WEDŁUG ZESTAWIENIA”
+                         nolimit: /no\s*-?\s*limit/i,     // NoLimit (27.11.2026): „NO LIMIT SPÓŁKA Z OGR…”, tytuł „COD WEDŁUG ZESTAWIENIA”
+                         rohlig: /rohlig|suus/i };         // Rohlig SUUS (07.12.2026): „ROHLIG SUUS LOGISTICS SPÓŁKA AKCYJNA … IDZAPO/… SKRI…”
     var MOST_AUTO_MAX = 10;                        // najwyżej tyle plików jednym automatycznym przebiegiem
     var MOST_BYLY = {};                            // zestawienia z Mailiani już raz wstawione na listę w tej karcie
 
@@ -137514,9 +137533,11 @@
         MOST.trwa = true;
         if (!szybki){ MOST.blad = ''; MOST.stan = 'pytam Mailiani…'; if (panel.style.display === 'block') rysuj(); }
         var licz = { imp: 0, jest: 0, wpl: 0, auto: 0, lista: 0, ks: 0 };
+        var pilne = false;      // „Sprawdź pocztę i wpłaty” w Mailiani (07.12.2026): pełny przebieg zaraz po szybkim pytaniu
         try {
             var j = await mostReq('GET', '/most/zlecenia' + (szybki ? '?tylko=zlecenia' : ''));
             if (MOST.brak){ MOST.brak = false; logTu('Mailiani: połączono'); }
+            if (szybki && j.pilne && !j.inna_karta) pilne = true;
             // Most obsługuje inna karta prologistics — tu nic: ani importu, ani wpłat, ani dogrywki księgowania
             if (j.inna_karta){ MOST.blad = ''; MOST.auto = j.auto || null; MOST.czas = czas(); MOST.stan = 'zlecenia Mailiani obsługuje inna karta prologistics — ta czeka'; return; }
             if (!szybki && j.konfig) await mostKonfig(j.konfig);
@@ -137661,6 +137682,7 @@
             // szybki przebieg bez zmian nie przerysowuje panelu (co 20 s gubiłby to, co człowiek właśnie wpisuje)
             var zmiana = !szybki || MOST.stan !== poprz.stan || MOST.czas !== poprz.czas;
             if (zmiana && panel.style.display === 'block') rysuj();
+            if (pilne){ logTu('Mailiani: „Sprawdź pocztę i wpłaty” — pełny przebieg teraz'); setTimeout(function (){ mostPrzebieg(false); }, 300); }
         }
     }
     // Dokończenie: import z Mailiani z ostatniej doby, który nie został zaksięgowany (prologistics dopasowywał, starsza kopia
