@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.40
+// @version      5.63.41
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -6533,6 +6533,9 @@
         if (esc.pageNotHealthy) {
             return '<strong style="color:#dc2626;">strona ticketu nie wyrenderowała się poprawnie — sprawdź ticket ręcznie</strong>';
         }
+        // 07.12.2026: eskalacja bez komentarza (bookOne) — komentarz i osoba idą z listy „Do wykonania ręcznie”.
+        if (esc.komentarzZListy)
+            return `komentarz „${esc.commentText || 'Please add solution'}” i osoba — do odbicia z listy „Do wykonania ręcznie” (na tickecie nic nie dopisano)`;
         const parts = [];
         if (esc.commentJuz) parts.push(`komentarz już był (${esc.commentJuz.data}${esc.commentJuz.kto ? ', ' + esc.commentJuz.kto : ''}) — nie dopisuję drugiego`);
         else if (esc.commentAdded) parts.push('komentarz ✓');
@@ -8001,12 +8004,19 @@
             return naj;
         } catch (e) { return null; }
     }
-    async function escalateNoSolutionTicket(ctx, ticketHref, reason, customComment) {
+    async function escalateNoSolutionTicket(ctx, ticketHref, reason, customComment, opcje) {
         // Wywoływane gdy fillTicket zwróci { noSolution: true }.
         // 1. Wyciąga Ticket Opened By z aktualnego widoku
         // 2. Dodaje komentarz "Please add solution"
         // 3. Przepina ticket do osoby, która go otworzyła
         // 4. Weryfikuje (po przeładowaniu) na kogo jest teraz przypisany
+        //
+        // opcje.bezKomentarza (07.12.2026, „Księgowanie w tickecie” — bookOne): NIC nie piszemy na tickecie. Użytkownik:
+        // „jak nie ma Solution, to nie zostawiać komentarza, tylko pokazać do zrobienia z wyborem reassign i komentarzem
+        // Please add solution; jak nie ma artykułu — Please add article”. Ticket trafia na listę „Do wykonania ręcznie”,
+        // a komentarz z przepięciem idzie stamtąd (odbicie, ksOdbWyslij). Bez zapisu stan strony nie ma znaczenia, więc
+        // pozycja zawsze trafia na listę. Most __TM_UCOD_TICKET woła bez tej opcji i działa jak dotąd.
+        const bezKom = !!(opcje && opcje.bezKomentarza);
         const result = {
             reason: reason || '',
             openedBy: '',
@@ -8021,6 +8031,18 @@
         };
 
         const docBefore = getFrameDoc(ctx);
+
+        if (bezKom) {
+            const dozw = ['Please check category', 'Please add solution and check category', 'Please add solution', 'Please add article'];
+            result.commentText = dozw.includes(customComment) ? customComment : 'Please add solution';
+            try { result.openedBy = docBefore ? extractTicketOpenedBy(docBefore) : ''; } catch (e) {}
+            result.komentarzZListy = true;
+            result.needsManualReassign = true;
+            result.reassignedTo = result.openedBy || null;
+            try { ksLog('eskalacja', 'komentarz „' + result.commentText + '” NIE dopisany — ticket idzie na listę „Do wykonania ręcznie”'
+                        + ' (wybór osoby i odbicie stamtąd)'); } catch (e) {}
+            return result;
+        }
 
         // v3.10: jeśli strona ticketu jest "popsuta" (brak Auftrag Details, broken items,
         // textarea), nie ma sensu próbować — zwracamy jedną jasną informację zamiast
@@ -8038,6 +8060,7 @@
         // dozwolone teksty; w razie nieznanej wartości domyślnie "Please add solution".
         const allowedComments = ['Please check category', 'Please add solution and check category', 'Please add solution'];
         const commentText = allowedComments.includes(customComment) ? customComment : 'Please add solution';
+        result.commentText = commentText;        // 07.12.2026: z niego lista „Do wykonania ręcznie” składa tekst odbicia
         // 30.11.2026: ten sam komentarz z ostatnich 7 dni juz stoi — drugiego nie dopisujemy (ksEskalacjaJuzJest).
         const juz = ksEskalacjaJuzJest(docBefore, ticketHref, commentText);
         if (juz) {
@@ -8127,6 +8150,7 @@
             if (!allCheckboxes.length) {
                 return {
                     noSolution: true,
+                    noArticles: true,            // 07.12.2026: eskalacja „Please add article” zamiast „Please add solution”
                     reason: fallbackReason,
                     reasonText: 'Brak żadnych pozycji produktów (broken-items-delart) na tickecie — nie ma na czym zaksięgować',
                     amount, bookingDate, accountNum,
@@ -8679,10 +8703,12 @@
 
                 // v3.5: Brak Solution / brak credit note → eskalacja (komentarz + reassign)
                 if (fillResult.noSolution) {
-                    const escComment = fillResult.autoFilledCategory
-                        ? 'Please add solution and check category'
-                        : 'Please add solution';
-                    const escalation = await escalateNoSolutionTicket(ctx, ticketHref, fillResult.reason, escComment);
+                    // 07.12.2026: ticket bez żadnej pozycji produktu → „Please add article”. Komentarza NIE piszemy —
+                    // ticket idzie na listę „Do wykonania ręcznie” (bezKomentarza), odbicie stamtąd.
+                    const escComment = fillResult.noArticles
+                        ? 'Please add article'
+                        : (fillResult.autoFilledCategory ? 'Please add solution and check category' : 'Please add solution');
+                    const escalation = await escalateNoSolutionTicket(ctx, ticketHref, fillResult.reason, escComment, { bezKomentarza: true });
 
                     // Przywróć Closed jeśli był zamknięty na początku
                     if (wasClosedAtStart) {
@@ -8811,14 +8837,11 @@
                             ? 'category_check'
                             : fillResult.fallbackReason;
                         try {
-                            // POWROT NA RAMKE. Kontrola wyzej idzie fetch-em, wiec biezaca
-                            // strona zyje w dokumencie odlaczonym — a eskalacja PISZE
-                            // (dodaje komentarz) i `getFrameWin` celowo rzuca wtedy
-                            // wyjatkiem. Placimy jedno wczytanie, ale tylko przy eskalacji,
-                            // czyli tam, gdzie i tak placilismy je dotad.
-                            await loadInFrame(ticketHref, 20000, ctx);
-                            await sleep(600);
-                            escalation = await escalateNoSolutionTicket(ctx, ticketHref, escReason, escComment);
+                            // 07.12.2026: eskalacja NIE pisze (bezKomentarza) — komentarz i osoba idą z listy
+                            // „Do wykonania ręcznie”. Dotąd był tu powrót na ramkę (loadInFrame), bo eskalacja dopisywała
+                            // komentarz, a `getFrameWin` rzuca przy zapisie do dokumentu z fetch-a. Bez zapisu wystarcza
+                            // dokument z kontroli wyżej (z niego bierzemy tylko „Ticket Opened By”) — jedno wczytanie mniej.
+                            escalation = await escalateNoSolutionTicket(ctx, ticketHref, escReason, escComment, { bezKomentarza: true });
                         } catch (e) {
                             escalation = { reason: escReason, escalationError: e.message };
                         }
@@ -9362,6 +9385,736 @@
         return '';
     }
 
+    // ===== Odbicie z listy „Do wykonania ręcznie” (07.12.2026) =====
+    // Przy pozycjach „Brak ticketu” (odbicie na AUFTRAGU) i „Brak Solution / artykułu” (odbicie na TICKECIE — od 07.12.2026
+    // przebieg nie dopisuje tam sam „Please add solution / article”, patrz escalateNoSolutionTicket) HUB czyta komentarze
+    // sprawy i proponuje, na kogo odbić. Odbicie = komentarz + przepięcie odpowiedzialnego jednym zapytaniem
+    // (js_backend.php fn=reassignComment, field=responsible) — prologistics wysyła wtedy tej osobie maila, tak jak przy
+    // informowaniu w module INS. Nad listą JEDNO pole wyboru osoby dla wszystkich pozycji (zwykle ktoś z tego rynku) i jeden
+    // guzik „Odbij wszystkie”; w polu są wszyscy, którzy pisali w sprawach listy, i „inna osoba” z polem na login. Komentarz
+    // jest stały (ksOdbTekst), bez pola do edycji — użytkownik 07.12.2026: „jedna rubryka do wyboru reassign, we wszystkich
+    // Please open ticket for refund”, „jedna osoba do wszystkich pozycji”. Nic nie idzie samo — odbicie wysyła dopiero guzik.
+    // Działa także przy przebiegach z modułu Marketplace: one księgują przez ten moduł i piszą do tej samej listy.
+    //
+    // Komentarze czytamy lekko: js_backend.php fn=getComment (obj=rma|auction) oddaje te same <tr class="comment-row">,
+    // co strona (ticket 734860: 0,36 s i 55 kB). Komentarze auftragu wiszą na jego identyfikatorze wewnętrznym
+    // (auction_Id), nie na numerze — czytamy więc początek strony auftragu tylko do „const auction_Id” (16167153: ~230 kB
+    // z 9 MB, ~1 s) i przerywamy pobieranie. Kształt zapytań sprawdzony w Chrome 07.12.2026; odbicie ma ten sam kształt
+    // co odbijTicket / odbijAuftrag (Zwroty) i bkOdbij (Bank Import).
+    //
+    // Kogo proponujemy (pierwszy pasujący):
+    //   1. autora najnowszego komentarza z „refund request” (678488: „Refund request sent, awaiting WMS”),
+    //   2. autora najnowszego komentarza o zwrocie (refund / Erstattung / zwrot / remboursement…; 734860: Kathleen Muller),
+    //   3. osobę, która otworzyła ticket (Ticket Opened By), a bez niej autora pierwszego komentarza,
+    //   4. autora najnowszego komentarza.
+    // Pomijamy SYSTEM i boty, komentarze klienta ('Customer') i zalogowaną osobę (odbicie na siebie nikogo nie zawiadamia).
+    // Komentarze z księgowania („This Auftrag has been matched…”, „Refund: -1078.00 (Date: …; Account: …)”, „Please add
+    // solution” i nasze własne odbicia) nie robią z autora uczestnika sprawy — taka osoba stoi na końcu listy.
+    // Konta automatów. BeezUPOrders zakłada zamówienia marketplace'ów i stoi jako PIERWSZY komentarz auftragu
+    // (16064327, 16292097, 16318115 — odczyt 07.12.2026); bez tego „pierwszy komentarz” wskazywał bota.
+    // Każdy login kończący się na „Orders” traktujemy tak samo (import zamówień, nie człowiek).
+    const KS_ODB_BOTY = { system: 1, adam_ai: 1, beezuporders: 1 };
+    const KS_ODB_AUTO = /^\s*(?:This Auftrag has been matched to transaction|Refund:\s*-?[\d.,' ]+\s*\(Date:|-?[\d.,' ]+\s*\(Date:\s*\d{4}-\d{2}-\d{2}[^)]*Account:|Please (?:add solution|add article|check category|open (?:a )?ticket for refund)|Booked\b|Refund -?[\d.,]+ \(order )/i;
+    const KS_ODB_REQUEST = /refund\s*request/i;
+    const KS_ODB_ZWROT = /refund|erstatt|gutschrift|rückzahl|zwrot|rembours|rimbors|reembols|terugbetal|terugstort|återbetal|tilbagebetal|refusion|visszatérít|vrácen|rambursa/i;
+    const KS_ODB_SLAD = 'tm_t_odbicia_v1';      // localStorage: { klucz pozycji: { login, osoba, tekst, t, stan, blad } }
+    const KS_ODB_SLAD_DNI = 14;
+    const ksOdbCache = {};                       // sprawa ('rma:N' | 'auf:N') → { stan, obj, objId, gdzie, osoby, dom, zrodlo, ile }
+    const ksOdbWybor = {};                       // klucz pozycji → { tekst, st, stKol, wysylam, dubel } (osoba: ksOdbGlob)
+    let ksOdbPoz = {};                           // klucz pozycji → opis pozycji z ostatniego rysowania listy
+    const ksOdbKolejka = [];
+    let ksOdbAktywne = 0;
+
+    function ksOdbH(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+    function ksOdbJa() {
+        try { return String((document.body && document.body.getAttribute('data-user')) || '').trim(); } catch (e) { return ''; }
+    }
+    // Wiersze komentarzy z odpowiedzi getComment (pole „res”): data, login autora (data-user), imię i nazwisko, treść.
+    function ksOdbKomentarze(resHtml) {
+        const d = new DOMParser().parseFromString('<table>' + String(resHtml || '') + '</table>', 'text/html');
+        return [...d.querySelectorAll('tr.comment-row')].map(function (tr) {
+            const a = tr.querySelector('td.comment-author[data-user]') || tr.querySelector('[data-user]');
+            const t = tr.querySelector('.commentText');
+            return {
+                login: a ? String(a.getAttribute('data-user') || '').trim() : '',
+                nazwa: a ? normalizeSpaces(a.textContent || '').slice(0, 60) : '',
+                data: (tr.cells && tr.cells[0]) ? normalizeSpaces(tr.cells[0].textContent || '') : '',
+                tekst: t ? normalizeSpaces(t.textContent || '') : ''
+            };
+        }).filter(function (k) { return !!k.login; });
+    }
+    async function ksOdbCzytajKomentarze(obj, objId) {
+        const r = await fetch(BASE + '/js_backend.php', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
+            body: 'fn=getComment&obj=' + encodeURIComponent(obj) + '&obj_id=' + encodeURIComponent(objId)
+        });
+        if (!r.ok) throw new Error('komentarze: HTTP ' + r.status);
+        const t = await r.text();
+        let j = null;
+        try { j = JSON.parse(t); } catch (e) { throw new Error('komentarze: odpowiedź nie jest JSON-em (sesja wygasła?)'); }
+        return ksOdbKomentarze(j && j.res);
+    }
+    // Identyfikator wewnętrzny auftragu z POCZĄTKU jego strony. Zwraca numer, '' gdy strona mówi „auction_Id = null”
+    // (auftragu nie ma), null gdy go nie znalazła. Szukamy w końcówce poprzedniego kawałka + nowym kawałku, żeby
+    // nie przeszukiwać rosnącego napisu; cudzysłów zamykający jest wymagany, inaczej kawałek urwany w środku numeru
+    // dałby ucięty identyfikator.
+    async function ksOdbAuctionId(url) {
+        const re = /\bconst\s+auction_Id\s*=\s*(?:["'](\d+)["']|null\b)/;
+        const ac = (typeof AbortController === 'function') ? new AbortController() : null;
+        const tm = ac ? setTimeout(function () { try { ac.abort(); } catch (e) {} }, 45000) : 0;
+        try {
+            const r = await fetch(url, { credentials: 'same-origin', signal: ac ? ac.signal : undefined });
+            if (!r.ok) throw new Error('auftrag: HTTP ' + r.status);
+            if (r.body && typeof r.body.getReader === 'function') {
+                const rd = r.body.getReader(), dec = new TextDecoder();
+                let ogon = '';
+                while (true) {
+                    const x = await rd.read();
+                    if (x.done) break;
+                    const s = ogon + dec.decode(x.value, { stream: true });
+                    const m = re.exec(s);
+                    if (m) { try { rd.cancel(); } catch (e) {} return m[1] || ''; }
+                    ogon = s.slice(-300);
+                }
+                return null;
+            }
+            const m = re.exec(await r.text());
+            return m ? (m[1] || '') : null;
+        } finally { if (tm) clearTimeout(tm); }
+    }
+    // Uczestnicy sprawy i propozycja — reguły w komentarzu na górze bloku.
+    function ksOdbOsoby(koment, otworzyl) {
+        const ja = ksOdbJa().toLowerCase();
+        const pomin = function (u) {
+            const l = String(u || '').toLowerCase();
+            return !l || !!KS_ODB_BOTY[l] || /orders$/.test(l) || /customer/.test(l) || (!!ja && l === ja);
+        };
+        const os = {}, kol = [];
+        koment.forEach(function (k, i) {
+            if (pomin(k.login)) return;
+            let o = os[k.login];
+            if (!o) { o = os[k.login] = { login: k.login, nazwa: k.nazwa || k.login, n: 0, auto: 0, pierwszy: i, ostatni: i }; kol.push(o); }
+            if (KS_ODB_AUTO.test(k.tekst)) o.auto++; else o.n++;
+            o.ostatni = i;
+        });
+        const odKonca = function (test) {
+            for (let i = koment.length - 1; i >= 0; i--) {
+                const k = koment[i];
+                if (pomin(k.login) || KS_ODB_AUTO.test(k.tekst)) continue;
+                if (test(k)) return os[k.login] || null;
+            }
+            return null;
+        };
+        let dom = odKonca(function (k) { return KS_ODB_REQUEST.test(k.tekst); }), zrodlo = dom ? 'napisał(a) refund request' : '';
+        if (!dom) { dom = odKonca(function (k) { return KS_ODB_ZWROT.test(k.tekst); }); if (dom) zrodlo = 'pisał(a) o zwrocie'; }
+        if (!dom && otworzyl) {
+            const cel = normalizeForMatch(otworzyl);
+            dom = kol.find(function (o) { return o.n && normalizeForMatch(o.nazwa) === cel; }) || null;
+            if (dom) zrodlo = 'otworzył(a) ticket';
+        }
+        if (!dom) {
+            dom = kol.filter(function (o) { return o.n; }).sort(function (a, b) { return a.pierwszy - b.pierwszy; })[0] || null;
+            if (dom) zrodlo = 'pierwszy komentarz';
+        }
+        if (!dom && kol.length) { dom = kol.slice().sort(function (a, b) { return b.ostatni - a.ostatni; })[0]; zrodlo = 'ostatni komentarz'; }
+        const osoby = kol.slice().sort(function (a, b) {
+            if (a === dom) return -1;
+            if (b === dom) return 1;
+            if (!!a.n !== !!b.n) return a.n ? -1 : 1;
+            return b.ostatni - a.ostatni;
+        });
+        return { osoby: osoby, dom: dom ? dom.login : '', zrodlo: zrodlo };
+    }
+    // Komentarz idzie PO ANGIELSKU (czytają go zespoły z wielu krajów) i jest stały — bez pola do edycji (teksty użytkownika).
+    // Auftrag bez ticketu: „Please open ticket for refund”. Ticket: tekst eskalacji — „Please add solution”, „Please add
+    // article”, „Please check category”… Od 07.12.2026 przebieg tego komentarza na tickecie NIE zostawia (bezKomentarza),
+    // więc odbicie niesie go dokładnie w tej postaci.
+    function ksOdbTekst(p) {
+        if (p.typ === 'auf') return 'Please open ticket for refund';
+        return p.esk || 'Please add solution';
+    }
+    // Rejestruje pozycję listy i zwraca jej pudełko (pusty napis, gdy przy tej pozycji odbicia nie ma).
+    function ksOdbPozycja(row, typ) {
+        let p = null;
+        const wspolne = { order: row.orderNumber, kwota: row.amount, data: row.bookingDate || '' };
+        if (typ === 'rma') {
+            const rma = (/[?&]rma_id=(\d+)/.exec(String(row.ticketHref || '')) || [])[1] || String(row.ticketId || '').replace(/\D/g, '');
+            if (!rma) return '';
+            const e = row.escalation || {};
+            const esk = e.commentText || (row.escalationKind === 'category_check' ? 'Please check category' : 'Please add solution');
+            p = Object.assign(wspolne, { typ: 'rma', ob: 'rma:' + rma, rmaId: rma, esk: esk, zaksiegowane: !!row.booked, otworzyl: e.openedBy || '' });
+        } else {
+            const auf = (row.auctionUrls || []).map(function (u) {
+                const m = String(u).match(/[?&]number=(\d+)/);
+                return m ? { num: m[1], url: String(u) } : null;
+            }).filter(Boolean);
+            if (!auf.length) return '';
+            p = Object.assign(wspolne, { typ: 'auf', ob: 'auf:' + auf[0].num, auftragi: auf.slice(0, 3), otworzyl: '' });
+        }
+        p.klucz = p.ob + '|' + String(row.amount) + '|' + (row.bookingDate || '') + '|' + (row.dupIndex || 1);
+        ksOdbPoz[p.klucz] = p;
+        return '<div class="ks-odb" data-k="' + ksOdbH(p.klucz) + '" style="margin:2px 0 5px 0;font-size:11px;"></div>';
+    }
+    async function ksOdbZaladuj(ob) {
+        const p = Object.keys(ksOdbPoz).map(function (k) { return ksOdbPoz[k]; }).find(function (x) { return x.ob === ob; });
+        if (!p) { delete ksOdbCache[ob]; return; }
+        try {
+            let obj, objId, gdzie = '';
+            if (p.typ === 'rma') { obj = 'rma'; objId = p.rmaId; }
+            else {
+                obj = 'auction';
+                let blad = '';
+                for (const a of p.auftragi) {
+                    let id = null;
+                    try { id = await ksOdbAuctionId(a.url); } catch (e) { blad = (e && e.message) || String(e); continue; }
+                    if (id) { objId = id; gdzie = a.num; break; }
+                    blad = id === '' ? ('auftrag ' + a.num + ' nie istnieje (auction_Id = null)')
+                                     : ('na stronie auftragu ' + a.num + ' nie ma identyfikatora (sesja wygasła?)');
+                }
+                if (!objId) throw new Error(blad || 'nie odczytałem auftragu');
+            }
+            const koment = await ksOdbCzytajKomentarze(obj, objId);
+            const r = ksOdbOsoby(koment, p.otworzyl);
+            ksOdbCache[ob] = { stan: 'ok', obj: obj, objId: objId, gdzie: gdzie, osoby: r.osoby, dom: r.dom, zrodlo: r.zrodlo, ile: koment.length };
+        } catch (e) {
+            ksOdbCache[ob] = { stan: 'blad', blad: (e && e.message) || String(e) };
+        }
+    }
+    function ksOdbZaladujBrakujace() {
+        Object.keys(ksOdbPoz).forEach(function (k) {
+            const ob = ksOdbPoz[k].ob;
+            if (!ksOdbCache[ob]) { ksOdbCache[ob] = { stan: 'laduje' }; ksOdbKolejka.push(ob); }
+        });
+        while (ksOdbAktywne < 3 && ksOdbKolejka.length) {
+            const ob = ksOdbKolejka.shift();
+            ksOdbAktywne++;
+            ksOdbZaladuj(ob).catch(function () {}).then(function () {
+                ksOdbAktywne--;
+                ksOdbOdswiez();
+                ksOdbZaladujBrakujace();
+            });
+        }
+    }
+    function ksOdbSladAll() {
+        try { const o = JSON.parse(localStorage.getItem(KS_ODB_SLAD) || '{}'); return (o && typeof o === 'object') ? o : {}; }
+        catch (e) { return {}; }
+    }
+    function ksOdbSladWez(k) { return ksOdbSladAll()[k] || null; }
+    function ksOdbSladUstaw(k, v) {
+        try {
+            const o = ksOdbSladAll(), gr = Date.now() - KS_ODB_SLAD_DNI * 86400000;
+            Object.keys(o).forEach(function (x) { if (!o[x] || !(o[x].t > gr)) delete o[x]; });
+            o[k] = Object.assign({}, o[k] || {}, v);
+            localStorage.setItem(KS_ODB_SLAD, JSON.stringify(o));
+        } catch (e) {}
+    }
+    // ---- JEDNA osoba dla wszystkich pozycji (07.12.2026) ----
+    // Użytkownik: „jedna osoba do wszystkich pozycji — zazwyczaj jest ktoś z tego rynku, więc wybierze się jedną i na nią
+    // wszystko odbije”. Nad listą jedno pole wyboru i jeden guzik; przy pozycjach tylko stan odbicia i kto w nich pisał.
+    // Propozycja: osoba wskazana regułami ksOdbOsoby przy NAJWIĘKSZEJ liczbie pozycji. Dopóki nikt nie wybierze sam,
+    // propozycja nadąża za doczytywanymi pozycjami; nowa lista (inny zestaw pozycji) zaczyna wybór od nowa.
+    // inny: wybrana „inna osoba” (wyszukiwarka); loginInny/innyNazwa: osoba kliknięta w wynikach; innyTekst: treść pola.
+    const ksOdbGlob = { login: '', inny: false, loginInny: '', innyNazwa: '', innyTekst: '', recznie: false, st: '', stKol: '',
+                        biegnie: false, postep: '', sig: '' };
+
+    // Wszyscy z komentarzy pozycji listy: przy ilu pozycjach jest propozycją, przy ilu pisał(a), czy tylko księgował(a).
+    function ksOdbWszyscy() {
+        const m = {}, out = [];
+        Object.keys(ksOdbPoz).forEach(function (k) {
+            const c = ksOdbCache[ksOdbPoz[k].ob];
+            if (!c || c.stan !== 'ok') return;
+            c.osoby.forEach(function (o) {
+                let x = m[o.login];
+                if (!x) { x = m[o.login] = { login: o.login, nazwa: o.nazwa, prop: 0, poz: 0, ludzki: false }; out.push(x); }
+                x.poz++;
+                if (o.n) x.ludzki = true;
+                if (c.dom === o.login) x.prop++;
+            });
+        });
+        return out.sort(function (a, b) {
+            if (a.ludzki !== b.ludzki) return a.ludzki ? -1 : 1;
+            if (b.prop !== a.prop) return b.prop - a.prop;
+            if (b.poz !== a.poz) return b.poz - a.poz;
+            return String(a.nazwa).localeCompare(String(b.nazwa));
+        });
+    }
+    function ksOdbNazwa(login) {
+        const l = String(login || '').toLowerCase();
+        for (const ob of Object.keys(ksOdbCache)) {
+            const c = ksOdbCache[ob];
+            const o = c && c.osoby && c.osoby.find(function (x) { return String(x.login).toLowerCase() === l; });
+            if (o) return o.nazwa;
+        }
+        const z = ksOdbLudzie && ksOdbLudzie.find(function (x) { return x.login.toLowerCase() === l; });
+        return z ? z.nazwa : String(login || '');
+    }
+    // ---- Lista osób jak w polu „Responsible” prologistics (07.12.2026) ----
+    // Pole „Responsible” (select2 #responsible_uname, komponent employees_select.js z data-type="users_ext") bierze osoby
+    // z POST api/filtersOptions/?type[]=users_ext. Odpowiedź: options.users_ext = OBIEKT, którego KLUCZEM jest login
+    // („Muller” → Kathleen Muller, „RefundsCrownsKla” → Refunds Crowns+Klarna), a wartość ma value (nazwa), inactive,
+    // user_type_code, department_name. ~1490 wpisów, ~0,8 MB, ~0,4 s (odczyt w Chrome 07.12.2026). Jak pole na stronie
+    // pomijamy firmy kurierskie (data-exclude-user-types="1") i konta nieaktywne. Wczytujemy raz, przy pierwszym
+    // „inna osoba”; gdy się nie uda, zostaje wpisanie loginu ręcznie (jak przed wyszukiwarką).
+    let ksOdbLudzie = null, ksOdbLudzieBlad = '', ksOdbLudzieObietnica = null;
+    function ksOdbWczytajLudzi() {
+        if (ksOdbLudzie) return Promise.resolve(ksOdbLudzie);
+        if (ksOdbLudzieObietnica) return ksOdbLudzieObietnica;
+        ksOdbLudzieObietnica = (async function () {
+            const r = await fetch(BASE + '/api/filtersOptions/?type[]=users_ext', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
+                body: ''
+            });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            let j;
+            try { j = JSON.parse(await r.text()); } catch (e) { throw new Error('odpowiedź nie jest JSON-em (sesja wygasła?)'); }
+            const u = j && j.options && j.options.users_ext;
+            // Tablica zamiast obiektu = klucze to numery, nie loginy — wtedy nie zgadujemy.
+            if (!u || typeof u !== 'object' || Array.isArray(u)) throw new Error('nieoczekiwany kształt listy osób');
+            const out = [];
+            Object.keys(u).forEach(function (login) {
+                const v = u[login];
+                if (!v || !login || login === 'none') return;
+                if (String(v.inactive) === '1' || String(v.user_type_code) === '1') return;
+                const nazwa = String(v.value || login), dzial = String(v.department_name || '');
+                out.push({ login: login, nazwa: nazwa, dzial: dzial, szukaj: normalizeForMatch(nazwa + ' ' + login + ' ' + dzial) });
+            });
+            if (!out.length) throw new Error('lista osób jest pusta');
+            out.sort(function (a, b) { return a.nazwa.localeCompare(b.nazwa); });
+            ksOdbLudzie = out; ksOdbLudzieBlad = '';
+            return out;
+        })().catch(function (e) {
+            ksOdbLudzieBlad = (e && e.message) || String(e);
+            ksOdbLudzieObietnica = null;
+            throw e;
+        });
+        return ksOdbLudzieObietnica;
+    }
+    // Wszystkie słowa zapytania muszą wystąpić w nazwie, loginie albo dziale; najpierw dokładny login, potem nazwa od początku.
+    function ksOdbSzukaj(q) {
+        const sl = normalizeForMatch(q).split(' ').filter(Boolean);
+        if (!sl.length || !ksOdbLudzie) return [];
+        const nq = normalizeForMatch(q);
+        return ksOdbLudzie.filter(function (o) { return sl.every(function (s) { return o.szukaj.indexOf(s) >= 0; }); })
+            .map(function (o) {
+                const w = normalizeForMatch(o.login) === nq ? 0 : (normalizeForMatch(o.nazwa).indexOf(nq) === 0 ? 1 : 2);
+                return { o: o, w: w };
+            })
+            .sort(function (a, b) { return a.w - b.w || a.o.nazwa.localeCompare(b.o.nazwa); })
+            .slice(0, 40).map(function (x) { return x.o; });
+    }
+    // Wyniki pod polem wyszukiwarki — rysowane bez przerysowania paska (pole zostaje z kursorem).
+    function ksOdbWynikiPokaz(inp) {
+        const box = inp && inp.parentNode ? inp.parentNode.querySelector('.ks-odb-wyniki') : null;
+        if (!box) return;
+        const pokaz = function (h) { box.innerHTML = h; box.style.display = 'block'; };
+        const info = function (t, kol) { return '<div style="padding:4px 7px;color:' + (kol || '#6b7280') + ';">' + ksOdbH(t) + '</div>'; };
+        if (!ksOdbLudzie) {
+            if (ksOdbLudzieBlad && !ksOdbLudzieObietnica) {
+                pokaz(info('nie wczytałem listy osób (' + ksOdbLudzieBlad + ') — wpisz LOGIN ręcznie', '#b45309'));
+                return;
+            }
+            pokaz(info('wczytuję listę osób z prologistics…'));
+            // Po wczytaniu odświeżamy wyniki, o ile pole dalej jest na stronie i jego lista jest rozwinięta (pasek mógł się
+            // w międzyczasie przerysować albo ktoś ją schował). Nie patrzymy na fokus — karta w tle go nie dostaje.
+            const dalej = function () { if (inp.isConnected && box.style.display !== 'none') ksOdbWynikiPokaz(inp); };
+            ksOdbWczytajLudzi().then(dalej, dalej);
+            return;
+        }
+        const q = String(inp.value || '').trim();
+        if (q.length < 2) { pokaz(info('wpisz co najmniej 2 litery imienia, nazwiska, loginu albo działu')); return; }
+        const wyn = ksOdbSzukaj(q);
+        if (!wyn.length) { pokaz(info('nikogo nie znalazłem')); return; }
+        pokaz(wyn.map(function (o, i) {
+            return '<div class="ks-odb-wynik" data-login="' + ksOdbH(o.login) + '" data-nazwa="' + ksOdbH(o.nazwa) + '"'
+                 + ' style="padding:3px 7px;cursor:pointer;white-space:nowrap;' + (i === 0 ? 'background:#ede9fe;' : '') + '">'
+                 + ksOdbH(o.nazwa) + ' <span style="color:#6b7280;">(' + ksOdbH(o.login) + (o.dzial ? ' · ' + ksOdbH(o.dzial) : '') + ')</span></div>';
+        }).join(''));
+    }
+    function ksOdbWynikiSchowaj(el) {
+        el.querySelectorAll('.ks-odb-wyniki').forEach(function (b) { b.style.display = 'none'; });
+    }
+    function ksOdbWybierzInnego(login, nazwa) {
+        const g = ksOdbGlob;
+        Object.assign(g, { recznie: true, inny: true, loginInny: login, innyNazwa: nazwa, innyTekst: nazwa + ' (' + login + ')', st: '' });
+        const a = document.activeElement;
+        if (a && a.blur) a.blur();
+        ksOdbOdswiez();
+    }
+    function ksOdbKiedy(t) {
+        const d = new Date(t), p = function (n) { return (n < 10 ? '0' : '') + n; };
+        return p(d.getDate()) + '.' + p(d.getMonth() + 1) + ' ' + ksGodz(t);
+    }
+    // Ile komentarzy z tym tekstem z OSTATNICH 7 DNI (jak ksEskalacjaJuzJest): krótkie prośby („Please add solution”)
+    // wracają w tej samej sprawie przy kolejnych zwrotach, a stara prośba nie może blokować nowego odbicia. Komentarz
+    // bez czytelnej daty liczymy zawsze — lepiej zapytać o dubel niż go zrobić.
+    const KS_ODB_DUBEL_DNI = 7;
+    function ksOdbIleZTekstem(koment, tekst) {
+        const sz = normalizeSpaces(tekst).toLowerCase();
+        if (!sz) return 0;
+        const gr = Date.now() - KS_ODB_DUBEL_DNI * 86400000;
+        return koment.filter(function (k) {
+            if (String(k.tekst || '').toLowerCase().indexOf(sz) < 0) return false;
+            const t = Date.parse(String(k.data || '').slice(0, 19).replace(' ', 'T'));
+            return !isFinite(t) || t >= gr;
+        }).length;
+    }
+    // Osoba znana z komentarzy którejkolwiek sprawy tej listy — po loginie albo po imieniu i nazwisku.
+    function ksOdbZnany(tekst) {
+        const t = normalizeForMatch(tekst);
+        if (!t) return null;
+        for (const ob of Object.keys(ksOdbCache)) {
+            const c = ksOdbCache[ob];
+            const o = c && c.osoby && c.osoby.find(function (x) { return normalizeForMatch(x.login) === t || normalizeForMatch(x.nazwa) === t; });
+            if (o) return o;
+        }
+        return null;
+    }
+    // Login do odbicia (wspólny dla listy). „Inna osoba”: login osoby wybranej w wyszukiwarce. Tylko gdy listy osób nie
+    // dało się wczytać, liczy się tekst wpisany ręcznie (login albo imię i nazwisko kogoś z komentarzy listy).
+    // Loginy bywają ze spacją („Katrin Weirich”, 16267448), więc spacja sama w sobie nie jest błędem.
+    function ksOdbLogin() {
+        const g = ksOdbGlob;
+        if (!g.inny) return String(g.login || '').trim();
+        if (g.loginInny) return g.loginInny;
+        if (ksOdbLudzie || !ksOdbLudzieBlad) return '';
+        const t = String(g.innyTekst || '').trim(), o = ksOdbZnany(t);
+        return o ? o.login : t;
+    }
+    function ksOdbLoginBlad(login) {
+        const g = ksOdbGlob;
+        if (!login) return g.inny ? 'wybierz osobę z wyszukiwarki (wpisz kilka liter i kliknij osobę na liście)' : 'wybierz osobę';
+        if (g.inny && !g.loginInny && !/^[\p{L}\p{N}][\p{L}\p{N} _.+\-]{1,59}$/u.test(login)) return '„' + login + '” nie wygląda na login prologistics (np. Muller)';
+        return '';
+    }
+    function ksOdbPropozycja() {
+        if (ksOdbGlob.recznie) return;
+        // Tylko ktoś, kto w sprawach PISAŁ — osoby wyłącznie z komentarzy księgowania nie proponujemy.
+        const ws = ksOdbWszyscy().filter(function (o) { return o.ludzki; });
+        ksOdbGlob.inny = false;
+        ksOdbGlob.login = ws[0] ? ws[0].login : '';
+    }
+    function ksOdbW(k) {
+        const p = ksOdbPoz[k];
+        return ksOdbWybor[k] || (ksOdbWybor[k] = { tekst: p ? ksOdbTekst(p) : '', st: '', stKol: '' });
+    }
+    // Pozycja listy: komentarz, który pójdzie, kto w niej pisał i stan odbicia.
+    function ksOdbHtml(k) {
+        const p = ksOdbPoz[k];
+        if (!p) return '';
+        const c = ksOdbCache[p.ob];
+        const gdzie = p.typ === 'rma' ? 'ticketu' : 'auftragu';
+        if (!c || c.stan === 'laduje') return '<span style="color:#6b7280;">👤 czytam komentarze ' + gdzie + '…</span>';
+        if (c.stan === 'blad')
+            return '<span style="color:#b45309;">👤 nie odczytałem komentarzy ' + gdzie + ': ' + ksOdbH(c.blad) + ' — tej pozycji nie odbiję</span>'
+                 + ' <a href="#" data-ks-odb="znowu" style="color:#2563eb;">↻ jeszcze raz</a>';
+        const w = ksOdbW(k), s = ksOdbSladWez(k);
+        const naGdzie = p.typ === 'rma' ? 'ticket' : ('auftrag #' + ksOdbH(c.gdzie));
+        const pis = c.osoby.filter(function (o) { return o.n; }).map(function (o) { return ksOdbH(o.nazwa); });
+        const pisali = '<span style="color:#9ca3af;" title="Osoby z komentarzy ' + gdzie + ' (bez systemu, botów, klienta i Ciebie)"> · pisali: '
+                     + (pis.length ? pis.slice(0, 4).join(', ') + (pis.length > 4 ? '…' : '') : '—') + '</span>';
+        if (w.wysylam) return '<span style="color:#6b7280;">⏳ ' + naGdzie + ': ' + ksOdbH(w.st || 'wysyłam…') + '</span>';
+        if (s && s.stan !== 'blad') {
+            const os = '<b>' + ksOdbH(s.osoba || s.login) + '</b>';
+            const dalej = ' · <a href="#" data-ks-odb="ponownie" style="color:#2563eb;" title="Odbija tę jedną pozycję na osobę wybraną nad listą">odbij jeszcze raz…</a>';
+            if (s.stan === 'ok')
+                return '<span style="color:#16a34a;">✔ ' + naGdzie + ' odbity na ' + os + ' (' + ksOdbH(ksOdbKiedy(s.t)) + ')</span>' + dalej;
+            return '<span style="color:#b45309;">❓ ' + naGdzie + ': odbicie na ' + os + ' wysłane ' + ksOdbH(ksOdbKiedy(s.t))
+                 + ', komentarza jeszcze nie widać' + (s.blad ? ' (' + ksOdbH(s.blad) + ')' : '') + ' — nie wysyłaj drugi raz</span>'
+                 + ' · <a href="#" data-ks-odb="sprawdz" style="color:#2563eb;">sprawdź teraz</a>' + dalej;
+        }
+        const st = w.st || (s && s.blad ? ('✖ odbicie nie poszło: ' + s.blad) : '');
+        // Pominięta przy „Odbij wszystkie”, bo ta prośba już stoi (ostatnie 7 dni) — pojedynczo da się odbić po pytaniu.
+        const mimo = (w.dubel && w.dubel === normalizeSpaces(w.tekst || ''))
+            ? ' · <a href="#" data-ks-odb="mimo" style="color:#2563eb;" title="Odbija tę pozycję na osobę wybraną nad listą, choć taki komentarz już jest">odbij mimo to…</a>' : '';
+        return '<span style="color:#6b7280;">👤 ' + naGdzie + ' ← „' + ksOdbH(w.tekst) + '”</span>' + pisali
+             + (st ? ' <span style="color:' + (w.stKol || '#b45309') + ';">' + ksOdbH(st) + '</span>' : '') + mimo;
+    }
+    // Pozycje do odbicia: komentarze odczytane, bez wysłanego odbicia (albo z nieudanym), tekst nie pominięty jako dubel.
+    function ksOdbGotowe() {
+        return Object.keys(ksOdbPoz).filter(function (k) {
+            const c = ksOdbCache[ksOdbPoz[k].ob], w = ksOdbW(k), s = ksOdbSladWez(k);
+            const t = normalizeSpaces(w.tekst || '');
+            return c && c.stan === 'ok' && !w.wysylam && !!t && t !== w.dubel && (!s || s.stan === 'blad');
+        });
+    }
+    // Pasek nad listą: wybór osoby i guzik.
+    function ksOdbPasekHtml() {
+        const g = ksOdbGlob, klucze = Object.keys(ksOdbPoz), n = klucze.length;
+        if (!n) return '';
+        const lad = klucze.filter(function (k) { const c = ksOdbCache[ksOdbPoz[k].ob]; return !c || c.stan === 'laduje'; }).length;
+        const got = ksOdbGotowe().length, ws = ksOdbWszyscy();
+        const zazn = function (v) { return (!g.inny && g.login === v) ? ' selected' : ''; };
+        let sel = '<select class="ks-odb-kto" style="font-size:11px;max-width:380px;"' + (g.biegnie ? ' disabled' : '') + '>';
+        if (!g.inny && !g.login) sel += '<option value="" selected>' + (lad ? '— czekam na komentarze… —' : '— wybierz osobę —') + '</option>';
+        ws.forEach(function (o) {
+            sel += '<option value="' + ksOdbH(o.login) + '"' + zazn(o.login) + '>' + ksOdbH(o.nazwa) + ' (' + ksOdbH(o.login) + ')'
+                 + (!o.ludzki ? ' — tylko księgowanie' : (o.prop ? ' — propozycja przy ' + o.prop + ' poz.' : ' — pisze przy ' + o.poz + ' poz.'))
+                 + '</option>';
+        });
+        sel += '<option value="__inny"' + (g.inny ? ' selected' : '') + '>✎ inna osoba — szukaj w prologistics…</option></select>';
+        // Jakie komentarze pójdą: każdy tekst z liczbą pozycji („Please open ticket for refund” ×15, „Please add solution” ×2).
+        const teksty = {};
+        klucze.forEach(function (k) { const t = ksOdbW(k).tekst; teksty[t] = (teksty[t] || 0) + 1; });
+        const kom = 'komentarz ' + Object.keys(teksty).map(function (t) { return '„' + t + '”' + (Object.keys(teksty).length > 1 ? ' ×' + teksty[t] : ''); }).join(', ');
+        const login = ksOdbLogin();
+        const moze = got && !!login && !g.biegnie;
+        // „Inna osoba”: wyszukiwarka jak pole „Responsible” w prologistics — wpisujesz kilka liter, klikasz osobę z listy.
+        // Bez listy osób (nie wczytała się) pole przyjmuje wpisany login.
+        const szuk = '<span class="ks-odb-szuk" style="position:relative;display:' + (g.inny ? 'inline-block' : 'none') + ';">'
+             + '<input class="ks-odb-login" type="text" autocomplete="off" value="' + ksOdbH(g.innyTekst) + '"'
+             + ' placeholder="szukaj: imię, nazwisko, login albo dział…" title="Wpisz kilka liter i kliknij osobę na liście"'
+             + ' style="width:250px;font-size:11px;' + (g.loginInny ? 'border:1px solid #16a34a;background:#f0fdf4;' : '') + '"'
+             + (g.biegnie ? ' disabled' : '') + '>'
+             + '<div class="ks-odb-wyniki" style="display:none;position:absolute;top:100%;left:0;z-index:1000001;min-width:380px;max-height:260px;'
+             + 'overflow:auto;background:#fff;border:1px solid #9ca3af;border-radius:4px;box-shadow:0 4px 12px rgba(0,0,0,.18);font-size:11px;"></div>'
+             + '</span>';
+        return '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;padding:5px 7px;background:#f5f3ff;border:1px solid #ddd6fe;border-radius:5px;">'
+             + '<span style="color:#5b21b6;font-weight:bold;">👤 Odbij wszystkie na:</span>' + sel + szuk
+             + '<button type="button" data-ks-odb="zbiorczo"' + (moze ? '' : ' disabled')
+             + ' title="Każda pozycja: komentarz + przepięcie odpowiedzialnego (prologistics wysyła tej osobie maila)"'
+             + ' style="padding:2px 9px;font-size:11px;background:' + (moze ? '#7c3aed' : '#c4b5fd') + ';color:#fff;border:none;border-radius:4px;cursor:' + (moze ? 'pointer' : 'default') + ';">'
+             + (g.biegnie ? ('⏳ odbijam ' + ksOdbH(g.postep) + '…') : ('↪ Odbij wszystkie (' + got + ')')) + '</button>'
+             + '<span style="color:#6b7280;">' + ksOdbH(kom) + (lad ? ' · czytam komentarze (' + lad + ' z ' + n + ')…' : '') + '</span>'
+             + '</div>'
+             + (g.st ? '<div style="color:' + (g.stKol || '#b45309') + ';margin-top:2px;">' + ksOdbH(g.st) + '</div>' : '');
+    }
+    function ksOdbGuzikStan() {
+        const zb = document.querySelector('#tm-t-issue-report .ks-odb-zb');
+        const b = zb && zb.querySelector('[data-ks-odb="zbiorczo"]');
+        if (!b || ksOdbGlob.biegnie) return;
+        const moze = !!ksOdbGotowe().length && !!ksOdbLogin();
+        b.disabled = !moze;
+        b.style.background = moze ? '#7c3aed' : '#c4b5fd';
+        b.style.cursor = moze ? 'pointer' : 'default';
+    }
+    function ksOdbOdswiez() {
+        const el = document.getElementById('tm-t-issue-report');
+        if (!el) return;
+        ksOdbPropozycja();
+        el.querySelectorAll('.ks-odb[data-k]').forEach(function (box) { box.innerHTML = ksOdbHtml(box.getAttribute('data-k')); });
+        const zb = el.querySelector('.ks-odb-zb');
+        if (zb) {
+            const a = document.activeElement;
+            // Nie przerysowujemy paska, gdy ktoś w nim pisze albo ma otwarte pole wyboru — zgubiłby kursor i wpisany tekst.
+            if (a && zb.contains(a) && /^(INPUT|SELECT)$/.test(a.tagName) && !ksOdbGlob.biegnie) return;
+            zb.innerHTML = ksOdbPasekHtml();
+        }
+    }
+    // Jedno odbicie jednej pozycji na podany login. Login sprawdza wołający (ksOdbZbiorczo / ksOdbJeszczeRaz).
+    async function ksOdbWyslij(k, login, opt) {
+        opt = opt || {};
+        const p = ksOdbPoz[k], c = p ? ksOdbCache[p.ob] : null;
+        if (!p || !c || c.stan !== 'ok' || !login) return false;
+        const w = ksOdbW(k);
+        if (w.wysylam) return false;
+        const ust = function (m, kol) { w.st = m; w.stKol = kol || '#b45309'; ksOdbOdswiez(); };
+        const tekst = normalizeSpaces(w.tekst || '');
+        if (!tekst) return false;
+        const osoba = ksOdbNazwa(login), gdzie = p.typ === 'rma' ? ('ticket ' + p.rmaId) : ('auftrag ' + c.gdzie);
+        w.wysylam = true;
+        try {
+            ust('czytam komentarze przed odbiciem…', '#6b7280');
+            // Stan na świeżo PRZED zapisem: ten sam komentarz już stoi → nie dublujemy (odbicie wysłane wcześniej,
+            // np. w drugiej karcie, albo ręcznie).
+            let przed;
+            try { przed = await ksOdbCzytajKomentarze(c.obj, c.objId); }
+            catch (e) { w.wysylam = false; ust('nie odczytałem komentarzy przed odbiciem (' + ((e && e.message) || e) + ') — nic nie wysłałem'); return false; }
+            const ile = ksOdbIleZTekstem(przed, tekst);
+            if (ile) {
+                // Zbiorczo nie dublujemy; pozycja wypada z „do odbicia” (pojedynczo da się wysłać po pytaniu).
+                if (opt.zbiorczo) { w.dubel = tekst; w.wysylam = false; ust('pominięte — komentarz o tej treści już jest w sprawie'); return false; }
+                if (!confirm('Komentarz o tej treści już jest w sprawie (' + gdzie + ').\nWysłać odbicie mimo to?')) { w.wysylam = false; ust('nie wysłane — taki komentarz już jest'); return false; }
+            }
+            ksOdbSladUstaw(k, { login: login, osoba: osoba, tekst: tekst, t: Date.now(), stan: 'wysl', blad: '' });
+            ust('wysyłam odbicie na ' + osoba + '…', '#6b7280');
+            const enc = function (v) { return encodeURIComponent(v).replace(/%20/g, '+'); };
+            let r;
+            try {
+                r = await fetch(BASE + '/js_backend.php', {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8', 'x-requested-with': 'XMLHttpRequest', 'accept': '*/*' },
+                    body: 'fn=reassignComment&username=' + enc(login) + '&obj=' + enc(c.obj) + '&obj_id=' + enc(c.objId)
+                        + '&comment=' + enc(tekst) + '&field=responsible'
+                });
+            } catch (e) {
+                // Zapytanie mogło dojść — to nie jest „nie poszło”. Bez kontroli nie ponawiamy.
+                ksOdbSladUstaw(k, { stan: 'niepotw', blad: 'zapytanie przerwane: ' + ((e && e.message) || e) });
+                try { ksLog('odbicie', '❓ ' + gdzie + ' (zam. ' + p.order + ') → ' + login + ': zapytanie przerwane — ' + ((e && e.message) || e)); } catch (e2) {}
+                w.st = '';
+                return false;
+            }
+            if (!r || !r.ok) {
+                const b = 'HTTP ' + (r ? r.status : '?');
+                ksOdbSladUstaw(k, { stan: 'blad', blad: b });
+                try { ksLog('odbicie', '✖ ' + gdzie + ' (zam. ' + p.order + ') → ' + login + ': ' + b); } catch (e2) {}
+                w.st = '';
+                return false;
+            }
+            ust('wysłane — sprawdzam, czy komentarz stoi…', '#6b7280');
+            let widac = false;
+            for (const ms of [1200, 2500, 4000]) {
+                await sleep(ms);
+                try { if (ksOdbIleZTekstem(await ksOdbCzytajKomentarze(c.obj, c.objId), tekst) > ile) { widac = true; break; } } catch (e) {}
+            }
+            ksOdbSladUstaw(k, { stan: widac ? 'ok' : 'niepotw', blad: '' });
+            try { ksLog('odbicie', (widac ? '✔ ' : '❓ ') + gdzie + ' (zam. ' + p.order + ', ' + p.kwota + ') odbity na ' + login
+                        + (widac ? ' — komentarz widać' : ' — komentarza jeszcze nie widać')); } catch (e2) {}
+            w.st = '';
+            return widac;
+        } finally {
+            w.wysylam = false;
+            ksOdbOdswiez();
+        }
+    }
+    async function ksOdbSprawdz(k) {
+        const p = ksOdbPoz[k], c = p ? ksOdbCache[p.ob] : null, s = ksOdbSladWez(k), w = ksOdbW(k);
+        if (!p || !c || c.stan !== 'ok' || !s) return;
+        try {
+            if (ksOdbIleZTekstem(await ksOdbCzytajKomentarze(c.obj, c.objId), s.tekst)) { ksOdbSladUstaw(k, { stan: 'ok', blad: '' }); w.st = ''; }
+            else { w.st = 'komentarza dalej nie widać'; w.stKol = '#b45309'; }
+        } catch (e) { w.st = 'nie odczytałem komentarzy: ' + ((e && e.message) || e); w.stKol = '#b45309'; }
+        ksOdbOdswiez();
+    }
+    // Pytanie o login wpisany ręcznie (lista osób się nie wczytała), którego nie ma w komentarzach listy — nie umiemy go
+    // sprawdzić. Osoba kliknięta w wyszukiwarce pochodzi z listy prologistics, więc o nią nie pytamy.
+    function ksOdbUwagaNieznany(login) {
+        return (ksOdbGlob.inny && !ksOdbGlob.loginInny && !ksOdbZnany(login))
+            ? '\n\nUWAGA: „' + login + '” nie występuje w komentarzach spraw z tej listy. To musi być LOGIN z prologistics'
+              + ' (taki jak przy komentarzach tej osoby), nie imię i nazwisko.'
+            : '';
+    }
+    async function ksOdbZbiorczo() {
+        const g = ksOdbGlob;
+        if (g.biegnie) return;
+        const ust = function (m, kol) { g.st = m; g.stKol = kol || '#b45309'; ksOdbOdswiez(); };
+        const lista = ksOdbGotowe();
+        if (!lista.length) { ust('nie ma pozycji do odbicia'); return; }
+        const login = ksOdbLogin(), blad = ksOdbLoginBlad(login);
+        if (blad) { ust(blad); return; }
+        const osoba = ksOdbNazwa(login);
+        if (!confirm('Odbić ' + lista.length + ' poz. na ' + osoba + (osoba !== login ? ' (' + login + ')' : '') + '?\n'
+                     + 'Każda pozycja: komentarz + przepięcie odpowiedzialnego — prologistics wyśle tej osobie maila.'
+                     + ksOdbUwagaNieznany(login))) return;
+        g.biegnie = true; g.st = '';
+        let ok = 0, i = 0;
+        try {
+            for (const k of lista) {
+                i++; g.postep = i + '/' + lista.length; ksOdbOdswiez();
+                if (await ksOdbWyslij(k, login, { zbiorczo: true })) ok++;
+            }
+        } finally { g.biegnie = false; g.postep = ''; }
+        ust('odbite na ' + osoba + ': ' + ok + ' z ' + lista.length + (ok < lista.length ? ' — reszta: stan przy pozycjach' : ''),
+            ok === lista.length ? '#16a34a' : '#b45309');
+        try { ksLog('odbicie', 'zbiorczo na ' + login + ': ' + lista.length + ' poz., komentarz widać przy ' + ok); } catch (e) {}
+    }
+    async function ksOdbJeszczeRaz(k) {
+        const login = ksOdbLogin(), blad = ksOdbLoginBlad(login);
+        if (blad) { ksOdbGlob.st = blad; ksOdbGlob.stKol = '#b45309'; ksOdbOdswiez(); return; }
+        const s0 = ksOdbSladWez(k);
+        if (!confirm('Ta pozycja była już odbita' + (s0 ? ' na ' + (s0.osoba || s0.login) + ' (' + ksOdbKiedy(s0.t) + ')' : '')
+                     + '.\nOdbić ją jeszcze raz na ' + ksOdbNazwa(login) + '?' + ksOdbUwagaNieznany(login))) return;
+        await ksOdbWyslij(k, login, {});
+    }
+    // Pozycja pominięta przy „Odbij wszystkie” (prośba już stoi) — pojedynczo; o dubel pyta ksOdbWyslij.
+    async function ksOdbMimo(k) {
+        const login = ksOdbLogin(), blad = ksOdbLoginBlad(login);
+        if (blad) { ksOdbGlob.st = blad; ksOdbGlob.stKol = '#b45309'; ksOdbOdswiez(); return; }
+        const uw = ksOdbUwagaNieznany(login);
+        if (uw && !confirm('Odbić tę pozycję na ' + ksOdbNazwa(login) + '?' + uw)) return;
+        const w = ksOdbW(k);
+        w.dubel = '';
+        await ksOdbWyslij(k, login, {});
+    }
+    // Obsługa zdarzeń raz na kontener (innerHTML listy się zmienia, sam kontener zostaje).
+    function ksOdbPodlacz(el) {
+        if (!el.__ksOdb) {
+            el.__ksOdb = true;
+            el.addEventListener('click', function (ev) {
+                const a = ev.target && ev.target.closest ? ev.target.closest('[data-ks-odb]') : null;
+                if (!a || !el.contains(a)) return;
+                ev.preventDefault();
+                const co = a.getAttribute('data-ks-odb');
+                if (co === 'zbiorczo') { if (!a.disabled) ksOdbZbiorczo(); return; }
+                const box = a.closest('.ks-odb');
+                const k = box ? box.getAttribute('data-k') : '';
+                const p = ksOdbPoz[k];
+                if (!p) return;
+                if (co === 'sprawdz') ksOdbSprawdz(k);
+                else if (co === 'ponownie') ksOdbJeszczeRaz(k);
+                else if (co === 'mimo') ksOdbMimo(k);
+                else if (co === 'znowu') { delete ksOdbCache[p.ob]; ksOdbZaladujBrakujace(); ksOdbOdswiez(); }
+            });
+            const zmiana = function (ev) {
+                const t = ev.target, g = ksOdbGlob;
+                if (!t || !t.classList || !t.closest || !t.closest('.ks-odb-zb')) return;
+                if (t.classList.contains('ks-odb-kto')) {
+                    if (ev.type !== 'change') return;
+                    g.recznie = true;
+                    g.inny = t.value === '__inny';
+                    if (!g.inny) g.login = t.value;
+                    else ksOdbWczytajLudzi().catch(function () {});     // lista osób zaczyna się wczytywać od razu
+                    g.st = '';
+                    t.blur();
+                    ksOdbOdswiez();
+                    if (g.inny) { const li = el.querySelector('.ks-odb-zb .ks-odb-login'); if (li) { li.focus(); ksOdbWynikiPokaz(li); } }
+                } else if (t.classList.contains('ks-odb-login')) {
+                    if (ev.type === 'input') {
+                        g.innyTekst = String(t.value || '');
+                        // Zmiana tekstu po wyborze = wybór nieważny, dopóki nie klikniesz osoby znowu.
+                        if (g.loginInny && g.innyTekst !== g.innyNazwa + ' (' + g.loginInny + ')') { g.loginInny = ''; g.innyNazwa = ''; }
+                        ksOdbWynikiPokaz(t);
+                        // Pasek nie przerysowuje się, gdy w nim piszesz — sam guzik musi jednak od razu wiedzieć, czy jest osoba.
+                        ksOdbGuzikStan();
+                    } else ksOdbOdswiez();
+                }
+            };
+            el.addEventListener('change', zmiana);
+            el.addEventListener('input', zmiana);
+            // Wyszukiwarka: lista wyników pod polem; wybór myszą (mousedown — przed utratą fokusu) albo Enterem (pierwszy wynik).
+            el.addEventListener('focusin', function (ev) {
+                const t = ev.target;
+                if (t && t.classList && t.classList.contains('ks-odb-login')) ksOdbWynikiPokaz(t);
+            });
+            el.addEventListener('focusout', function (ev) {
+                const t = ev.target;
+                if (t && t.classList && t.classList.contains('ks-odb-login')) setTimeout(function () { ksOdbWynikiSchowaj(el); }, 200);
+            });
+            el.addEventListener('mousedown', function (ev) {
+                const r = ev.target && ev.target.closest ? ev.target.closest('.ks-odb-wynik') : null;
+                if (!r || !el.contains(r)) return;
+                ev.preventDefault();
+                ksOdbWybierzInnego(r.getAttribute('data-login'), r.getAttribute('data-nazwa'));
+            });
+            el.addEventListener('mouseover', function (ev) {
+                const r = ev.target && ev.target.closest ? ev.target.closest('.ks-odb-wynik') : null;
+                if (!r) return;
+                [...r.parentNode.children].forEach(function (x) { x.style.background = x === r ? '#ede9fe' : ''; });
+            });
+            el.addEventListener('keydown', function (ev) {
+                const t = ev.target;
+                if (!t || !t.classList || !t.classList.contains('ks-odb-login')) return;
+                if (ev.key === 'Escape') { ksOdbWynikiSchowaj(el); return; }
+                if (ev.key !== 'Enter') return;
+                ev.preventDefault();
+                const r = t.parentNode && t.parentNode.querySelector('.ks-odb-wynik');
+                if (r) ksOdbWybierzInnego(r.getAttribute('data-login'), r.getAttribute('data-nazwa'));
+                else { t.blur(); ksOdbOdswiez(); }
+            });
+        }
+        // Inny zestaw pozycji = inna lista (np. inny rynek) — wybór osoby zaczyna się od nowa.
+        const sig = Object.keys(ksOdbPoz).sort().join(',');
+        if (sig !== ksOdbGlob.sig) Object.assign(ksOdbGlob, { login: '', inny: false, loginInny: '', innyNazwa: '', innyTekst: '',
+                                                               recznie: false, st: '', sig: sig });
+        ksOdbZaladujBrakujace();
+        ksOdbOdswiez();
+    }
+
     // v3.35: po zaksięgowaniu całości buduje listę zadań do wykonania RĘCZNIE:
     //  (A) Auftragi/zamówienia bez ticketu lub z błędem wyszukiwania,
     //  (B) Tickety wymagające ręcznego reassign (od v3.35 nie robimy auto-reassign),
@@ -9369,6 +10122,10 @@
     function updateIssueReport() {
         const el = document.getElementById('tm-t-issue-report');
         if (!el) return;
+        // Odbicia (07.12.2026): pozycje rejestrują się na nowo przy każdym rysowaniu; sprawy, których komentarzy
+        // nie udało się odczytać, dostają przy nim drugą szansę.
+        ksOdbPoz = {};
+        Object.keys(ksOdbCache).forEach(function (ob) { if (ksOdbCache[ob] && ksOdbCache[ob].stan === 'blad') delete ksOdbCache[ob]; });
         if (!Array.isArray(previewRows) || !previewRows.length) { el.innerHTML = ''; return; }
 
         const noTicket = [];
@@ -9403,6 +10160,8 @@
 
         let html = '<div style="margin-top:10px;padding:8px 10px;border:1px solid #f59e0b;border-radius:6px;background:#fffbeb;">';
         html += `<div style="font-weight:bold;color:#b45309;margin-bottom:6px;">📋 Do wykonania ręcznie (${noTicket.length + manualReassign.length + niepotw.length})</div>`;
+        // Pasek odbić zbiorczych — wypełnia go ksOdbOdswiez (pusty, gdy przy żadnej pozycji odbicia nie ma).
+        html += `<div class="ks-odb-zb" style="margin:0 0 6px 0;font-size:11px;"></div>`;
 
         if (niepotw.length) {
             html += `<div style="font-weight:bold;color:#92400e;margin-top:4px;">❓ Zapis wysłany, nie widać go (${niepotw.length}) — `
@@ -9430,25 +10189,38 @@
             for (const row of noTicket) {
                 const kwota = row.amount != null ? String(row.amount) : '';
                 const data = row.bookingDate || '';
-                html += `<li style="margin:2px 0;"><strong>${row.orderNumber}</strong>${auftragLinks(row)} — <strong>${kwota}</strong> — ${data} — <span style="color:#dc2626;">${row.error || 'brak ticketu'}</span></li>`;
+                // Odbicie na auftragu tylko przy prawdziwym braku ticketu (nie przy skasowanym auftragu ani błędzie
+                // wyszukiwania). Pudełko NIE ma <strong> ani odnośników do auction.php — moduł Marketplace
+                // (ksLinkiAuftragow) czyta z tej pozycji pierwszy <strong> (numer zamówienia) i linki do auftragów.
+                const bezT = (row.reportType === 'no_ticket' || /brak\s+ticketu|nie\s+znaleziono\s+ticketu/i.test(String(row.error || '')))
+                    && !/deleted/i.test(String(row.error || ''));
+                const odb = bezT ? ksOdbPozycja(row, 'auf') : '';
+                html += `<li style="margin:2px 0;"><strong>${row.orderNumber}</strong>${auftragLinks(row)} — <strong>${kwota}</strong> — ${data} — <span style="color:#dc2626;">${row.error || 'brak ticketu'}</span>${odb}</li>`;
             }
             html += '</ul>';
         }
 
         if (manualReassign.length) {
-            html += `<div style="font-weight:bold;color:#92400e;margin-top:4px;">Reassign ręcznie (${manualReassign.length}):</div><ul style="margin:4px 0 6px 18px;padding:0;">`;
+            // 07.12.2026: od tej wersji przebieg NIE dopisuje „Please add solution / article” — robi to odbicie z tej listy.
+            html += `<div style="font-weight:bold;color:#92400e;margin-top:4px;">Brak Solution / artykułu — odbij ticket (${manualReassign.length}):</div><ul style="margin:4px 0 6px 18px;padding:0;">`;
             for (const row of manualReassign) {
                 const esc = row.escalation || {};
-                const who = esc.reassignedTo ? `→ <strong>${esc.reassignedTo}</strong>` : '→ <em>sprawdź kto otworzył ticket</em>';
-                const booked = row.booked ? 'zaksięgowano' : '<span style="color:#dc2626;">⚠️ NIE zaksięgowano — dodaj Solution</span>';
+                const brakArt = esc.commentText === 'Please add article';
+                const booked = row.booked ? 'zaksięgowano'
+                    : `<span style="color:#dc2626;">⚠️ NIE zaksięgowano — ${brakArt ? 'brak artykułu na tickecie' : 'brak Solution'}</span>`;
                 const cat = row.escalationKind === 'category_check' ? ' | sprawdź kategorię (auto „A")' : '';
-                html += `<li style="margin:2px 0;"><strong>${row.orderNumber}</strong> — ${ticketLink(row)} — kliknij <strong>Reassign</strong> ${who} | ${booked}${cat}</li>`;
+                // 07.12.2026: zamiast „kliknij Reassign → osoba otwierająca” — wybór osoby z komentarzy ticketu i guzik odbicia.
+                // Bez numeru ticketu pudełka nie ma — zostaje stara podpowiedź.
+                const odb = ksOdbPozycja(row, 'rma');
+                const who = odb ? '' : (' — kliknij <strong>Reassign</strong> ' + (esc.reassignedTo ? `→ <strong>${esc.reassignedTo}</strong>` : '→ <em>sprawdź kto otworzył ticket</em>'));
+                html += `<li style="margin:2px 0;"><strong>${row.orderNumber}</strong> — ${ticketLink(row)}${who} | ${booked}${cat}${odb}</li>`;
             }
             html += '</ul>';
         }
 
         html += '</div>';
         el.innerHTML = html;
+        ksOdbPodlacz(el);
     }
 
     panel.querySelector('#tm-t-check-btn').onclick = async () => {
@@ -9852,15 +10624,18 @@
                         previewRows[i].fallbackReason = bookResult.fallbackReason;
                         const esc = bookResult.escalation || {};
                         const reasonCode = bookResult.noSolutionReason || bookResult.fallbackReason || '';
-                        const reasonShort = reasonCode === 'no_credit_note_items' ? 'brak credit note' : 'brak Solution=7';
+                        const reasonShort = esc.commentText === 'Please add article' ? 'brak artykułu'
+                                          : (reasonCode === 'no_credit_note_items' ? 'brak credit note' : 'brak Solution=7');
                         const detail = bookResult.noSolutionReasonText ? ` — <em>${bookResult.noSolutionReasonText}</em>` : '';
                         const who = esc.reassigned ? esc.reassignedTo : (esc.openedBy || '?');
+                        // 07.12.2026: osobę wybiera się na liście „Do wykonania ręcznie” — bez „→ osoba otwierająca”.
+                        const doKogo = esc.komentarzZListy ? '' : ` → <strong>${who}</strong>`;
                         if (bookResult.escalationKind === 'category_check') {
-                            logRow.innerHTML = `✅+⚠️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — Ticket #${previewRows[i].ticketId} zaksięgowano${describeSplitInfo(bookResult.verifySplitInfo)} — uzupełniono kategorię (A), sprawdź: ${describeEscalation(esc)} → <strong>${who}</strong>`;
+                            logRow.innerHTML = `✅+⚠️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — Ticket #${previewRows[i].ticketId} zaksięgowano${describeSplitInfo(bookResult.verifySplitInfo)} — uzupełniono kategorię (A), sprawdź: ${describeEscalation(esc)}${doKogo}`;
                         } else if (bookResult.fallbackUsed && bookResult.verified) {
-                            logRow.innerHTML = `✅+⚠️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — Ticket #${previewRows[i].ticketId} zaksięg. na pierwszej pozycji (${reasonShort})${describeSplitInfo(bookResult.verifySplitInfo)} + ESKALACJA: ${describeEscalation(esc)} → <strong>${who}</strong>`;
+                            logRow.innerHTML = `✅+⚠️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — Ticket #${previewRows[i].ticketId} zaksięg. na pierwszej pozycji (${reasonShort})${describeSplitInfo(bookResult.verifySplitInfo)} + ESKALACJA: ${describeEscalation(esc)}${doKogo}`;
                         } else {
-                            logRow.innerHTML = `⚠️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — Ticket #${previewRows[i].ticketId} ESKALACJA bez zaksięg. (${reasonShort}${detail}): ${describeEscalation(esc)} → <strong>${who}</strong>`;
+                            logRow.innerHTML = `⚠️ [W${workerLabel}] <strong>${row.orderNumber}</strong>${zn} — Ticket #${previewRows[i].ticketId} ESKALACJA bez zaksięg. (${reasonShort}${detail}): ${describeEscalation(esc)}${doKogo}`;
                         }
                         logRow.style.color = '#d97706';
                         escalated++;
@@ -13223,6 +13998,174 @@
             refundPanel.style.display = 'none';
         }
     });
+
+    // ===================== refunds@ z Mailiani: sprawa juz na Refund tool → mail do Kosza (07.12.2026) =====================
+    // Folder „Refunds Crowns+Klarna" skrzynki refunds@ to powiadomienia prologistics („New responsible for auftrag …",
+    // „… Please answer Ticket …") — CS przypisal sprawe. Uzytkownik: „nie potrzebujemy maila, jak cos jest juz na refund
+    // toolu, bo tracimy czas, aby otwierac maila". Mailiani czyta folder i przenosi mail do Kosza; sprawdza HUB, bo tylko
+    // on ma sesje prologistics. Co 5 min (karta, ktora trzyma dzierzawe „ref-…" w Mailiani):
+    //  1) GET /most/refundy — maile {uid, uv, auf, tic, czas};
+    //  2) lista importow refundow banku 119 „Klarna automatic booking": „Refund approved" (tylko aktywne, jak widok toolu)
+    //     i „Refund Done";
+    //  3) sprawa na toolu = request tego auftragu z TEGO ticketu albo zalozony najwczesniej 3 dni przed mailem — starszy
+    //     to inny, wczesniejszy zwrot (16015064: mail o tickecie 739094 z 07.12, request z ticketu 729659 z 24.11);
+    //  4) „Refund approved" tylko jako zwrot CALOSCIOWY: suma approved tego auftragu na 119 = dokladnie jedna wplata Klarny
+    //     w Payments i saldo kont Klarny ja pokrywa (klarnaSprawdz, ta sama regula co „Sprawdz"); dwa requesty na te sama
+    //     kwote = dubel (16487904: 2 × 319,98 przy jednej wplacie). „Refund Done" — zwrot wykonany, mail tez zbedny;
+    //  5) POST /most/refundy/wynik — [{uid, uv, stan: na_toolu | problem | brak, opis}]. Do Kosza przenosi Mailiani, nie HUB.
+    const REF_MOST_KARTA = 'ref-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    const REF_MOST_CO_MS = 5 * 60 * 1000;
+    const REF_MOST_BANK = '119';
+    const REF_MOST_DNI_PRZED = 3;
+    const REF_MOST_STRON_NA_RAZ = 25;               // najwyzej tyle stron auftragow (ok. 3 MB kazda) w jednym przebiegu
+    const REF_MOST_PAMIEC_MS = 30 * 60 * 1000;      // wynik „problem" / „na_toolu" pamietany 30 min (te same importy)
+    const REF_MOST_PAMIEC = {};
+    const REF_MOST_ZGLOSZONE = {};
+    let refMostBiegnie = false;
+
+    function refMost(metoda, sciezka, cialo) {
+        return new Promise(function (ok, nie) {
+            if (typeof GM_xmlhttpRequest === 'undefined') { nie(new Error('brak GM_xmlhttpRequest')); return; }
+            GM_xmlhttpRequest({
+                method: metoda, url: HUB_MAILIANI_URL + sciezka, timeout: 30000,
+                headers: { 'X-Mailiani-Klucz': hubMailianiKlucz(), 'X-Mailiani-Karta': REF_MOST_KARTA,
+                           'X-Mailiani-Budowa': hubBudowaKlucz(), 'Content-Type': 'application/json' },
+                data: cialo ? JSON.stringify(cialo) : undefined,
+                onload: function (r) {
+                    let j = null; try { j = JSON.parse(r.responseText); } catch (e) {}
+                    if (r.status === 403) return nie(new Error('Mailiani odrzucił klucz mostu'));
+                    if (r.status !== 200 || !j) return nie(new Error('Mailiani odpowiedział HTTP ' + r.status));
+                    ok(j);
+                },
+                onerror: function () { nie(new Error('Mailiani nie odpowiada')); },
+                ontimeout: function () { nie(new Error('Mailiani nie odpowiedział w 30 s')); }
+            });
+        });
+    }
+    // Kwota z listy importow: „9,222.54 Kč", „1,715.00 kr", „79.99 €" — przecinek to tysiace, kropka grosze.
+    function refMostKwota(s) {
+        const t = String(s == null ? '' : s).replace(/[^\d.,]/g, '').replace(/,/g, '').replace(/\.$/, '');
+        const n = parseFloat(t);
+        return isFinite(n) ? Math.abs(n) : null;
+    }
+    async function refMostLista(stan, odDnia, tylkoAktywne) {
+        const out = [];
+        for (let p = 1; p <= 20; p++) {
+            const q = 'type=Refund&page=' + p + '&bank_name=' + REF_MOST_BANK + '&booking_status=' + encodeURIComponent(stan)
+                    + (tylkoAktywne ? '&inactive=0' : '');
+            const r = await fetch('/api/importPayments/?' + q, { credentials: 'same-origin',
+                headers: { 'accept': 'application/json', 'x-requested-with': 'XMLHttpRequest' } });
+            if (!r.ok) throw new Error('lista refundów (' + stan + '): HTTP ' + r.status);
+            let j = null;
+            try { j = await r.json(); } catch (e) { throw new Error('lista refundów: odpowiedź to nie JSON (wygasła sesja prologistics?)'); }
+            const L = (j && j.parsing_list) || [];
+            L.forEach(function (x) {
+                let f = []; try { f = JSON.parse(x.filename); } catch (e) {}
+                out.push({ fid: String(x.file_id), auf: String((f && f[0]) || ''), tic: (f && f[2] != null) ? String(f[2]) : '',
+                           stan: stan, kw: refMostKwota(x.requested_refund_amount), kwTxt: String(x.requested_refund_amount || ''),
+                           data: String(x.import_datetime_from || '') });
+            });
+            const naj = L.length ? String(L[L.length - 1].import_datetime_from || '').slice(0, 10) : '';
+            const strony = Number(((j && j.log_pagination) || {}).total_pages) || 1;
+            if (!L.length || p >= strony || (odDnia && naj && naj < odDnia)) break;
+        }
+        return out;
+    }
+    function refMostDopasuj(m, wiersze) {
+        const tMaila = Date.parse(m.czas || '') || 0;
+        const granica = tMaila ? tMaila - REF_MOST_DNI_PRZED * 86400000 : 0;
+        return wiersze.filter(function (w) {
+            if (m.auf ? w.auf !== String(m.auf) : !(m.tic && w.tic === String(m.tic))) return false;
+            if (m.tic && w.tic && w.tic === String(m.tic)) return true;          // request z TEGO ticketu
+            const t = Date.parse(String(w.data).replace(' ', 'T')) || 0;
+            return t >= granica;
+        });
+    }
+    async function refMostStrona(nr) {
+        const res = await fetch('/auction.php?number=' + encodeURIComponent(nr) + '&txnid=3', { credentials: 'same-origin' });
+        if (!res.ok) throw new Error('auftrag ' + nr + ': HTTP ' + res.status);
+        const html = await res.text();
+        if (/type=["']password["']/i.test(html) && !/Payments under billing information|id="payments"/i.test(html))
+            throw new Error('sesja prologistics wygasła');
+        return new DOMParser().parseFromString(html, 'text/html');
+    }
+    // → { stan, opis, strona } — „strona" = czy przebieg czytal strone auftragu (limit na przebieg).
+    async function refMostOcen(m, wiersze, licznik) {
+        const traf = refMostDopasuj(m, wiersze);
+        const appr = traf.filter(function (w) { return w.stan === 'Refund approved'; });
+        const done = traf.filter(function (w) { return w.stan === 'Refund Done'; });
+        if (!appr.length && done.length)
+            return { stan: 'na_toolu', opis: '„Refund Done” na Klarna automatic booking: '
+                     + done.map(function (w) { return w.kwTxt + ' (import ' + w.fid + ')'; }).join(', ') + ' — zwrot wykonany' };
+        if (!appr.length)
+            return { stan: 'brak', opis: 'brak requestu na Refund tool (Klarna automatic booking)' };
+        const auf = String(m.auf || appr[0].auf || '');
+        if (!auf) return { stan: 'problem', opis: 'request na toolu, ale bez numeru auftragu — nie sprawdzę wpłaty Klarny' };
+        // wszystkie aktywne „Refund approved" tego auftragu na 119 — tak liczy tool i tak Klarna odda pieniadze
+        const wsz = wiersze.filter(function (w) { return w.stan === 'Refund approved' && w.auf === auf; });
+        const klucz = wsz.map(function (w) { return w.fid; }).sort().join(',');
+        const pam = REF_MOST_PAMIEC[auf];
+        if (pam && pam.klucz === klucz && Date.now() - pam.t < REF_MOST_PAMIEC_MS) return pam.wynik;
+        const kwoty = {};
+        let dubel = null;
+        wsz.forEach(function (w) { const k = w.kw == null ? '?' : w.kw.toFixed(2); kwoty[k] = (kwoty[k] || 0) + 1; if (kwoty[k] > 1) dubel = w; });
+        let wynik;
+        if (dubel) {
+            wynik = { stan: 'problem', opis: 'dwa requesty „Refund approved” na ' + dubel.kwTxt + ' (importy '
+                      + wsz.map(function (w) { return w.fid; }).join(', ') + ') — dubel, mail zostaje' };
+        } else {
+            if (licznik.strony >= REF_MOST_STRON_NA_RAZ) return null;           // reszta w nastepnym przebiegu
+            licznik.strony++;
+            const doc = await refMostStrona(auf);
+            const suma = wsz.reduce(function (s, w) { return s + (w.kw || 0); }, 0);
+            const kl = klarnaSprawdz(doc, wsz.map(function (w) { return { amount: w.kw || 0, bankName: 'Klarna automatic booking' }; }), suma);
+            if (!kl.dotyczy) wynik = { stan: 'problem', opis: 'na auftragu ' + auf + ' nie ma wpłaty Klarny — zwrot przez „Klarna automatic booking” nie przejdzie' };
+            else if (!kl.ok) wynik = { stan: 'problem', opis: kl.msg };
+            else wynik = { stan: 'na_toolu', opis: '„Refund approved” na Klarna automatic booking: '
+                           + wsz.map(function (w) { return w.kwTxt; }).join(' + ') + ' = jedna wpłata Klarny (zwrot całościowy)' };
+        }
+        REF_MOST_PAMIEC[auf] = { klucz: klucz, t: Date.now(), wynik: wynik };
+        return wynik;
+    }
+    async function refMostPrzebieg() {
+        if (refMostBiegnie || window.top !== window) return;
+        refMostBiegnie = true;
+        try {
+            let lst = null;
+            try { lst = await refMost('GET', '/most/refundy'); } catch (e) { return; }   // Mailiani nie dziala na tym komputerze
+            if (!lst || lst.ok === false || !Array.isArray(lst.maile) || !lst.maile.length) return;
+            const maile = lst.maile;
+            const najst = maile.reduce(function (a, m) { const t = String(m.czas || '').slice(0, 10); return (t && (!a || t < a)) ? t : a; }, '');
+            const odDnia = najst ? new Date(Date.parse(najst + 'T12:00:00') - (REF_MOST_DNI_PRZED + 1) * 86400000).toISOString().slice(0, 10) : '';
+            const wiersze = (await refMostLista('Refund approved', '', true)).concat(await refMostLista('Refund Done', odDnia, false));
+            const licznik = { strony: 0 }, wyniki = [], nowe = [];
+            for (const m of maile) {
+                let w = null;
+                try { w = await refMostOcen(m, wiersze, licznik); }
+                catch (e) { w = null; console.warn('[HUB refunds@]', m.auf || m.tic, (e && e.message) || e); }
+                if (!w) continue;
+                wyniki.push({ uid: m.uid, uv: m.uv, stan: w.stan, opis: w.opis });
+                const k = String(m.uv) + ':' + String(m.uid) + ':' + w.stan;
+                if (w.stan !== 'brak' && !REF_MOST_ZGLOSZONE[k]) { REF_MOST_ZGLOSZONE[k] = 1; nowe.push(m.auf + (m.tic ? '/T' + m.tic : '') + ' — ' + (w.stan === 'na_toolu' ? 'na toolu → Kosz' : w.opis)); }
+            }
+            if (wyniki.length) await refMost('POST', '/most/refundy/wynik', { wyniki: wyniki });
+            if (nowe.length) {
+                const ileNa = wyniki.filter(function (w) { return w.stan === 'na_toolu'; }).length;
+                hubDz('Refund Checker', 'start', 'refunds@ (Refunds Crowns+Klarna): maili ' + maile.length + ', na Refund tool ' + ileNa
+                      + ', do sprawdzenia ' + wyniki.filter(function (w) { return w.stan === 'problem'; }).length);
+                nowe.forEach(function (t) { hubDz('Refund Checker', 'wiersz', t); });
+                hubDz('Refund Checker', 'koniec', 'refunds@: wynik oddany do Mailiani (' + wyniki.length + ' maili)');
+            }
+        } catch (e) {
+            console.warn('[HUB refunds@]', (e && e.message) || e);
+        } finally {
+            refMostBiegnie = false;
+        }
+    }
+    if (onProlo() && window.top === window) setTimeout(function () {
+        refMostPrzebieg();
+        setInterval(refMostPrzebieg, REF_MOST_CO_MS);
+    }, 70000);
 
     document.body.appendChild(refundBtn);
     document.body.appendChild(refundPanel);
@@ -50506,7 +51449,7 @@
         finally { mkWid.imp = false; mkKsiegZamekSync(); }
     }
     // Ksiegowanie paczki — jak „▶ Zaksięguj paczki” (bookAllPackages): pozycje OK; CHECK i NOT FOUND zostaja (problem 'ksiegowanie').
-    async function galxKsieguj(k){
+    async function galxKsieguj(k, zn){
         const j0 = jobsLoad()[k];
         const impId = j0.impId;
         let d = null;
@@ -50525,7 +51468,7 @@
         const chk = d.rows.filter(function (x){ return String(x.state) === 'CHECK'; }).length;
         const nfRows = d.rows.filter(function (x){ return String(x.state) === 'NOT FOUND'; });
         if (!ok.length) return { blad: 'w paczce ' + impId + ' nie ma pozycji OK (CHECK ' + chk + ', NOT FOUND ' + nfRows.length + ')' };
-        mkLog('galx', '▶ księguję paczkę ' + impId + ': OK ' + ok.length + (chk ? (', CHECK ' + chk) : '') + (nfRows.length ? (', NOT FOUND ' + nfRows.length) : ''));
+        mkLog(zn || 'galx', '▶ księguję paczkę ' + impId + ': OK ' + ok.length + (chk ? (', CHECK ' + chk) : '') + (nfRows.length ? (', NOT FOUND ' + nfRows.length) : ''));
         mkImpBieg++; mkKsiegBieg++; mkKsiegZamekSync();
         try { await impBook(impId, ok.map(function (x){ return x.id; }), mkKsBookOpcje(j0)); }
         finally { mkImpBieg--; mkKsiegBieg--; mkKsiegZamekSync(); }
@@ -50543,7 +51486,7 @@
         await shAfterBook(jobs, k);
         try {
             await mkPoKsiegowaniu([{ j: Object.assign({}, jobsLoad()[k], { __k: k }), rows: d.rows, nZaks: ok.length, nfRows: nfRows }]);
-        } catch (e){ mkLog('galx', '✖ po księgowaniu paczki ' + impId + ': ' + ((e && e.message) || e)); }
+        } catch (e){ mkLog(zn || 'galx', '✖ po księgowaniu paczki ' + impId + ': ' + ((e && e.message) || e)); }
         return { ok: true, nZaks: ok.length };
     }
     async function galxWiersz(x, slad){
@@ -50804,10 +51747,12 @@
                     } catch (e){}
                 }
             }
-            // 2) awiza do doczepienia
+            // 2) awiza do doczepienia (bez tych, ktore prowadzi automat „Zaksięguj” z arkusza — obiArkPrzebieg)
             const aw = (m.awiza || []).filter(function (a){ return a && a.id && a.pdf_b64; });
+            const arkAw = obiArkAwizaIds();
             for (let i = 0; i < aw.length; i++){
                 const a = aw[i];
+                if (arkAw[a.id]) continue;
                 if (MK_PULLING || mkPrzelotTrwa() || mkKsiegBieg || mkImpBieg) break;
                 const jobs = jobsLoad();
                 const czek = Object.keys(jobs).filter(function (k){ return jobs[k] && jobs[k].kind === 'obich'; });
@@ -50867,7 +51812,278 @@
             obiBiegnie = false;
         }
     }
+    // ================= OBI CH „Zaksięguj” z arkusza (07.12.2026) =================
+    // Zgloszenie: „ustawione na Zaksięguj, jest wpłata i jest zestawienie” — a OBI CH stal: automat „Zaksięguj” znal tylko
+    // KuantoKuste i Galaxusa, a „⬇ Z arkusza” bierze tylko Booked = Nie (wiersz OBI CH 1551,53 z 04.12 nie trafial nigdzie).
+    // Teraz jak Galaxus (decyzja uzytkownika „Tak, jak Galaxus”): wiersz OBI CH „Zaksięguj” + awizo z maila (Mailiani /most/obi:
+    // ta sama kwota, przelew 0–5 dni przed wplywem) → zlecenie → awizo doczepione TA SAMA DROGA co reczne „📎 Dodaj pliki”
+    // (obiDoczepPdf — wszystkie kontrole awiza zostaja) → import do ustawienia OBI CH (galxImport: kontrola duplikatu pliku) →
+    // ksiegowanie pozycji OK (galxKsieguj → shAfterBook: Booked „Tak”) → link do paczki w Comments. Zwroty do ticketow i potracenia
+    // z faktur (odbicie na M. Filipczaka) zostaja guzikami modulu — w Comments wiersza notatka, co zostalo. Awizo, ktore juz stoi
+    // w paczce importu (obiWImporcie), nie idzie drugi raz — wiersz wraca na „Nie” z notatka.
+    const OBI_SLAD_KEY = 'mkt_obi_slad';        // { klucz wiersza: { aw:{id,beleg,kwota,data}, k, notka, done, t } }
+    const OBI_ZAMEK = 'mkt_obi_zamek';
+    const OBI_OKNO_DNI = 5;
+    const OBI_BRAK_MAILA_DNI = 4;
+    const OBI_ARKUSZ_CO_MS = 10 * 60000;
+    let obiArkBiegnie = false, obiArkOstatnio = 0;
+    const obiArkZnane = {};
+    let obiDiagOst = '', obiDiagT = 0;
+    function obiDiag(tekst){
+        if (tekst === obiDiagOst && Date.now() - obiDiagT < 30 * 60000) return;
+        obiDiagOst = tekst; obiDiagT = Date.now();
+        mkLog('obich', tekst);
+    }
+    function obiSladLoad(){ try { return JSON.parse(GM_getValue(OBI_SLAD_KEY, '{}')) || {}; } catch (e){ return {}; } }
+    function obiSladSave(o){
+        const gr = Date.now() - 120 * 86400000;
+        Object.keys(o).forEach(function (k){ if (!o[k] || !(Number(o[k].t) > gr)) delete o[k]; });
+        try { GM_setValue(OBI_SLAD_KEY, JSON.stringify(o)); } catch (e){}
+    }
+    // Awiza, ktore prowadzi automat arkusza — obiPrzebieg ich nie rusza (inaczej meldowalby „czeka na wpłatę” obok niego).
+    function obiArkAwizaIds(){
+        const s = obiSladLoad(), o = {};
+        Object.keys(s).forEach(function (k){ if (s[k] && s[k].aw && s[k].aw.id) o[s[k].aw.id] = 1; });
+        return o;
+    }
+    function obiCzyObi(w){
+        if (/\bOBI\s*CH\b/i.test(String(w.marketplace || ''))) return true;
+        try { const d = mkDopasuj(mkCele(), String(w.marketplace || ''), w.konto); return !!(d && d.cel && d.cel.kind === 'obich'); }
+        catch (e){ return false; }
+    }
+    async function obiMeldujMailiani(id, cialo){
+        if (!id) return;
+        try { await kkMost('POST', '/most/obi/wynik', Object.assign({ id: id }, cialo)); } catch (e){}
+    }
+    // Wiersze arkusza ↔ awiza z maila. Awizo raz przypisane wierszowi zostaje przy nim (slad) — takze gdy Mailiani juz go nie
+    // oddaje (doczepione). Dwa awiza na te sama kwote w oknie — do czlowieka.
+    function obiDopasuj(wiersze, aw, slad){
+        const zajete = {}, teraz = {};
+        wiersze.forEach(function (w){ teraz[kkKlucz(w)] = 1; });
+        Object.keys(slad).forEach(function (k){
+            const s = slad[k];
+            if (s && s.aw && s.aw.id && (s.done || teraz[k])) zajete[s.aw.id] = k;
+        });
+        return wiersze.slice().sort(function (a, b){ return String(a.data).localeCompare(String(b.data)) || (Number(a.row) - Number(b.row)); })
+            .map(function (w){
+                const k = kkKlucz(w), s = slad[k] || {};
+                if (s.aw) return { w: w, k: k, a: s.aw };
+                if (!w.data) return { w: w, k: k, a: null };
+                const kand = aw.filter(function (a){
+                    if (zajete[a.id] || !a.data || !eq(r2(a.kwota), r2(w.kwota))) return false;
+                    const d = kkDni(w.data, a.data);
+                    return d >= 0 && d <= OBI_OKNO_DNI;
+                }).sort(function (x, y){ return kkDni(w.data, x.data) - kkDni(w.data, y.data); });
+                if (!kand.length) return { w: w, k: k, a: null };
+                if (kand.length > 1 && kkDni(w.data, kand[0].data) === kkDni(w.data, kand[1].data))
+                    return { w: w, k: k, a: null, niejasne: 'dwa awiza z maila na ' + f2(w.kwota) + ' CHF z tego samego dnia ('
+                             + kand[0].beleg + ', ' + kand[1].beleg + ') — zaksięguj ręcznie' };
+                zajete[kand[0].id] = k;
+                const a = kand[0];
+                return { w: w, k: k, nowe: true, pelne: a,
+                         a: { id: String(a.id), beleg: String(a.beleg || ''), data: String(a.data || ''), kwota: r2(a.kwota) } };
+            });
+    }
+    // Zlecenie OBI CH dla wiersza (klucz albo '' = do czlowieka) — jak galxZlecenie, cel z katalogu (CHF).
+    function obiZlecenie(jobs, w){
+        let k = mkZlecenieWiersza(jobs, w.tab, w.row, '');
+        if (k) return k;
+        const d = mkDopasuj(mkCele(), w.marketplace || 'OBI CH', w.konto);
+        let cel = d && d.cel;
+        if (!cel || cel.kind !== 'obich') cel = mkCele().filter(function (c){ return c.kind === 'obich'; })[0];
+        if (!cel) return '';
+        k = manDuplikat(jobs, cel, r2(Number(w.kwota)), w.data);
+        if (k){
+            if (jobs[k].zArkusza) return '';            // zlecenie na te kwote trzyma inny wiersz arkusza
+            jobs[k].zArkusza = { tab: w.tab, row: w.row, konto: w.konto, market: w.marketplace || '' };
+            return k;
+        }
+        k = 'SH_' + (cel.short || cel.mp) + '_' + w.data + '_' + Number(w.kwota).toFixed(2);
+        if (jobs[k]) return '';
+        jobs[k] = { ref: '', date: w.data, amount: r2(Number(w.kwota)), cur: cel.cur || 'CHF', mp: cel.mp, brand: cel.brand || '',
+                    short: cel.short || '', host: cel.host || '', kind: cel.kind, shop: cel.shop, label: cel.label || '', docs: null,
+                    payer: '', txId: '', hosty: null, status: 'new', msg: '', manual: true, manualAt: new Date().toISOString().slice(0, 10),
+                    zArkusza: { tab: w.tab, row: w.row, konto: w.konto, market: w.marketplace || '' } };
+        return k;
+    }
+    // Co po zaksiegowaniu zostaje recznie: zwroty do ticketow (pozycje minus z korekta 15…) i potracenia z faktur.
+    function obiArkZostalo(j){
+        const o = j && j.data && j.data.obich;
+        if (!o) return [];
+        const t = [];
+        const nZw = (o.zwroty || []).length;
+        if (nZw) t.push('zwroty do ticketów: ' + nZw + ' (lista „Zwroty” w module Marketplace)');
+        let nP = 0;
+        try { nP = obiChPotrZostalo(j); } catch (e){ nP = (o.potrFakt || []).length; }
+        if (nP) t.push('potrącenia z faktur: ' + nP + ' (guzik przy zleceniu OBI CH — ujemna płatność i odbicie na M. Filipczaka)');
+        return t;
+    }
+    async function obiArkWiersz(x, slad){
+        const w = x.w, s = slad[x.k] || (slad[x.k] = { t: Date.now() });
+        s.t = Date.now();
+        if (s.done) return;
+        if (!w.data){ await kkNotka(w, s, 'OBI CH: wiersz bez daty wpływu — uzupełnij kolumnę Data, wtedy zaksięguję.'); return; }
+        if (!x.a){
+            const dni = kkDni(shDzisYmd(), w.data);
+            if (!s.notka) obiDiag('· ' + w.tab + ' w. ' + w.row + ' (' + w.data + ', ' + f2(w.kwota) + ' CHF): bez awiza z maila'
+                                  + (x.niejasne ? (' — ' + x.niejasne) : ''));
+            await kkNotka(w, s, x.niejasne ? ('OBI CH: ' + x.niejasne + '.')
+                : (dni > OBI_BRAK_MAILA_DNI
+                   ? ('OBI CH: brak awiza z maila (OBI_AVIS) na ' + f2(w.kwota) + ' CHF z ' + OBI_OKNO_DNI + ' dni przed wpływem — sprawdź kwotę '
+                      + 'w arkuszu i skrzynkę invoices@ (folder „Beliani Switzerland › obi”) albo doczep awizo ręcznie („📎 Dodaj pliki”).')
+                   : ('OBI CH: czekam na awizo z maila na ' + f2(w.kwota) + ' CHF (OBI wysyła je w środę wieczorem przed przelewem) — '
+                      + 'zaksięguję sam, gdy przyjdzie.')));
+            return;
+        }
+        const a = x.a;
+        if (x.nowe){
+            s.aw = a;
+            mkLog('obich', 'wiersz ' + w.tab + ' w. ' + w.row + ' (' + w.data + ', ' + f2(w.kwota) + ' CHF) ↔ awizo ' + a.beleg + ' z ' + a.data);
+            obiSladSave(slad);
+        }
+        let jobs = jobsLoad();
+        let k = (s.k && jobs[s.k]) ? s.k : obiZlecenie(jobs, w);
+        if (!k){
+            await kkNotka(w, s, 'OBI CH: na ' + f2(w.kwota) + ' CHF jest już zlecenie w HUB-ie powiązane z innym wierszem arkusza — '
+                                + 'sprawdź w module Marketplace i zaksięguj ręcznie.', 'Nie');
+            return;
+        }
+        if (s.k !== k){ s.k = k; obiSladSave(slad); }
+        jobsSave(jobs);
+        let j = jobs[k];
+        if (j.status !== 'done'){
+            j.amount = r2(Number(w.kwota)); j.date = w.data;
+            jobsSave(jobs);
+            // Awizo do zlecenia — tylko z pelnym PDF-em od Mailiani (po doczepieniu Mailiani go juz nie oddaje, a zlecenie ma dane).
+            const ma = !!(j.data && j.data.obich && String(j.data.obich.beleg) === String(a.beleg));
+            if (!ma){
+                if (!x.pelne || !x.pelne.pdf_b64){
+                    await kkNotka(w, s, 'OBI CH: awizo ' + a.beleg + ' nie jest już w Mailiani, a zlecenie go nie ma — doczep awizo ręcznie („📎 Dodaj pliki”).', 'Nie');
+                    return;
+                }
+                // Juz w paczce importu (ktos zaimportowal recznie) — drugi raz nie importujemy.
+                let imp = null;
+                try { imp = await obiWImporcie(x.pelne, await obiAwizoFaktury(x.pelne)); } catch (e){ imp = null; }
+                if (imp){
+                    const t = 'awizo ' + a.beleg + ' już jest w paczce importu ' + imp.paczka + ' (faktur ' + imp.trafien + ' z ' + imp.z
+                            + ', zaksięgowane ' + imp.zaks + ') — nie importuję drugi raz; sprawdź paczkę i odhacz wiersz ręcznie';
+                    mkLog('obich', '⚠ ' + t);
+                    await kkNotka(w, s, 'OBI CH: ' + t + '.', 'Nie');
+                    await obiMeldujMailiani(a.id, { opis: 'już w imporcie — paczka ' + imp.paczka + ': faktur ' + imp.trafien + ' z ' + imp.z
+                                                         + ', zaksięgowane ' + imp.zaks, gotowe: true });
+                    return;
+                }
+                const blad = await obiDoczepPdf(x.pelne);
+                jobs = jobsLoad(); j = jobs[k];
+                const o2 = j && j.data && j.data.obich;
+                if (blad || !o2 || String(o2.beleg) !== String(a.beleg)){
+                    const t = blad || obiStatusTekst() || 'HUB nie przyjął awiza';
+                    mkLog('obich', '⚠ awizo ' + a.beleg + ' (arkusz ' + w.tab + ' w. ' + w.row + '): nie doczepiłem — ' + t);
+                    await kkNotka(w, s, 'OBI CH awizo ' + a.beleg + ': nie doczepiłem — ' + t + ' Po poprawce wybierz znowu „' + KK_STAN + '”.', 'Nie');
+                    await obiMeldujMailiani(a.id, { opis: 'nie doczepiłem: ' + t.slice(0, 220), problem: true });
+                    return;
+                }
+                mkLog('obich', 'awizo ' + a.beleg + ' z maila doczepione do zlecenia ' + f2(j.amount) + ' CHF (arkusz ' + w.tab + ' w. ' + w.row + ')');
+                await obiMeldujMailiani(a.id, { opis: 'arkusz ' + w.tab + ' w. ' + w.row + ' — awizo doczepione, importuję', gotowe: true });
+            }
+            if (j.status !== 'ready'){
+                await kkNotka(w, s, 'OBI CH awizo ' + a.beleg + ': zlecenie nie jest gotowe do importu (' + (j.msg || j.status) + ') — sprawdź w module Marketplace.', 'Nie');
+                return;
+            }
+            mkLog('obich', '▶ import awiza ' + a.beleg + ' (' + f2(j.amount) + ' CHF, data ' + j.date + ')');
+            const r = await galxImport(k);
+            if (r !== true){
+                const t = String(r || '?');
+                if (t.charAt(0) === '⏳' || /spróbuję później/.test(t)){ mkLog('obich', '… ' + t); return; }
+                try { mkUstawProblem(k, 'import', 'import do prologistics', t); } catch (e){}
+                mkLog('obich', '✖ import awiza ' + a.beleg + ': ' + t);
+                await kkNotka(w, s, 'OBI CH awizo ' + a.beleg + ': import nie poszedł — ' + t, 'Nie');
+                await obiMeldujMailiani(a.id, { opis: 'import nie poszedł: ' + t.slice(0, 200), problem: true });
+                return;
+            }
+            jobs = jobsLoad(); j = jobs[k];
+            mkLog('obich', '✔ awizo ' + a.beleg + ' zaimportowane — paczka ' + j.impId);
+            await obiMeldujMailiani(a.id, { opis: 'zaimportowane — paczka ' + j.impId + ', księguję' });
+        }
+        if (!j.booked){
+            if (!j.impId){ await kkNotka(w, s, 'OBI CH awizo ' + a.beleg + ': zlecenie bez numeru paczki — sprawdź w module Marketplace.', 'Nie'); return; }
+            let wyn;
+            try { wyn = await galxKsieguj(k, 'obich'); }
+            catch (e){ wyn = { blad: (e && e.message) || String(e) }; }
+            if (wyn.czekaj){ await kkNotka(w, s, 'OBI CH awizo ' + a.beleg + ': ' + wyn.czekaj + ' — zaksięguję przy następnym przebiegu.'); return; }
+            if (wyn.blad){
+                try { mkUstawProblem(k, 'ksiegowanie', 'księgowanie paczki ' + j.impId, wyn.blad); } catch (e){}
+                mkLog('obich', '✖ ' + wyn.blad);
+                await kkNotka(w, s, 'OBI CH awizo ' + a.beleg + ': ' + wyn.blad + '. Po poprawce wybierz znowu „' + KK_STAN + '”.', 'Nie');
+                await obiMeldujMailiani(a.id, { opis: 'do poprawy: ' + wyn.blad.slice(0, 240), problem: true });
+                return;
+            }
+        } else await shAfterBook(jobsLoad(), k);          // zaksiegowane wczesniej (recznie) — arkusz jeszcze na „Zaksięguj”
+        const fin = jobsLoad()[k];
+        const prob = fin.problemy && fin.problemy.ksiegowanie;
+        const zost = obiArkZostalo(fin);
+        const npacz = galxNotatkaPaczki(fin.impId);
+        const zapisW = { tab: w.tab, row: w.row };
+        if (npacz) zapisW.notatki = [npacz];
+        if (zost.length) zapisW.problem = { rodzaj: 'ksiegowanie', tekst: 'OBI CH: faktury zaksięgowane (paczka ' + fin.impId + '); do zrobienia ręcznie — ' + zost.join('; ') + '.' };
+        else if (!prob) zapisW.problemUsun = 'ksiegowanie';
+        try { await shTodoSet([zapisW]); } catch (e){ mkLog('obich', '⚠ Comments wiersza ' + w.tab + ' w. ' + w.row + ': ' + ((e && e.message) || e)); }
+        s.done = true; s.notka = ''; s.t = Date.now(); obiSladSave(slad);
+        const opis = '✔ zaksięgowane: awizo ' + a.beleg + ' (przelew ' + a.data + '), ' + f2(w.kwota) + ' CHF, paczka ' + fin.impId
+                   + ' — arkusz ' + w.tab + ' w. ' + w.row + (prob ? (' · ' + prob.tekst) : '') + (zost.length ? (' · zostało: ' + zost.join('; ')) : '');
+        mkLog('obich', opis);
+        await obiMeldujMailiani(a.id, { opis: opis.slice(0, 300) });
+    }
+    async function obiArkPrzebieg(){
+        if (!onProlo) return;
+        if (obiArkBiegnie){ obiDiag('· pomijam: poprzedni przebieg OBI CH z arkusza jeszcze trwa'); return; }
+        const zajete = [MK_PULLING ? 'pobieranie list kont' : '', mkPrzelotTrwa() ? 'pobieranie zestawień' : '', mkBrakiTrwa() ? 'dopis braków do arkusza' : '',
+                        mkKsiegTuTrwa() ? 'księgowanie/import w tej karcie' : '', (mkImpBieg || mkKsiegBieg) ? 'zapis z widoku paczki' : '',
+                        refBusy ? 'księgowanie zwrotów' : '', mkZamekInny(MK_KSIEG_ZAMEK) ? 'księgowanie/import w innej karcie' : '',
+                        mkZamekInny(OBI_ZAMEK) ? 'OBI CH w innej karcie' : ''].filter(Boolean);
+        if (zajete.length){ obiDiag('· OBI CH z arkusza: pomijam przebieg, trwa ' + zajete.join(', ')); return; }
+        obiArkBiegnie = true;
+        let oddaj = null;
+        try {
+            let m;
+            try { m = await kkMost('GET', '/most/obi'); } catch (e){ return; }        // bez Mailiani — nic do roboty
+            if (!m || !m.ok || m.inna_karta) return;
+            const aw = (m.awiza || []).filter(function (a){ return a && a.id && a.kwota != null && a.data; });
+            let nowe = false;
+            aw.forEach(function (a){ if (!obiArkZnane[a.id]){ obiArkZnane[a.id] = 1; nowe = true; } });
+            const slad0 = obiSladLoad();
+            const otwarte = Object.keys(slad0).some(function (k){ return slad0[k] && !slad0[k].done; });
+            if (!nowe && !otwarte && !aw.length && Date.now() - obiArkOstatnio < OBI_ARKUSZ_CO_MS) return;
+            if (!nowe && Date.now() - obiArkOstatnio < 2 * 60000) return;
+            oddaj = mkZamekTrzymaj(OBI_ZAMEK, 180000);
+            obiArkOstatnio = Date.now();
+            const ark = await kkArkusz();
+            if (ark.stare){ obiDiag('· odbiornik arkusza (' + ark.stare + ') nie zna stanu „' + KK_STAN + '” — wdróż nową wersję Apps Scriptu'); return; }
+            const slad = obiSladLoad();
+            const wObi = ark.rows.filter(obiCzyObi);
+            const pary = obiDopasuj(wObi, aw, slad);
+            if (wObi.length || aw.length)
+                obiDiag('· OBI CH z arkusza: wierszy „' + KK_STAN + '” OBI CH ' + wObi.length
+                        + (wObi.length ? (' (' + wObi.map(function (w){ return w.tab + ' w. ' + w.row + ' ' + w.data + ' ' + f2(w.kwota); }).join('; ') + ')') : '')
+                        + ' · awiz z maila ' + aw.length + ' · połączonych ' + pary.filter(function (x){ return x.a; }).length);
+            for (let i = 0; i < pary.length; i++){
+                if (mkPrzelotTrwa() || mkBrakiTrwa()) break;
+                // pelny wpis z Mailiani (z PDF-em) dla awiza ze sladu — gdy Mailiani jeszcze go oddaje
+                if (pary[i].a && !pary[i].pelne) pary[i].pelne = aw.filter(function (a){ return String(a.id) === String(pary[i].a.id); })[0] || null;
+                try { await obiArkWiersz(pary[i], slad); }
+                catch (e){ mkLog('obich', '✖ wiersz ' + pary[i].w.tab + ' w. ' + pary[i].w.row + ': ' + ((e && e.message) || e)); }
+                obiSladSave(slad);
+            }
+            if (pary.length) render();
+        } catch (e){
+            mkLog('obich', '✖ OBI CH z arkusza: ' + ((e && e.message) || e));
+        } finally {
+            if (oddaj) oddaj();
+            obiArkBiegnie = false;
+        }
+    }
     async function mkMailianiPrzebieg(){
+        try { await obiArkPrzebieg(); } catch (e){}
         try { await obiPrzebieg(); } catch (e){}
         try { await galxPrzebieg(); } catch (e){}
         try { await kkPrzebieg(); } catch (e){}
@@ -133564,7 +134780,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = 'cdff758 · 07.12.2026 09:52';
+    const HUB_BUDOWA = 'b3b3491 · 07.12.2026 13:46';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
