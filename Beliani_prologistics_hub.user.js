@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.42
+// @version      5.63.43
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -24,6 +24,7 @@
 // @match        https://my.clearhaus.com/*
 // @match        https://manage.quickpay.net/*
 // @match        https://www.saferpay.com/*
+// @match        https://ch.seller.temu.com/*
 // @connect      sellerhub.bricobravo.com
 // @connect      fxds-public-exchange-rates-api.oanda.com
 // @connect      oanda.com
@@ -63,6 +64,7 @@
 // @connect      bol.com
 // @connect      shoepping.at
 // @connect      altex.ro
+// @connect      temu.com
 // @connect      kaufland.de
 // @connect      ebay.de
 // @connect      check24.de
@@ -138,6 +140,8 @@
     const onKaufl   = () => /^sellerportal\.kaufland\.de$/i.test(H);
     // Panel Vivre — modul Marketplace jest tam WYKONAWCA mostu, bez guzika.
     const onVivre   = () => /^partners\.vivre\.eu$/i.test(H);
+    // Panel sprzedawcy Temu CH — modul Marketplace jest tam WYKONAWCA mostu, bez guzika (rozliczenia czyta z prologistics).
+    const onTemu    = () => /^ch\.seller\.temu\.com$/i.test(H);
     // Portal Virtualstock (Robert Dyas) — tak samo: modul Marketplace jest tam WYKONAWCA mostu, bez guzika.
     // Token sesji portalu siedzi w localStorage tej karty, wiec z prologistics nie da sie go odczytac.
     const onVs      = () => /^app\.virtualstock\.com$/i.test(H);
@@ -3172,6 +3176,9 @@
         "1468":"MediaMarkt Saturn Beliani Switzerland GmbH",
         // 25.11.2026 — Payback DE (konto rozliczeniowe Mirakla; bez wpisu pole konta przy nocie zwrotu pokazuje nieznane konto)
         "1470":"Payback DE Beliani DE",
+        // 08.12.2026 — Bauhaus DE (import 277) i Temu CH (import 278); bez wpisu pole konta przy nocie zwrotu pokazuje nieznane konto
+        "1471":"Bauhaus DE Beliani (DE) GmbH",
+        "1380":"Temu CH Beliani Switzerland GmbH",
         // 27.11.2026 — XXXLutz SI (import 264) i Vente Unique NO (konta odczytane z /accounts.php; bez wpisu „nieznane konto")
         "1464":"XXXLutz SI Beliani (Europe) GmbH",
         "1469":"Vente Unique NO Beliani (Norge) GmbH",
@@ -3653,7 +3660,8 @@
         // zdarzenie, nie osobne roszczenie) i osobną pozycją być nie ma prawa.
         // A-to-z Guarantee Refund JEST (5.60, decyzja 08.10.2026: claim bez VAT-u, nie zwrot) — bez tego
         // odczyt po wzorcu numeru skleiłby go ze zwykłym zwrotem tego samego zamówienia.
-        const KIND_RE = /(goodwill|safe-?t|reversal_reimbursement|a-to-z guarantee refund)/i;
+        // Liquidations (08.12.2026: likwidacja zwróconego towaru z numerem zamówienia, nota na minus) — z tego samego powodu.
+        const KIND_RE = /(goodwill|safe-?t|reversal_reimbursement|a-to-z guarantee refund|liquidations)/i;
         function itemKind(row, kindIdx) {
             if (kindIdx != null && kindIdx >= 0) {
                 const v = String(row[kindIdx] == null ? '' : row[kindIdx]).trim();
@@ -4334,8 +4342,8 @@
     // Kategorie: zmienione przez HUB i ustawione przy kliknieciu (wersja bez ramki ustawi je sama), pola nowej pozycji
     // (domyslne strony, wazne tylko przy dodawaniu pozycji), ramka bez list osob (strona nie skonczyla rysowac);
     // reszta to „inne różnice” — od nich zalezy, czy zapis bez ramki jest bezpieczny.
-    // Wynik: HUB Log, faza „cień” — linia przy porownaniu z inna roznica, przy ramce bez list i gdy formularz nie poszedl,
-    // oraz podsumowanie na koncu przebiegu.
+    // Wynik: HUB Log, faza „cień” — linia przy porownaniu z inna roznica, przy ramce bez list osob albo bez pytan pozycji
+    // i gdy formularz nie poszedl, oraz podsumowanie (kilka linii z lista ticketow) na koncu przebiegu.
     // Ustalenia z zywych danych i ze skryptow strony (30.11.2026):
     //  * pingUsers: strona bierze osoby z POST /api/rmaTicket/getPingDays/ (ping_users), HTML ma puste;
     //  * lista osob bez wyboru: ramka „---”, zaslepka „” (osobny licznik — czy bez ramki zawsze slac „---”);
@@ -4343,6 +4351,17 @@
     //  * newramp / newadd_to_stock: strona wstawia domyslne z ciasteczka user_warehouse_id (zalezne od osoby);
     //  * ramka wyslala 2× Update bez list osob (nie narysowane) — osoby na tickecie zostaly (725302, odczyt 30.11);
     //  * strona jest w UTF-8, formularz multipart/form-data, POST rma.php — tak samo jak fetch z FormData.
+    // Ustalenia z 08.12.2026 (550 porownan z 02–08.12 w HUB Log + odczyt zywej strony):
+    //  * pytania pozycji strona rysuje dopiero po odpowiedzi getQuestions (747537: 2,2 s od startu ramki, listy osob 2,4 s).
+    //    Ramka kliknieta wczesniej wysyla formularz BEZ pytan, a zapisane odpowiedzi zostaja (747537: Update 08.12 bez pol
+    //    pytan, odpowiedzi 12 i 18 z komentarzem nadal sa). Zamkniety ticket tez ma pytania narysowane i wysylane (746279).
+    //    Liczone osobno („ramka bez pytań pozycji”), nie jako inna roznica;
+    //  * test_uname_wd[poz] to w HTML-u natywna lista z atrybutem disabled (730190), wiec z formularza nie idzie; 02.12 ramka
+    //    otwartego ticketu wyslala ja z wartoscia. Kto ja wlacza (strona przy wczytaniu czy w reakcji na zmiane HUB-a) —
+    //    nieustalone. Dlatego przy innej roznicy piszemy, jak pole stoi w HTML-u kopii i czy bylo w ramce przy pierwszej
+    //    zmianie HUB-a (zdjecie formularza ramki sprzed tej zmiany);
+    //  * linia HUB Log ma najwyzej 400 znakow (dluzsza jest ucinana), a ze srodka dlugiego przebiegu zostaja tylko bledy
+    //    i uwagi — podsumowanie idzie kilkoma krotkimi liniami na koncu przebiegu, razem z lista ticketow z roznicami.
     // Koszt: jedno dodatkowe pobranie strony ticketu na Update (najwyzej 2 naraz na karte) i co 3. zmiana statusu,
     // plus maly POST getPingDays i lista pytan (jedna na 10 min); przed kliknieciem czekamy na odpowiedz z kopia
     // najwyzej 3 s. Kopia, ktora przyszla juz po zapisie (inny status albo inne noty niz w ramce), idzie do „pominiętych”.
@@ -4363,11 +4382,30 @@
     function ksCienNowaSuma() {
         return { n: 0, zgodne: 0, rozne: 0, pomin: 0, rodzaje: {}, powody: {}, polaInne: {}, polaHub: {},
                  listyOk: 0, listyZle: 0, kreski: 0, puste: 0, pingOk: 0, pingBrak: 0,
-                 wyslOk: 0, wyslBrak: {}, klik: {}, pytOk: 0, pytZle: 0, pytNie: 0, nowaPoz: {}, niegotowa: 0 };
+                 wyslOk: 0, wyslBrak: {}, klik: {}, pytOk: 0, pytZle: 0, pytNie: 0, nowaPoz: {}, niegotowa: 0,
+                 bezPyt: 0, tik: [] };
     }
     function ksCienPlus(o, k) { o[k] = (o[k] || 0) + 1; }
     // Pozycje ticketu maja rozne numery — w podsumowaniu liczymy rodzaj pola, nie konkretna pozycje.
     function ksCienNazwa(n) { return String(n || '').replace(/\[\d+\]/g, '[#]'); }
+    // Nazwa pola do logu — pytania pozycji krocej (linia ma limit).
+    function ksCienKrotko(n) { return String(n || '').replace(/^rma_spec_questions\[/, 'pytanie['); }
+    // Linia HUB Log ma najwyzej 400 znakow (MAX_LINIA w HUBDZ) — dluzsza bylaby ucieta w przypadkowym miejscu.
+    const KS_CIEN_LINIA = 400;
+    function ksCienLinia(t) { t = String(t); return t.length > KS_CIEN_LINIA ? t.slice(0, KS_CIEN_LINIA - 1) + '…' : t; }
+    // Linia z listy: tyle pozycji, ile zmiesci sie w limicie; reszta do nastepnej linii albo — w ostatniej — „… (+k)”.
+    function ksCienPakuj(pocz, el, ostatnia) {
+        const MAX = KS_CIEN_LINIA - 12;
+        let t = String(pocz), i = 0;
+        for (; i < el.length; i++) {
+            const kaw = (i ? ' · ' : '') + el[i];
+            if (i > 0 && t.length + kaw.length > MAX) break;
+            t += kaw;
+        }
+        let reszta = el.slice(i);
+        if (ostatnia && reszta.length) { t += ' · … (+' + reszta.length + ')'; reszta = []; }
+        return { linia: ksCienLinia(t), reszta: reszta };
+    }
     function ksCienPauza(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
     function ksCienForm(d) {
         try {
@@ -4457,8 +4495,11 @@
     // Nowe wczytanie pod zapis: start kopii i STAN RAMKI SPRZED ZMIAN HUB-a (status i noty) — po nim poznamy kopie,
     // ktora przyszla juz po zapisie. Przy zmianie statusu wolane PRZED przestawieniem pola statusu.
     function ksCienNowyWpis(d, href) {
-        const s = { dotk: new Set(), kopia: null, href: href, pomin: '', wyl: false,
+        const s = { dotk: new Set(), kopia: null, href: href, pomin: '', wyl: false, start: null,
                     stan: { status: getTicketStatus(d), noty: ksCienNotyKlucz(d) } };
+        // Formularz ramki przy pierwszej zmianie HUB-a (jeszcze bez niej) — po nim poznamy pola, ktore strona wlacza albo
+        // rysuje dopiero pozniej (np. w reakcji na zmiane HUB-a).
+        try { const f = ksCienForm(d); if (f) s.start = ksCienMapa(ksCienWpisy(f)); } catch (e) {}
         ksCienDok.set(d, s);
         if (ksCienNaraz >= KS_CIEN_MAX_NARAZ) s.pomin = 'limit kopii naraz';
         else s.kopia = ksCienPobierz(href);
@@ -4540,8 +4581,9 @@
             const wysl = ksCienWyslane(doc, form);
             const stan = s.stan;                         // sprzed zmian HUB-a (pole statusu jest juz przestawione)
             const dotk = new Set(s.dotk);
+            const start = s.start;
             const pr = Promise.all([s.kopia.pelna, wysl]).then(function (r) {
-                ksCienPorownaj(rodzaj, ticket, r[0], zywe, r[1], dotk, stan);
+                ksCienPorownaj(rodzaj, ticket, r[0], zywe, r[1], dotk, stan, start);
             }, function (e) {
                 const why = (e && e.name === 'AbortError') ? 'brak odpowiedzi w 60 s' : String((e && e.message) || e).slice(0, 60);
                 ksCienPomin(rodzaj, ticket, 'kopia nie doszła (' + why + ')');
@@ -4665,8 +4707,33 @@
         const t = a.join(', ');
         return '„' + (t.length > 40 ? t.slice(0, 40) + '…' : t) + '”';
     }
-    // kop = { html, ping, pytania } z ksCienPobierz; wysl = { wpisy, wyjscie } z ksCienWyslane (wpisy null = nie poszlo).
-    function ksCienPorownaj(rodzaj, ticket, kop, zywe, wysl, dotk, stan) {
+    // Skad pole przy innej roznicy: jak stoi w HTML-u kopii (gdy ramka je wyslala, a kopia nie) i co bylo w ramce przy
+    // pierwszej zmianie HUB-a (start = mapa z ksCienNowyWpis). dl — do linii ticketu, kr — do podsumowania.
+    function ksCienSkad(n, a, b, od, start) {
+        const dl = [], kr = [];
+        try {
+            if (a.length && !b.length) {
+                const el = od.doc.getElementsByName(n)[0] || null;
+                if (!el) { dl.push('w HTML brak'); kr.push('HTML brak'); }
+                else if (el.disabled) {
+                    const w = el.options
+                        ? Array.prototype.filter.call(el.options, function (o) { return o.hasAttribute('selected'); })
+                            .map(function (o) { return o.value; }).join(', ')
+                        : String(el.getAttribute('value') || '');
+                    dl.push('w HTML wyłączone' + (w ? ', wybrane ' + ksCienWart(n, [w]) : ''));
+                    kr.push('HTML wył.');
+                } else { dl.push('w HTML jest'); kr.push('HTML jest'); }
+            }
+            if (start) {
+                dl.push('przy 1. zmianie HUB-a ' + (start.has(n) ? ksCienWart(n, start.get(n)) : 'jeszcze nie było'));
+                kr.push(start.has(n) ? 'było przy 1. zmianie' : 'doszło po 1. zmianie');
+            }
+        } catch (e) {}
+        return { dl: dl.join(', '), kr: kr.join(', ') };
+    }
+    // kop = { html, ping, pytania } z ksCienPobierz; wysl = { wpisy, wyjscie } z ksCienWyslane (wpisy null = nie poszlo);
+    // start = formularz ramki przy pierwszej zmianie HUB-a (Map albo null).
+    function ksCienPorownaj(rodzaj, ticket, kop, zywe, wysl, dotk, stan, start) {
         try {
             const S = ksCienSuma;
             const obj = !!(kop && typeof kop === 'object');
@@ -4706,7 +4773,12 @@
             od.listy.forEach(function (n) { if (mZ.has(n)) wRamce++; if (mK.has(n)) wKopii++; });
             const niegotowa = wKopii > 0 && wRamce === 0;
             if (niegotowa) S.niegotowa++;
-            let zgodne = 0, listyOk = 0, kreski = 0, puste = 0, pytOk = 0, pytZle = 0, pytNie = 0, bezRys = 0;
+            // Ramka bez pytan pozycji: kopia je ma, a w tym, co poszlo, nie ma zadnego — strona rysuje je dopiero po odpowiedzi
+            // getQuestions i nie zdazyla. Zapisane odpowiedzi wtedy zostaja (747537, 08.12) — to nie jest inna roznica.
+            const ilePyt = function (m) { let k = 0; m.forEach(function (v, n) { if (/^rma_spec_questions\[/.test(n)) k++; }); return k; };
+            const bezPyt = od.pytOdtw && ilePyt(mK) > 0 && ilePyt(mZ) === 0;
+            if (bezPyt) S.bezPyt++;
+            let zgodne = 0, listyOk = 0, kreski = 0, puste = 0, pytOk = 0, pytZle = 0, pytNie = 0, bezRys = 0, bezRysPyt = 0;
             const hub = [], nowa = [], inne = [];
             nazwy.forEach(function (n) {
                 const a = mZ.get(n) || [], b = mK.get(n) || [];
@@ -4727,6 +4799,7 @@
                     zgodne++; listyOk++; kreski++; return;
                 }
                 if (niegotowa && !a.length && (lista || pytanie)) { bezRys++; return; }
+                if (bezPyt && pytanie && !a.length) { bezRysPyt++; return; }
                 if (pytanie && !od.pytOdtw) { pytNie++; return; }
                 if (KS_CIEN_NOWA_POZ.test(n)) { nowa.push(n); return; }
                 if (pytanie) pytZle++;
@@ -4738,20 +4811,37 @@
             if (od.listy.has('pingUsers')) { if (Array.isArray(ping)) S.pingOk++; else S.pingBrak++; }
             hub.forEach(function (n) { ksCienPlus(S.polaHub, ksCienNazwa(n)); });
             nowa.forEach(function (n) { ksCienPlus(S.nowaPoz, ksCienNazwa(n)); });
-            inne.forEach(function (x) { ksCienPlus(S.polaInne, ksCienNazwa(x[0])); });
+            inne.forEach(function (x) {
+                x.push(ksCienSkad(x[0], x[1], x[2], od, start));
+                ksCienPlus(S.polaInne, ksCienNazwa(x[0]) + (x[4].kr ? ' (' + x[4].kr + ')' : ''));
+            });
             if (inne.length) S.rozne++; else S.zgodne++;
-            if (!inne.length && !niegotowa && poszlo) return;
-            const opis = inne.slice(0, 6).map(function (x) {
-                return x[0] + (x[3] ? ' (lista osób)' : '') + ' ramka ' + ksCienWart(x[0], x[1]) + ' / kopia ' + ksCienWart(x[0], x[2]);
-            }).join(' · ');
-            ksLog('cień', rodzaj + ' (ticket ' + ticket + '): '
+            // Ticket do listy w podsumowaniu — linie ze srodka dlugiego przebiegu HUB Log wycina, podsumowanie zostaje.
+            const cechy = [];
+            if (niegotowa) cechy.push('bez list osób');
+            if (bezPyt) cechy.push('bez pytań');
+            if (!poszlo) cechy.push('nie poszedł');
+            if (inne.length) {
+                const rodz = {};
+                inne.forEach(function (x) { ksCienPlus(rodz, ksCienKrotko(ksCienNazwa(x[0]))); });
+                cechy.push('inne: ' + Object.keys(rodz).map(function (k) { return k + (rodz[k] > 1 ? ' ×' + rodz[k] : ''); }).join(', '));
+            }
+            if (cechy.length && S.tik.length < 60) S.tik.push(ticket + ' ' + rodzaj + ' (' + cechy.join('; ') + ')');
+            if (!inne.length && !niegotowa && !bezPyt && poszlo) return;
+            ksLog('cień', ksCienLinia(rodzaj + ' (ticket ' + ticket + '): '
                 + (niegotowa ? 'ramka bez list osób (strona nie skończyła rysować; pól bez wartości ' + bezRys + ') · ' : '')
+                + (bezPyt ? 'ramka bez pytań pozycji (nie narysowane; pól ' + bezRysPyt + ') · ' : '')
                 + (poszlo ? '' : 'formularz nie poszedł po kliknięciu (porównanie ze stanem sprzed kliknięcia) · ')
                 + 'pól wysłanych ' + baza.length + ' · zgodne ' + zgodne + ' · zmienione przez HUB ' + hub.length
                 + ' · przy kliknięciu ' + klik.size
                 + ' · pytania pozycji ' + (od.pytOdtw ? ('zgodne ' + pytOk + ' z ' + (pytOk + pytZle)) : ('nieodtworzone ' + pytNie))
                 + ' · nowa pozycja ' + nowa.length
-                + ' · inne różnice ' + inne.length + (inne.length ? (': ' + opis + (inne.length > 6 ? ' · …' : '')) : ''));
+                + ' · inne różnice ' + inne.length));
+            // Inne roznice osobna linia (pole, ramka / kopia, skad) — w jednej z naglowkiem nie miescily sie w 400 znakach.
+            if (inne.length) ksLog('cień', ksCienPakuj(rodzaj + ' (ticket ' + ticket + '), inne różnice: ', inne.map(function (x) {
+                return ksCienKrotko(x[0]) + (x[3] ? ' (lista osób)' : '') + ' ramka ' + ksCienWart(x[0], x[1])
+                    + ' / kopia ' + ksCienWart(x[0], x[2]) + (x[4].dl ? ' [' + x[4].dl + ']' : '');
+            }), true).linia);
         } catch (e) {
             ksCienPomin(rodzaj, ticket, 'porównanie przerwane (' + String((e && e.message) || e).slice(0, 50) + ')');
         }
@@ -4769,19 +4859,27 @@
                 return (k.slice(0, max).map(function (x) { return x + ' ×' + o[x]; }).join(', ') || '—') + (k.length > max ? ', …' : '');
             };
             const bezW = Object.keys(S.wyslBrak).length;
-            ksLog('cień', 'podsumowanie (zapis bez ramki): porównań ' + S.n + ' (' + lista(S.rodzaje, 3) + ')'
+            // Kilka linii, kazda w limicie 400 znakow — jedna dluga byla ucinana w polowie (02–08.12: ginely listy pol).
+            const P = 'podsumowanie (zapis bez ramki)';
+            ksLog('cień', ksCienLinia(P + ': porównań ' + S.n + ' (' + lista(S.rodzaje, 3) + ')'
                 + ' · zgodne ' + S.zgodne + ' · z innymi różnicami ' + S.rozne
                 + ' · pominięte ' + S.pomin + (S.pomin ? ' (' + lista(S.powody, 4) + ')' : '')
                 + ' · wysłane przechwycone ' + S.wyslOk + (bezW ? ' (bez wysłania: ' + lista(S.wyslBrak, 3) + ')' : '')
-                + ' · przy kliknięciu: ' + lista(S.klik, 10)
-                + ' · listy osób zgodne ' + S.listyOk + ' z ' + (S.listyOk + S.listyZle)
+                + ' · ramka bez list osób ' + S.niegotowa + ' · ramka bez pytań pozycji ' + S.bezPyt));
+            ksLog('cień', ksCienLinia(P + ', przy kliknięciu: ' + lista(S.klik, 10)));
+            ksLog('cień', ksCienLinia(P + ', listy i pytania: listy osób zgodne ' + S.listyOk + ' z ' + (S.listyOk + S.listyZle)
                 + ' · puste listy osób: ramka „---” ' + S.kreski + ', ramka „” ' + S.puste
                 + ' · osoby do pingu z getPingDays ' + S.pingOk + ' z ' + (S.pingOk + S.pingBrak)
                 + ' · pytania pozycji zgodne ' + S.pytOk + ' z ' + (S.pytOk + S.pytZle) + (S.pytNie ? (', nieodtworzone ' + S.pytNie) : '')
-                + ' · nowa pozycja (domyślne strony): ' + lista(S.nowaPoz, 4)
-                + ' · ramka bez list osób ' + S.niegotowa
-                + ' · pola z innymi różnicami: ' + lista(S.polaInne, 8)
-                + ' · HUB zmieniał: ' + lista(S.polaHub, 8));
+                + ' · nowa pozycja (domyślne strony): ' + lista(S.nowaPoz, 4)));
+            ksLog('cień', ksCienLinia(P + ', pola z innymi różnicami: ' + lista(S.polaInne, 6)
+                + ' · HUB zmieniał: ' + lista(S.polaHub, 8)));
+            let reszta = S.tik.slice();
+            for (let i = 0; i < 3 && reszta.length; i++) {
+                const r = ksCienPakuj(P + ', tickety' + (i ? ' cd.' : '') + ': ', reszta, i === 2);
+                ksLog('cień', r.linia);
+                reszta = r.reszta;
+            }
         } catch (e) {}
     }
 
@@ -48305,8 +48403,10 @@
     // Panel sprzedawcy Allegro — tylko wykonawca mostu „Allegro PL z panelu" (blok „ALLEGRO PL Z PANELU"), bez guzika i bez panelu.
     // Stara lista CZ/HU/SK na tej stronie to osobny modul (init_allegro) i zostaje bez zmian.
     const onAlleP  = /^salescenter\.allegro\.com$/i.test(location.hostname);
+    // Panel sprzedawcy Temu CH — tak samo: tylko wykonawca mostu (blok „TEMU CH"), bez guzika i bez panelu.
+    const onTemP   = /^ch\.seller\.temu\.com$/i.test(location.hostname);
     if (!onProlo && !onMirakl && !onVtex && !onWayf && !onBolP && !onShpP && !onAlxP && !onKflP && !onVivP
-        && !onVsP && !onKfP && !onAlleP) return;
+        && !onVsP && !onKfP && !onAlleP && !onTemP) return;
     // Dwa te same przyciski braly sie stad, ze panel VTEX osadza aplikacje w ramce —
     // skrypt startowal i w oknie glownym, i w ramce, a kazde ma wlasny dokument, wiec
     // sprawdzanie samego identyfikatora nic nie dawalo. Pracujemy tylko w oknie glownym.
@@ -48655,6 +48755,11 @@
         // w kol. 3, numer w 5, kwota w 15 — domyslny uklad MK_HDR, wiec bez wpisu w MK_KOL_KWOTA. Booking 9, bo ff_number
         // auftragu to wprost orderUuid z Mirakla („PPR1624748847-A" -> 16244322, sprawdzone w search.php).
         'Mirakl (Payback) · Payback DE': { bank: '272', booking: '9', acct: '1470' },
+        // Bauhaus DE: import 277 „Bauhaus DE" (zalozony przez zespol; odczyt /api/bankSettings/index/277/ 08.12.2026): EUR,
+        // konto 1471 „Bauhaus DE Beliani (DE) GmbH", subkonto 8100, booking 9 (Fulfillment No — orderId z Mirakla
+        // „43071916-A" -> auftrag 16380065, sprawdzone w search.php), data kol. 3, numer 5, kwota 15 = domyslny MK_HDR,
+        // sprzedawcy AAde (Beliani DE, Beliani AT). Paczek na 277 jeszcze nie ma.
+        'Mirakl (Bauhaus) · Bauhaus DE': { bank: '277', booking: '9', acct: '1471' },
         // Hobbybox SE i DK: ten sam panel co Hobbybox FI (ipagencyfi-prod.mirakl.net), sklepy 4314 „Beliani SE" (SEK)
         // i 4313 „Beliani DK" (DKK) — w MK_SHOPID z jawnymi nazwami. Ustawienia 259 „Hobbybox SE" (SEK, konto 1540)
         // i 260 „Hobbybox DK" (DKK, konto 1541) to kopie 226 „Hobbybox FI": booking 9, data w kolumnie 3, numer w 5,
@@ -48706,6 +48811,10 @@
         // bol.com NL: import 28 „Bol.com NL", konto 1329, booking 9 (Fulfillment No — „Bestelnummer" ze specyfikacji
         // to numer fulfilmentu). Odczytane 08.10.2026 z ustawienia #28 i ze 112 recznych paczek tego ustawienia.
         'Bol · Bol NL':           { bank: '28', booking: '9', acct: '1329' },
+        // Temu CH: import 278 „Temu CH" (zalozony 08.12.2026 jako duplikat 269 MediaMarkt Saturn CH; odczyt
+        // /api/bankSettings/index/278/): CHF, konto 1380 „Temu CH Beliani Switzerland GmbH", subkonto 8100, booking 9
+        // (Fulfillment No — numer PO-192-… z Temu to ff_number auftragu), data kol. 3, numer 5, kwota 15 = domyslny MK_HDR.
+        'Temu · TEMU CH':         { bank: '278', booking: '9', acct: '1380' },
         // Shöpping AT: ustawienie 235 „Shoepping AT", konto 1377, booking 9 (Fulfillment No) — odczytane 08.10.2026.
         'Shoepping · Shoepping AT': { bank: '235', booking: '9', acct: '1377' },
         // Altex RO: ustawienie 258 „Altex RO" (zalozone przez uzytkownika 13.10.2026): RON, konto 1378, booking 9 (Fulfillment
@@ -49051,6 +49160,8 @@
         ["1468", "MediaMarkt Saturn Beliani Switzerland GmbH", 1],
         // Dopisane recznie 25.11.2026 — konto Payback DE (aktywne), odczytane z /accounts.php.
         ["1470", "Payback DE Beliani DE", 1],
+        // Dopisane recznie 08.12.2026 — konto Bauhaus DE (konto ustawienia importu 277, z account_name ustawienia).
+        ["1471", "Bauhaus DE Beliani (DE) GmbH", 1],
         // Dopisane recznie 27.11.2026 — XXXLutz SI (konto ustawienia importu 264) i Vente Unique NO, odczytane z /accounts.php.
         ["1464", "XXXLutz SI Beliani (Europe) GmbH", 1], ["1469", "Vente Unique NO Beliani (Norge) GmbH", 1],
         // Dopisane recznie 27.11.2026 — konta ustawien importu 265 (XXXLutz CZ) i 270 (XXXLutz HU), z account_name ustawien.
@@ -51590,6 +51701,160 @@
         mkLog('galx', opis);
         await galxMeldujMailiani(p.id, { opis: opis, zaksiegowane: true, paczka: fin.impId, arkusz: { tab: w.tab, row: w.row, data: w.data } });
     }
+    // Zwroty z wyplat Galaxusa — automatycznie (08.12.2026, uzytkownik: „Tak, automatycznie” po pytaniu, czemu Refunded zostaje
+    // „Nie”). Automat ksiegowal sama wplate, a zwroty z raportu czekaly na liscie „Zwroty” na „▶ Zaksięguj”. Teraz grupa zwrotow
+    // (data wplywu + konto 1034) idzie ta sama droga co guzik na liscie — bookRefunds → modul „Księgowanie w tickecie”, Refunded
+    // „Tak” po komplecie — gdy WSZYSTKIE wyplaty tej grupy sa zaksiegowane. Najwyzej 3 proby na grupe, co 12 min; brak ticketu
+    // i inne „zostało” widac na liscie zwrotow jak dotad. Tylko wiersze prowadzone przez automat (slad Galaxusa).
+    // Odstep 12 min (08.12.2026, uzytkownik: „skróć do 12 minut”; bylo 30): proba konczy sie najwczesniej ~10 min po Update
+    // (dosprawdzenie „❓” w module ticketa), a modul ticketa sam nie kliknie drugiego Update przez KS_UPD_BLOKADA_MS (20 min od
+    // klikniecia) — wczesniejsza powtorka tylko czyta ticket i zamyka go, gdy nota sie pojawila. Dubla nie bedzie.
+    const GALX_ZWR_PROBY = 3, GALX_ZWR_CO_MS = 12 * 60000;
+    function galxZwrotyDo(slad){
+        const jobs = jobsLoad(), sets = setLoad(), out = [], byly = {};
+        let g = null;
+        Object.keys(slad).forEach(function (sk){
+            const s = slad[sk];
+            if (!s || !s.done || !s.k) return;
+            const z = s.zwr || {};
+            if (z.ok || (z.proby || 0) >= GALX_ZWR_PROBY || (z.t && Date.now() - z.t < GALX_ZWR_CO_MS)) return;
+            const j = jobs[s.k];
+            if (!j || !j.booked || !j.data) return;
+            j.__k = s.k;
+            if (!refIle(j)){ s.zwr = { ok: true, brak: true, t: Date.now() }; return; }
+            const key = mkRefKluczZ(j, sets[setKey(j.mp, j.data.shop)] || {});
+            if (byly[key]){ byly[key].sk.push(sk); return; }
+            g = g || refGroups();
+            const x = g[key];
+            if (!x || !x.acct) return;
+            const st = rdState(key, x);
+            if (st && !st.left.length){ s.zwr = Object.assign({}, z, { ok: true, t: Date.now() }); return; }
+            // w grupie wyplata jeszcze niezaksiegowana (ten sam dzien wplywu) — zwroty ruszaja razem z nia
+            const kj = {};
+            x.rows.forEach(function (r){ if (r.kj) kj[r.kj] = 1; });
+            if (Object.keys(kj).some(function (k){ return !jobs[k] || !jobs[k].booked; })) return;
+            byly[key] = { key: key, x: x, sk: [sk] };
+            out.push(byly[key]);
+        });
+        return out;
+    }
+    // Zwroty wyplaty, ktorej zlecenia juz nie ma (09.12.2026, Kasia: na 1034 brakuje 1 229,89 CHF). Wyplaty 124569 i 124726 (wplywy
+    // 02 i 03.12) automat zaksiegowal 03.12, zanim zwroty szly same: 10 zwrotow czekalo na liscie „Zwroty”, a „🗑 Wyczyść wszystko”
+    // skasowal zlecenia razem z ta lista. galxZwrotyDo pomijal potem slad bez zlecenia po cichu — zwroty nie weszly ani do ticketow,
+    // ani do Sage (Export payments nie dal linii CREDIT), a w HUB Log nie bylo o tym slowa. Teraz slad wiersza zaksiegowanego,
+    // z wyplata z maila i niezalatwionymi zwrotami, BEZ zlecenia → zlecenie odtworzone z raportu z maila (Mailiani oddaje plik takze
+    // zaksiegowanej wyplaty) jako ZAKSIEGOWANE: status „done”, booked, numer paczki z listy paczek importu — tylko pewne trafienie
+    // (data wplywu, sklep i kwota w nazwie pliku, impSameFile). Importu ani ksiegowania wplaty tu nie ma: zlecenie jest po to, zeby
+    // zwroty mialy z czego isc (lista „Zwroty”, galxZwrotyDo, Refunded w arkuszu). Zwroty zaksiegowane wczesniej nie pojda drugi raz —
+    // slad zaksiegowanych zwrotow (rdState) przezywa czyszczenie listy, a modul ticketa sam rozpoznaje „już zaksięgowane”.
+    // Raport bez zwrotow — zlecenia nie zostawiamy, slad „brak”. Bez pliku, bez pewnej paczki albo przy innej sumie raportu — nic nie
+    // odtwarzamy: wpis w HUB Log, proba co GALX_ZWR_CO_MS, najwyzej GALX_ZWR_PROBY (potem „zaksięguj ręcznie”).
+    function galxSladWiersz(sk){
+        // klucz sladu = kkKlucz: zakladka|wiersz|kwota|data wplywu; liczymy od konca (zakladka moglaby miec „|” w nazwie)
+        const c = String(sk || '').split('|');
+        if (c.length < 4) return null;
+        const data = c[c.length - 1], kwota = Number(c[c.length - 2]), row = Number(c[c.length - 3]), tab = c.slice(0, c.length - 3).join('|');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(data) || !(kwota > 0) || !(row > 0) || !tab) return null;
+        return { tab: tab, row: row, kwota: r2(kwota), data: data };
+    }
+    function galxZwrBezZlecenia(slad){
+        const jobs = jobsLoad(), out = [];
+        Object.keys(slad).forEach(function (sk){
+            const s = slad[sk];
+            if (!s || !s.done || !s.wyp || !s.wyp.id) return;
+            const z = s.zwr || {};
+            if (z.ok || (z.proby || 0) >= GALX_ZWR_PROBY || (z.t && Date.now() - z.t < GALX_ZWR_CO_MS)) return;
+            if (s.k && jobs[s.k]) return;                   // zlecenie jest — tym zajmuje sie galxZwrotyDo
+            if (galxSladWiersz(sk)) out.push(sk);
+        });
+        return out;
+    }
+    async function galxZwrOdtworz(slad){
+        const lista = galxZwrBezZlecenia(slad);
+        for (let i = 0; i < lista.length; i++){
+            if (refBusy || mkPrzelotTrwa() || mkBrakiTrwa()) break;
+            const sk = lista[i], s = slad[sk], w = galxSladWiersz(sk), p = s.wyp, z = s.zwr || {};
+            const opisW = 'wypłata ' + (p.wyplata || '?') + ' (wpływ ' + w.data + ', ' + f2(w.kwota) + ' CHF, arkusz ' + w.tab + ' w. ' + w.row + ')';
+            const nieuda = function (powod){
+                const proby = (z.proby || 0) + 1;
+                s.zwr = { proby: proby, t: Date.now(), ok: false, msg: String(powod || '').slice(0, 200), odtw: true };
+                mkLog('galx', '⚠ zwroty — ' + opisW + ': zlecenia już nie ma, nie odtworzyłem go: ' + powod
+                      + (proby >= GALX_ZWR_PROBY ? (' · koniec prób automatu — zaksięguj zwroty tej wypłaty ręcznie na ticketach, z datą wpływu ' + w.data)
+                                                 : (' · spróbuję za ' + Math.round(GALX_ZWR_CO_MS / 60000) + ' min')));
+            };
+            const d = mkDopasuj(mkCele(), 'Galaxus CH', GALX_KONTO);
+            const cel = d && d.cel;
+            if (!cel || cel.kind !== 'galx'){ nieuda('nie znam marketplace „Galaxus CH” w ustawieniach'); continue; }
+            const k = s.k || ('SH_' + (cel.short || cel.mp) + '_' + w.data + '_' + w.kwota.toFixed(2));
+            const j = { ref: '', date: w.data, amount: w.kwota, cur: cel.cur || 'CHF', mp: cel.mp, brand: cel.brand || '', short: cel.short || '',
+                        host: cel.host || '', kind: cel.kind, shop: cel.shop, label: cel.label || '', docs: null, payer: '', txId: '', hosty: null,
+                        status: 'new', msg: '', manual: true, manualAt: new Date().toISOString().slice(0, 10),
+                        zArkusza: { tab: w.tab, row: w.row, konto: GALX_KONTO, market: 'Galaxus CH' } };
+            try {
+                if (!(await galxDaneZMaila(j, p))){ nieuda('raport z maila: ' + j.msg); continue; }
+            } catch (e){ nieuda((e && e.message) || String(e)); continue; }
+            const poz = refPozycje(j);
+            if (!poz.length){
+                s.zwr = { ok: true, brak: true, t: Date.now(), odtw: true };
+                mkLog('galx', '· zwroty — ' + opisW + ': zlecenia już nie ma, raport z maila jest bez zwrotów — nic do zaksięgowania');
+                continue;
+            }
+            const f = await impSameFile(j);
+            if (!f || f.niesprawdzone || !f.exact || !f.file_id){
+                nieuda(!f ? ('w imporcie nie ma paczki „' + fileName(j) + '” — wpłata tej wypłaty chyba nie jest zaksięgowana')
+                       : (f.niesprawdzone ? ('nie sprawdziłem paczek importu (' + (f.opis || '?') + ')')
+                       : ('paczka z tego dnia jest („' + (f.filename || '?') + '”), ale na inną kwotę — sprawdź ręcznie')));
+                continue;
+            }
+            const jobs = jobsLoad();
+            if (jobs[k]) continue;                          // ktos w miedzyczasie zalozyl zlecenie — zajmie sie nim galxZwrotyDo
+            j.impId = String(f.file_id);
+            j.status = 'done'; j.booked = true; j.checked = true;
+            j.msg = 'odtworzone ' + new Date().toISOString().slice(0, 10) + ' z raportu z maila tylko dla zwrotów — wpłata zaksięgowana wcześniej (paczka ' + j.impId + ')';
+            j.galxOdtw = { t: new Date().toISOString(), wyplata: p.wyplata || '' };
+            jobs[k] = j;
+            jobsSave(jobs);
+            s.k = k;
+            mkLog('galx', '↻ zwroty — ' + opisW + ': zlecenia już nie było (lista wyczyszczona?) — odtworzone z raportu z maila, paczka ' + j.impId
+                  + ', zwrotów ' + poz.length + ' na ' + f2(poz.reduce(function (a, x){ return a + Math.abs(Number(x.amt) || 0); }, 0)));
+        }
+        galxSladSave(slad);
+    }
+    async function galxZwroty(slad){
+        // zlecenia skasowane z listy — najpierw odtworzenie; bez modulu ticketa w karcie zwroty i tak by nie poszly
+        if (galxZwrBezZlecenia(slad).length){
+            if (ksBtn()) await galxZwrOdtworz(slad);
+            else galxDiag('· zwroty Galaxusa czekają: w tej karcie nie ma modułu „Księgowanie w tickecie”');
+        }
+        const grupy = galxZwrotyDo(slad);
+        galxSladSave(slad);
+        if (!grupy.length) return;
+        if (!ksBtn()){ galxDiag('· zwroty Galaxusa czekają: w tej karcie nie ma modułu „Księgowanie w tickecie”'); return; }
+        for (let i = 0; i < grupy.length; i++){
+            if (refBusy || mkPrzelotTrwa() || mkBrakiTrwa()) break;
+            const gr = grupy[i], x = gr.x, t0 = Date.now();
+            mkLog('galx', '▶ zwroty ' + x.date + ' · konto ' + x.acct + ': ' + x.rows.length + ' poz. na ' + f2(x.sum) + ' — automatycznie po zaksięgowaniu wypłat');
+            let r = '';
+            window.__MKT_AUTO = true;            // modul ticketa nie pyta o potwierdzenie (jak przelot zbiorczy zwrotow)
+            try { r = await bookRefunds(x); }
+            catch (e){ r = (e && e.message) || String(e); }
+            finally { window.__MKT_AUTO = false; }
+            const x2 = refGroups()[gr.key], st = x2 ? rdState(gr.key, x2) : null;
+            const ok = !!(st && !st.left.length);
+            const zost = st ? st.left.length : x.rows.length;       // bez sladu grupy = nic nie weszlo
+            let proby = 0;
+            gr.sk.forEach(function (sk){
+                const z = (slad[sk] && slad[sk].zwr) || {};
+                proby = Math.max(proby, (z.proby || 0) + 1);
+                if (slad[sk]) slad[sk].zwr = { proby: (z.proby || 0) + 1, t: Date.now(), ok: ok, msg: String(r || '').slice(0, 200), zostalo: zost };
+            });
+            galxSladSave(slad);
+            mkLog('galx', (ok ? '✔ zwroty ' : '⚠ zwroty ') + x.date + ' · konto ' + x.acct + ': '
+                  + (ok ? 'zaksięgowane' : ('zostało ' + zost + ' z ' + x.rows.length + (r ? (' — ' + r) : '')
+                         + (proby >= GALX_ZWR_PROBY ? ' · koniec prób automatu, dokończ na liście „Zwroty”' : (' · spróbuję za ' + Math.round(GALX_ZWR_CO_MS / 60000) + ' min'))))
+                  + ' (' + mkLogSek(t0) + ')');
+        }
+    }
     async function galxPrzebieg(){
         if (!onProlo) return;
         if (galxBiegnie){ galxDiag('· pomijam: poprzedni przebieg Galaxusa jeszcze trwa'); return; }
@@ -51616,8 +51881,10 @@
             const slad0 = galxSladLoad();
             const otwarte = Object.keys(slad0).some(function (k){ return slad0[k] && !slad0[k].done; });
             // Wyplaty z maila czekaja na „Zaksięguj” → arkusz co przebieg (5 min, nie rzadziej niz co 2 min); bez wyplat — co 10 min.
-            if (!nowe && !otwarte && !wyp.length && Date.now() - galxArkOstatnio < GALX_ARKUSZ_CO_MS) return;
-            if (!nowe && Date.now() - galxArkOstatnio < 2 * 60000) return;
+            // zwroty zaksiegowanych wyplat czekaja na automat — przebieg idzie mimo braku nowych wyplat
+            const zwrCzeka = galxZwrotyDo(galxSladLoad()).length > 0 || galxZwrBezZlecenia(galxSladLoad()).length > 0;
+            if (!nowe && !otwarte && !wyp.length && !zwrCzeka && Date.now() - galxArkOstatnio < GALX_ARKUSZ_CO_MS) return;
+            if (!nowe && !zwrCzeka && Date.now() - galxArkOstatnio < 2 * 60000) return;
             oddaj = mkZamekTrzymaj(GALX_ZAMEK, 180000);
             galxArkOstatnio = Date.now();
             const ark = await kkArkusz();
@@ -51633,6 +51900,10 @@
                 try { await galxWiersz(pary[i], slad); }
                 catch (e){ mkLog('galx', '✖ wiersz ' + pary[i].w.tab + ' w. ' + pary[i].w.row + ': ' + ((e && e.message) || e)); }
                 galxSladSave(slad);
+            }
+            if (!(mkPrzelotTrwa() || mkBrakiTrwa())){
+                try { await galxZwroty(slad); }
+                catch (e){ mkLog('galx', '✖ zwroty Galaxusa: ' + ((e && e.message) || e)); }
             }
             if (pary.length) render();
         } catch (e){
@@ -52769,6 +53040,10 @@
         "271": "Vente Unique DK", "268": "Vente unique SE", "256": "VENTE UNIQUE UK", "274": "Vente Unique NO",
         // 275 „xxx Lutz SK" — zalozone 02.12.2026 jako duplikat 264 SI (EUR, konto 1467, sprzedawca Beliani SK).
         "275": "xxx Lutz SK",
+        // 278 „Temu CH" — zalozone 08.12.2026 jako duplikat 269 (CHF, konto 1380, subkonto 8100, booking 9, sprzedawcy CH).
+        "278": "Temu CH",
+        // 277 „Bauhaus DE" — odczytane 08.12.2026 z /api/bankSettings/index/277/ (EUR, konto 1471, booking 9, sprzedawcy DE/AT).
+        "277": "Bauhaus DE",
         // 254 „Limango DE NEW" — panel Mirakla. Osobne ustawienie od 200 „Limango DE" (stary dashboard),
         // bo pliki maja inny uklad: 200 czyta numer z kol. 1 i kwote z 8, a 254 numer z 5, kwote z 14, date z 3.
         // Odczytane 26.10.2026 z /api/bankSettings/index/254/ (EUR, konto 1515, booking 9).
@@ -52884,7 +53159,7 @@
         'AMAZON|SE':                         'https://sellercentral.amazon.se/',
         'AMAZON|UK':                         'https://sellercentral.amazon.co.uk',
         'B&Q|UK':                            'https://marketplace.kingfisher.com/',
-        'BAUHAUS|DE':                        'https://bauhausde-prod.mirakl.net/mmp/shop/onboarding',
+        'BAUHAUS|DE':                        'https://bauhausde-prod.mirakl.net/marketplace-dashboard?skip-onboarding=true',
         'BLACK RED WHITE|PL':                'https://blackredwhitepl-prod.mirakl.net/login',
         'BLOKKER|NL':                        'https://login.blokkerconnect.nl/login',
         'BLOOP|PT':                          'https://bloop.marketplacer.com/newportal/seller',
@@ -53374,6 +53649,18 @@
         // sklejeniu („MangopayPAY…") wzorzec nie trafia — tak jak VEN; „MARKETPAY" (Carrefour) nie ma cyfr zaraz po PAY.
         { mp: 'Mirakl (Payback)', ok: true, payer: /MANGOPAY/i, ref: /\b(PAY\d{4,})\b/i,
           brand: 'Payback', short: 'Payback', host: 'paybackde-prod.mirakl.net', shop: 'Payback DE', cur: 'EUR' },
+        // Bauhaus DE — panel bauhausde-prod.mirakl.net (domena Mirakla, wystarcza @connect mirakl.net), jeden sklep 4441
+        // „Beliani" (MK_SHOPID z jawna nazwa „Bauhaus DE"), EUR. Placi SAM, jak Home24 i XXXLutz: „SEPA-GUTSCHRIFT BAUHAUS
+        // E-Business Gesellschaft fuer Bau- und Hausbedarf mbH Co. KG Payout for invoice 233497 f or shop 4441 CUSTOMER REF
+        // Invoice233497" (wyciag Postbank 30695968, 07.12.2026, 70,39 — pierwsza wplata). 233497 = documentNumber pozycji cyklu
+        // (000000233497), wiec mkMatchCycle trafia cykl wprost. Odczyt panelu 08.12.2026: cykl ba2bbe7e (voucher 000069,
+        // 24.07–06.12.2026, zamowienia 79,99 − prowizja 9,60 = 70,39, wyplata 07.12). Platnik waski („BAUHAUS E-Business"):
+        // samo „BAUHAUS" moze stac w tytule klienta.
+        { mp: 'Mirakl (Bauhaus)', ok: true, payer: /BAUHAUS\s*E[\s-]*BUSINESS/i, ref: MK_RE_INVOICE,
+          brand: 'Bauhaus', short: 'Bauhaus', host: 'bauhausde-prod.mirakl.net', shop: 'Bauhaus DE', cur: 'EUR' },
+        // Gdyby numeru faktury w tytule zabraklo albo zmienil ksztalt — wiersz ma zostac nazwany i trafic do arkusza
+        // („Bauhaus DE", konto 1471), a nie zniknac (mkDetect pomija regule z nietrafionym wzorcem referencji).
+        { mp: 'Bauhaus',           ok: false, payer: /BAUHAUS\s*E[\s-]*BUSINESS/i, ark: 'Bauhaus DE' },
         // But (BUT INTERNATIONAL) — panel but-prod.mirakl.net, sklep 2496. Placi przez
         // Mangopay, tytul ma ten sam uklad co Maxeda: „Mangopay 281371 BUT INTERNATI
         // CUSTOMER REF <32 hex>". Numer po „Mangopay" to referencja wyplaty, hex to
@@ -54826,7 +55113,11 @@
         // Payback DE: sklep 2075 odczytany 25.11.2026 z panelu (currentShopUUID na stronie glownej, shops/current „Beliani DE",
         // uuid 2075, EUR; /_menu bez przelacznika — jedyny sklep loginu). Nazwe wpisujemy jawnie — panel mowi „Beliani DE".
         '2075': { mp: 'Mirakl (Payback)', brand: 'Payback', short: 'Payback',
-                  host: 'paybackde-prod.mirakl.net', shop: 'Payback DE', cur: 'EUR' }
+                  host: 'paybackde-prod.mirakl.net', shop: 'Payback DE', cur: 'EUR' },
+        // Bauhaus DE: sklep 4441 odczytany 08.12.2026 z panelu (currentShopUUID na stronie glownej, shops/current „Beliani",
+        // uuid 4441, EUR; /_menu bez przelacznika — jedyny sklep loginu). Nazwe wpisujemy jawnie — panel mowi „Beliani".
+        '4441': { mp: 'Mirakl (Bauhaus)', brand: 'Bauhaus', short: 'Bauhaus',
+                  host: 'bauhausde-prod.mirakl.net', shop: 'Bauhaus DE', cur: 'EUR' }
     };
     // Numery sklepow Leroya rozpoznane z WGRANYCH eksportow — kraj bierze sie z kolumny
     // „Sales channel" (LMES -> ES). Zapamietujemy je, bo panel takiej kolumny nie oddaje:
@@ -56807,6 +57098,7 @@
     // Czesc wierszy raportu nie ma jak trafic na auftrag: albo w ogole nie ma numeru
     // zamowienia (Goodwill Concession, other-transaction), albo numer jest wewnetrznym
     // identyfikatorem Amazona, a nie numerem zamowienia klienta (Liquidations, removal).
+    // Wyjatek od 08.12.2026: Liquidations z numerem zamowienia klienta (MK_AMZ_LIQ) ida na liste zwrotow.
     // U Was odklada sie je do arkusza, w ktorym marketing dopisuje wlasciwe zamowienie.
     // Modul robi teraz te liste sam — sprawdzone na 12 raportach: z 43 pozycji Waszego
     // arkusza znalazlem 38, a pozostale 5 to 4 sprzed zakresu tych plikow i 1 z Amazon.it.
@@ -56848,11 +57140,23 @@
     // VAT-u - osobna pozycja z rodzajem, jak SAFE-T (nie doliczana do zwrotu tego zamowienia), a w Saldach
     // wsrod claimow, przy ktorych VAT poprawia sie recznie. Kwota: te same typy pozycji co zwykly zwrot.
     const MK_AMZ_ATOZ = 'A-to-z Guarantee Refund';
+    // ===== Liquidations z numerem zamowienia klienta (08.12.2026) =====
+    // Amazon sprzedaje zwrocony towar w likwidacji. Do listopada 2026 w raporcie stal przy tym wylacznie wlasny
+    // identyfikator likwidacji (150030072338552, 10011212039911 — 9 rozliczen DE z 05–10.2026), wiec szlo to na liste
+    // „do wyjasnienia". W rozliczeniu DE 28367276442 (wyplata 04.12.2026) dwie likwidacje przyszly z numerem zamowienia
+    // klienta: 028-9009049-3130755 (+9.83) i 304-5597025-4016349 (+33.84) — oba zamowienia byly wczesniej zwrocone
+    // w calosci. Zespol zaksiegowal je recznie: nota ZE ZNAKIEM MINUS na kwote Principal na tickecie zwrotu (697420,
+    // 697427), z data wyplaty; oplaty brokerskiej (LiquidationsBrokerageFee) na tickecie nie ma. Decyzja uzytkownika
+    // 08.12.2026: tak ma to robic HUB. Osobna pozycja z rodzajem, jak SAFE-T (nie doliczana do zwrotu tego zamowienia).
+    // Likwidacja z samym identyfikatorem i „Liquidations Adjustments" zostaja na liscie, jak dotad.
+    const MK_AMZ_LIQ = 'Liquidations';
+    const MK_AMZ_NR_KLIENTA = /^\d{3}-\d{7}-\d{7}$/;
     // ===== Regula znaku (decyzja z 12.08.2026) =====
     // Kwota w raporcie UJEMNA  -> to zwrot, ksiegujemy normalnie w tickecie.
     // Kwota DODATNIA           -> Amazon oddaje pieniadze, ksiegujemy ZE ZNAKIEM MINUS.
     // W obu przypadkach zostawiamy komentarz. Dotyczy SAFE-T, REVERSAL_REIMBURSEMENT,
-    // Chargeback Refund i A-to-z (5.60); zwykly Refund jest zawsze ujemny, wiec wpada w pierwszy wariant.
+    // Chargeback Refund, A-to-z (5.60) i Liquidations z numerem zamowienia (08.12.2026);
+    // zwykly Refund jest zawsze ujemny, wiec wpada w pierwszy wariant.
     function amzNum(v){
         const s = String(v == null ? '' : v).trim();
         if (!s || /^nan$/i.test(s)) return 0;
@@ -56922,7 +57226,8 @@
         const C = { set: ix['settlement-id'], dep: ix['deposit-date'], tot: ix['total-amount'], cur: ix['currency'],
                     tt: ix['transaction-type'], ord: ix['order-id'], mkt: ix['marketplace-name'],
                     pt: ix['price-type'], py: ix['price-amount'], ag: ix['promotion-amount'],
-                    oth: ix['other-amount'], sku: ix['sku'], adj: ix['adjustment-id'], post: ix['posted-date'] };
+                    oth: ix['other-amount'], sku: ix['sku'], adj: ix['adjustment-id'], post: ix['posted-date'],
+                    fee: ix['item-related-fee-amount'] };
         const amtCols = MK_AMZ_AMT_COLS.map(function (k){ return ix[k]; }).filter(function (i){ return i != null; });
 
         let setId = '', payDate = '', total = null, cur = '';
@@ -56931,6 +57236,7 @@
         const prinOrd = {}, taxOrd = {}, skuOrd = {}, dataOrd = {};   // v3.91
         const gw = [], rekomp = {}, chgOrd = {}, mktCnt = {}, doWyj = [], nieznane = {};
         const atoz = {};                                   // v5.60: A-to-z Guarantee Refund po numerze
+        const liq = {};                                    // 08.12.2026: Liquidations z numerem zamowienia klienta
         // ReturnShipping przy zwrocie: kandydaci do rozstrzygniecia po petli (rsKand) i zdarzenia
         // zwrotu z wierszem Principal (refPrin). Grupa zdarzenia = zamowienie + adjustment-id
         // + dzien posted-date — wiersze jednego zdarzenia zwrotu nosza ten sam adjustment-id.
@@ -56939,7 +57245,7 @@
             return nr + '|' + String(rr[C.adj] == null ? '' : rr[C.adj]).trim()
                       + '|' + String(rr[C.post] == null ? '' : rr[C.post]).slice(0, 10);
         };
-        let gross = 0, refund = 0, nOrd = 0, nRef = 0, sumAll = 0, gwKolizja = 0, rekompN = 0, atozW = 0;
+        let gross = 0, refund = 0, nOrd = 0, nRef = 0, sumAll = 0, gwKolizja = 0, rekompN = 0, atozW = 0, liqW = 0;
         let eprN = 0, eprSum = 0, cofN = 0, cofSum = 0;   // v3.84
 
         for (let i = 1; i < linie.length; i++){
@@ -56981,6 +57287,31 @@
             // v3.84: cofnieta wyplata — liczymy osobno, ale ZOSTAJE na liscie do wyjasnienia
             // (nizej), bo to pozycja, ktora ktos musi zobaczyc i rozliczyc z bankiem.
             if (tt && MK_AMZ_COFN.test(tt)) { cofN++; cofSum = r2(cofSum + (amzNum(r[C.oth]) || amzNum(r[C.py]))); }
+            // 08.12.2026: likwidacja z numerem zamowienia klienta — osobna pozycja na liste zwrotow (MK_AMZ_LIQ),
+            // nie na liste do wyjasnienia. Kwota: te same typy pozycji co przy zamowieniu i zwrocie (w znanych
+            // plikach likwidacja ma sam Principal, raz doszedl Tax 0.14) plus promocje. Oplata brokerska stoi
+            // w item-related-fee-amount — idzie tylko do opisu, na ticket nie. Wiersz z kwota, ktorej te typy
+            // nie obejmuja (inny price-type, other-amount), idzie na liste do wyjasnienia jak dotad: nic nie
+            // znika po cichu.
+            if (ttU === 'LIQUIDATIONS' && MK_AMZ_NR_KLIENTA.test(on)){
+                const lpt = String(r[C.pt] == null ? '' : r[C.pt]).trim().toUpperCase();
+                const lpy = amzNum(r[C.py]);
+                const lok = (lpt === 'PRINCIPAL' || lpt === 'TAX' || lpt === 'SHIPPING' || lpt === 'SHIPPINGTAX');
+                const lv = r2((lok ? lpy : 0) + amzNum(r[C.ag]));
+                const lop = amzNum(r[C.fee]);
+                const ldt = String(r[C.post] == null ? '' : r[C.post]).slice(0, 10);
+                if (lv || lop){
+                    const e = liq[on] || (liq[on] = { suma: 0, vat: 0, oplata: 0, data: '' });
+                    if (lv){ e.suma = r2(e.suma + lv); liqW++; ids[on] = 1; }
+                    if ((lpt === 'TAX' || lpt === 'SHIPPINGTAX') && lpy) e.vat = r2(e.vat + lpy);
+                    if (lop) e.oplata = r2(e.oplata + lop);
+                    if (ldt && (!e.data || ldt < e.data)) e.data = ldt;
+                }
+                const lreszta = r2((lok ? 0 : lpy) + amzNum(r[C.oth]));
+                if (lreszta)
+                    doWyj.push({ id: on, typ: tt, kwota: lreszta, kraj: kraj, data: ldt, znany: true });
+                continue;
+            }
             if (tt && !MK_AMZ_POMIN.test(tt) && !MK_AMZ_OBSL.test(tt)){
                 // Kwota: przy Liquidations stoi w price-amount (wiersz „Principal"), przy
                 // reszcie w other-amount. Drugi wiersz likwidacji — sama oplata brokerska
@@ -57116,8 +57447,8 @@
         if (total == null) return { err: 'nagłówek wypłaty nie ma total-amount' };
         // „safeT" zniknelo w 3.74 (zastapil je licznik rekompN), a warunek zostal — raport bez
         // Order i Refund konczyl sie ReferenceError zamiast tego komunikatu (5.53).
-        if (!nOrd && !nRef && !rekompN && !gw.length && !atozW)
-            return { err: 'w raporcie nie ma ani jednej pozycji Order / Refund / SAFE-T / A-to-z' };
+        if (!nOrd && !nRef && !rekompN && !gw.length && !atozW && !liqW)
+            return { err: 'w raporcie nie ma ani jednej pozycji Order / Refund / SAFE-T / A-to-z / Liquidations z numerem zamówienia' };
 
         let dom = '', domN = 0;
         Object.keys(mktCnt).forEach(function (k){ if (mktCnt[k] > domN){ domN = mktCnt[k]; dom = k; } });
@@ -57193,6 +57524,27 @@
                     + (e.data ? (' · ' + e.data) : '')
                     + '\nPozycja osobna — nie sumuje się ze zwrotem tego zamówienia.' });
         });
+        // 08.12.2026: Liquidations z numerem zamowienia klienta - jedna pozycja na numer, rodzaj MK_AMZ_LIQ.
+        // W raporcie dodatnia (wplyw ze sprzedazy likwidacyjnej), wiec wg reguly znaku idzie ZE ZNAKIEM MINUS -
+        // dokladnie tak, jak zespol zaksiegowal recznie 9.83 i 33.84 z rozliczenia 28367276442.
+        let liqSum = 0, liqVat = 0;
+        const liqPoz = [];
+        Object.keys(liq).forEach(function (id){
+            const e = liq[id];
+            if (!e.suma) return;
+            liqSum = r2(liqSum + e.suma);
+            if (e.vat) liqVat++;
+            liqPoz.push({ id: id, amt: Math.abs(e.suma),
+                sign: (e.suma > 0 ? -1 : 1),
+                rodzaj: MK_AMZ_LIQ,
+                data: e.data || '',
+                note: MK_AMZ_LIQ + ' — ' + opisWspolny + '\n'
+                    + 'Zamówienie ' + id + ' · ' + (e.suma > 0 ? '+' : '') + f2(e.suma) + ' ' + (cur || '')
+                    + (e.data ? (' · ' + e.data) : '')
+                    + '\nAmazon sprzedał zwrócony towar w likwidacji'
+                    + (e.oplata ? (' (opłata brokerska ' + f2(e.oplata) + ' ' + (cur || '') + ' potrącona w wypłacie, na tickecie jej nie ma)') : '')
+                    + '.\nPozycja osobna — nie sumuje się ze zwrotem tego zamówienia.' });
+        });
 
         // ---- wiersze do pliku importu: DOKLADNIE arkusz „Order" dzisiejszej aplikacji ----
         // 35 kolumn; 6 = „Order", 7 = numer, 23 = „Goodwill", 24 = kwota, 25 = Type,
@@ -57262,6 +57614,7 @@
         const refExtra = [];
         rekompPoz.forEach(function (x){ refExtra.push(x); });
         atozPoz.forEach(function (x){ refExtra.push(x); });               // v5.60
+        liqPoz.forEach(function (x){ refExtra.push(x); });                // 08.12.2026: Liquidations z numerem zamowienia
         gw.filter(function (x){ return x.ref; }).forEach(function (x){
             refExtra.push({ id: x.order, amt: Math.abs(x.amt), rodzaj: 'Goodwill',
                 note: (x.rs ? 'ReturnShipping (Refund) — oddany koszt odesłania, księgowany jak Goodwill — '
@@ -57300,6 +57653,7 @@
             gross: gross, refund: refund, nOrd: nOrd, nRef: nRef,
             rekomp: rekompN, rekompSum: rekompSum, rekompN: Object.keys(rekomp).length,
             atozN: atozPoz.length, atozSum: atozSum, atozVat: atozVat,      // v5.60: A-to-z Guarantee Refund
+            liqN: liqPoz.length, liqSum: liqSum, liqVat: liqVat,            // 08.12.2026: Liquidations z numerem zamowienia
             chargeback: Object.keys(chgOrd).length,
             // v3.83: DE i IT sa sprawdzone na zywych rozliczeniach (11 raportow DE,
             // 7 rozliczen IT). UK/FR/ES maja tabele kont przepisana z dzisiejszej
@@ -68724,6 +69078,12 @@
         // Etykieta jak w arkuszu („Altex RO", konto 1378), waluta RON. Host wpisany wprost, nie przez MK_ALX_HOST (martwa strefa).
         { label: 'Altex RO',   mp: 'Altex', brand: 'Altex', short: 'Altex', kind: 'altex',
           host: 'marketplace.altex.ro', shop: 'Altex RO', cur: 'RON' },
+        // Temu CH — wyplata z rozliczenia za okres, dopasowanie po KWOCIE wyplaty z listy wyplat panelu (blok „TEMU CH").
+        // Etykieta i marka WIELKIMI literami, jak w arkuszu i w _Markety („TEMU CH", konto 1380) — mkShort sklada z marki
+        // i kraju nazwe wiersza arkusza, wiec „Temu CH" nie zgadzaloby sie znak w znak. Host wpisany wprost, nie przez
+        // MK_TEM_HOST (martwa strefa).
+        { label: 'TEMU CH',    mp: 'Temu', brand: 'TEMU', short: 'TEMU', kind: 'temu',
+          host: 'ch.seller.temu.com', shop: 'TEMU CH', cur: 'CHF' },
         // Limango Mirakl — panel limango.mirakl.net, sklep 2077, ustawienie importu 254.
         // To jest kanal zywy: wplate dodaje sie z wyciagu, z arkusza („Limango DE") albo recznie,
         // a rozliczenie pobiera sie z panelu jak przy kazdym innym Miraklu.
@@ -70907,6 +71267,509 @@
     function mkCzescioweWiersze(job, rows){
         if (job && job.kind === 'kfl') return kflWieloWiersze(job, rows);
         return shpKuponyWiersze(job, rows);
+    }
+
+    // ================= TEMU CH =================
+    // Panel sprzedawcy ch.seller.temu.com („Beliani Schweiz", mall 670702094118245, CHF) — NIE Mirakl. Rozpoznanie 08.12.2026
+    // (pamiec `temu-ch-rozpoznanie`, same odczyty w Chrome uzytkownika):
+    //  * Temu wyplaca z ROZLICZENIA za okres (statement): wyplata = sprzedaz („Order Payment") − zwroty („Refund")
+    //    − potracenia („Others", np. „Delayed fulfillment deduction" 5,00) − rezerwa („Reserve amount", ok. 10% sprzedazy,
+    //    zwalniana jako „Released amount" na poczatku NASTEPNEGO okresu). Trzy wyplaty 05–12.2026, trzy co do grosza:
+    //    69,91 = 83,23 − 5,00 − 8,32;  8,32 = samo zwolnienie rezerwy;  392,24 = 477,48 − 37,50 − 47,74.
+    //  * API strony „Payments" (POST JSON, ciasteczko sesji). Z karty panelu zwykly fetch BEZ naglowkow anty-botowych
+    //    (Anti-Content, x-phan-data, VerifyAuthToken) odpowiada 200 — sprawdzone:
+    //      /mms/payment/disbursement/list {page, size}  -> result.total, result.mall_withdraw_order_simple_volist[]:
+    //          withdraw_order_id (LWO…), amount {amount w groszach, digital_text}, currency, status, created_at (ms),
+    //          statement_begin_time / statement_end_time (ms) — okres rozliczenia tej wyplaty
+    //      /mms/statement/order/list {begin_create_time, end_create_time, page, size} -> result.total,
+    //          result.mall_transaction_flow_volist[]: flow_id, ori_biz_category (Order Payment | Refund | Others | Reserve),
+    //          sub_biz_category, order_id (PO-192-… = ff_number auftragu; rezerwa: LWO…_in / _off), parent_order_sn,
+    //          prod_amount / fee_amount / other_amount / total_amount, created_at (ms)
+    //    Bez {page, size} lista wyplat odpowiada „System error". Oficjalne Open Platform (partner-eu.temu.com) na tym
+    //    koncie: „Invalid access" — dlatego API strony.
+    //  * Na auftrag idzie PELNA kwota zamowienia (prod_amount z „Order Payment"), konto 1380 — tak zaksiegowala recznie
+    //    K. Poltorak (14479868: 83,23 z data wyplaty, potracenie 5,00 nie poszlo na auftrag). Potracenia i rezerwe ksieguje
+    //    w Sage przy wyplacie z wyciagu (1381 TEMU CH Reserve, 6615 TEMU CH 0%) — HUB ich nie ksieguje, tylko pokazuje
+    //    (decyzja uzytkownika 08.12.2026). Zwrot („Refund") idzie na liste zwrotow (nota w tickecie na 1380).
+    // Import: ustawienie 278 „Temu CH" (zalozone 08.12.2026 jako duplikat 269 MediaMarkt Saturn CH): CHF, konto 1380,
+    // subkonto 8100, booking 9 (Fulfillment No — PO-192-… prowadzi do auftragu, sprawdzone na 5 zamowieniach), data 3,
+    // numer 5, kwota 15, sprzedawcy CH (AAch) — domyslny uklad MK_HDR, wiec plik sklada mkCsvText z data.ord.
+    // Zrodlem zlecenia jest WIERSZ ARKUSZA „TEMU CH" (konto 1380, zakladka Uli) albo „+ Dodaj wpłatę" — wyciagu konta,
+    // na ktore Temu placi, HUB nie czyta. Dopasowanie: kwota wyplaty z listy wyplat + data (Temu: 1–5 dni roboczych).
+    const MK_TEM_HOST = 'ch.seller.temu.com';
+    const MK_TEM_PANEL = 'https://' + MK_TEM_HOST + '/payment.html';
+    const MK_TEM_SHOP = 'TEMU CH';
+    const MK_TEM_CUR = 'CHF';
+    const MK_TEM_NA_STRONIE = 50;               // pozycji rozliczenia na jedno zapytanie (50 sprawdzone; panel pyta po 10)
+    const MK_TEM_STRON = 40;                    // najwyzej tyle stron jednego rozliczenia (2000 pozycji)
+    const MK_TEM_WYPL_NA_STRONIE = 10;          // wyplat na strone — tyle pyta panel
+    const MK_TEM_WYPL_STRON = 12;               // najwyzej tyle stron listy wyplat (od najnowszej)
+    const MK_TEM_OKNO = [-1, 10];               // dni od zlecenia wyplaty w Temu do daty wplywu z arkusza
+    const TEM_NR = /^PO-\d{3}-\d{8,}$/;         // numer zamowienia Temu = ff_number auftragu
+
+    // ---------- trzy drogi do API panelu (uklad jak przy bol i Shöpping) ----------
+    /* bez  — wprost (GM_xmlhttpRequest), ciasteczka dobiera menedzer skryptow;
+       z    — wprost z Cookie zdjetym przez GM_cookie;
+       most — zlecenie GM-magazynem do OTWARTEJ karty ch.seller.temu.com; ta pyta u siebie fetch-em (z karty panelu API
+              odpowiada 200 — sprawdzone 08.12.2026) i odsyla odpowiedz. Na panelu NIE MA guzika ani panelu HUB-a.
+       Magazynem jedzie wylacznie nazwa operacji i trzy liczby — adres i tresc zapytania sklada kazda strona sama
+       (temZapytanie). Czasy mostu te same co przy bol (BOL_MOST_*). Droge, ktora zadzialala, zapamietujemy. */
+    const MK_TEM_MZ = 'mkt_tem_most_z';         // zlecenie: prologistics -> karta panelu
+    const MK_TEM_MO = 'mkt_tem_most_o';         // odpowiedz: karta panelu -> prologistics
+    const MK_TEM_DR = 'mkt_tem_droga';          // ktora droga ostatnio zadzialala
+    const MK_TEM_MP = 'mkt_tem_most_puls';      // znak zycia karty panelu (czas ostatniego)
+    const TEM_DROGI = { bez: 'wprost', z: 'wprost z ciasteczkiem', most: 'przez kartę panelu' };
+    const TEM_NAGL = { 'accept': 'application/json, text/plain, */*', 'content-type': 'application/json;charset=UTF-8' };
+    function temZapytanie(op, a, b, s){
+        const liczba = function (v, re){
+            const t = String(v == null ? '' : v);
+            if (!re.test(t)) throw new Error('Temu: niepoprawny parametr zapytania „' + t.slice(0, 20) + '”');
+            return Number(t);
+        };
+        if (op === 'wyplaty')
+            return { sciezka: '/mms/payment/disbursement/list',
+                     tresc: JSON.stringify({ page: liczba(a, /^\d{1,3}$/), size: MK_TEM_WYPL_NA_STRONIE }) };
+        if (op === 'ruchy')
+            return { sciezka: '/mms/statement/order/list',
+                     tresc: JSON.stringify({ begin_create_time: liczba(a, /^\d{12,14}$/), end_create_time: liczba(b, /^\d{12,14}$/),
+                                             page: liczba(s, /^\d{1,3}$/), size: MK_TEM_NA_STRONIE }) };
+        throw new Error('Temu: nieznana operacja „' + String(op).slice(0, 30) + '”');
+    }
+    async function temWprost(op, a, b, s, zCiastkiem){
+        const q = temZapytanie(op, a, b, s);
+        const hdrs = { 'accept': TEM_NAGL.accept, 'content-type': TEM_NAGL['content-type'], 'referer': MK_TEM_PANEL };
+        if (zCiastkiem){
+            const ck = await gmCookies('https://' + MK_TEM_HOST + '/');
+            if (ck) hdrs['Cookie'] = ck;
+        }
+        const r = await new Promise(function (ok, nie){
+            if (typeof GM_xmlhttpRequest === 'undefined'){ nie(new Error('brak GM_xmlhttpRequest')); return; }
+            GM_xmlhttpRequest({ method: 'POST', url: 'https://' + MK_TEM_HOST + q.sciezka, headers: hdrs, data: q.tresc,
+                timeout: 60000, onload: ok,
+                onerror: function (){ nie(new Error('nie mogę połączyć się z ' + MK_TEM_HOST
+                    + ' — jeśli ScriptCat pyta o dostęp do temu.com, zgódź się')); },
+                ontimeout: function (){ nie(new Error(MK_TEM_HOST + ' nie odpowiedział na czas')); } });
+        });
+        const typ = (String(r.responseHeaders || '').match(/^content-type:\s*([^\r\n;]+)/im) || ['', ''])[1].trim();
+        const host = String(r.finalUrl || '').split('/')[2] || '';
+        return { status: r.status, typ: typ, tekst: String(r.responseText || ''), host: host };
+    }
+    function temJson(x){ try { return JSON.parse(String((x && x.tekst) || '')); } catch (e){ return null; } }
+    function temLista(op, j){
+        const r = j && j.result;
+        if (!r) return null;
+        const L = op === 'wyplaty' ? r.mall_withdraw_order_simple_volist : r.mall_transaction_flow_volist;
+        if (Array.isArray(L)) return L;
+        // Pusty okres: Temu bywa, ze listy nie podaje wcale — wtedy liczy sie samo total = 0.
+        return (Number(r.total) === 0) ? [] : null;
+    }
+    // Odpowiedz przyjmujemy, gdy jest TYM, o co pytalismy: success i lista z „result".
+    function temDobra(op, x){
+        if (!x || x.status !== 200) return false;
+        const j = temJson(x);
+        return !!(j && j.success === true && temLista(op, j));
+    }
+    // Jak WYGLADA odrzucona odpowiedz — nigdy jej tresc (to dane rozliczen). Kod i komunikat bledu Temu sa bezpieczne
+    // i mowia najwiecej (np. „need login").
+    function temKsztalt(x){
+        const cz = [], t = String((x && x.tekst) || '');
+        cz.push('odpowiedź ' + t.length + ' znaków');
+        if (!t.length) cz.push('treść PUSTA — zapytanie mogło zostać zablokowane, zanim wyszło');
+        else if (/^\s*</.test(t)) cz.push('strona HTML, nie JSON — logowanie albo ochrona panelu');
+        else {
+            const j = temJson(x);
+            if (!j) cz.push('treść nie jest JSON-em');
+            else {
+                cz.push('JSON z polami: ' + (Object.keys(j).join(', ') || '(pusty obiekt)'));
+                if (j.error_code != null) cz.push('kod ' + String(j.error_code).slice(0, 12));
+                if (j.error_msg) cz.push('„' + String(j.error_msg).slice(0, 80) + '”');
+            }
+        }
+        if (x && x.typ) cz.push('typ ' + x.typ);
+        if (x && x.host && x.host !== MK_TEM_HOST) cz.push('przekierowanie na ' + x.host);
+        return ' [' + cz.join(' · ') + ']';
+    }
+
+    // ----- pytajacy (prologistics) -----
+    const temCzeka = {};           // id zlecenia -> odbiorca odpowiedzi
+    let temMostBrak = 0;           // kiedy ostatnio karta panelu nie odpowiedziala
+    function temMostOdbior(txt){
+        if (!txt) return;
+        let o = null;
+        try { o = JSON.parse(txt); } catch (e){ return; }
+        if (o && o.id && temCzeka[o.id]) temCzeka[o.id](o);
+    }
+    if (onProlo){
+        try { GM_addValueChangeListener(MK_TEM_MO, function (k, s, n){ temMostOdbior(n); }); } catch (e){}
+    }
+    // Oddaje odpowiedz w ksztalcie temWprost; null, gdy zadna karta panelu nie przyjela zlecenia; rzuca, gdy przyjela i padla.
+    function temMost(op, a, b, s){
+        return new Promise(function (resolve, reject){
+            if (typeof GM_setValue === 'undefined' || typeof GM_getValue === 'undefined'){ resolve(null); return; }
+            const t0 = Date.now();
+            const id = t0.toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+            let koniec = false, przyjete = 0, zegar = null, powiedziane = false, puls = 0;
+            try { puls = Number(GM_getValue(MK_TEM_MP, 0)) || 0; } catch (e){}
+            const ack = (puls && t0 - puls < 5 * BOL_MOST_PULS) ? BOL_MOST_ACK_SPI : BOL_MOST_ACK;
+            function sprzataj(){
+                koniec = true;
+                delete temCzeka[id];
+                if (zegar) clearInterval(zegar);
+                // Odpowiedz niesie rozliczenie — nie zostaje w magazynie.
+                try { GM_setValue(MK_TEM_MZ, ''); GM_setValue(MK_TEM_MO, ''); } catch (e){}
+            }
+            temCzeka[id] = function (o){
+                if (koniec) return;
+                if (o.etap === 'przyjete'){ if (!przyjete) przyjete = Date.now(); return; }
+                if (o.etap !== 'wynik') return;
+                sprzataj();
+                if (!o.ok){ reject(new Error(String(o.blad || 'karta panelu nie wykonała zapytania'))); return; }
+                resolve({ status: o.status, typ: String(o.typ || '').split(';')[0].trim(), host: MK_TEM_HOST, tekst: String(o.tresc || '') });
+            };
+            zegar = setInterval(function (){
+                try { temMostOdbior(String(GM_getValue(MK_TEM_MO, '') || '')); } catch (e){}
+                if (koniec) return;
+                const dt = Date.now() - t0;
+                if (!przyjete && dt > ack){ sprzataj(); temMostBrak = Date.now(); resolve(null); }
+                else if (!przyjete && dt > BOL_MOST_ACK && !powiedziane){
+                    powiedziane = true;
+                    try { say('Temu — karta panelu jest otwarta, ale śpi w tle. Czekam, aż się odezwie (do '
+                            + Math.round(ack / 1000) + ' s); szybciej będzie, gdy na nią zajrzysz.'); } catch (e){}
+                }
+                else if (przyjete && Date.now() - przyjete > BOL_MOST_MAX){
+                    sprzataj();
+                    reject(new Error('karta panelu przyjęła zapytanie, ale nie odpowiedziała w '
+                                   + Math.round(BOL_MOST_MAX / 1000) + ' s'));
+                }
+            }, 250);
+            try {
+                GM_setValue(MK_TEM_MZ, JSON.stringify({ id: id, op: String(op), a: String(a == null ? '' : a),
+                                                        b: String(b == null ? '' : b), s: String(s == null ? '' : s), kiedy: t0 }));
+            } catch (e){ sprzataj(); resolve(null); }
+        });
+    }
+
+    // ----- wykonawca (karta ch.seller.temu.com) -----
+    // Nie stawia guzika ani panelu. Slucha zlecen i odpowiada; nic wiecej.
+    if (onTemP){
+        const widziane = {};
+        const odpowiedz = function (o){
+            o.kiedy = Date.now();
+            try { GM_setValue(MK_TEM_MO, JSON.stringify(o)); } catch (e){}
+        };
+        const obsluz = async function (txt){
+            if (!txt) return;
+            let z = null;
+            try { z = JSON.parse(txt); } catch (e){ return; }
+            if (!z || !z.id || widziane[z.id]) return;
+            widziane[z.id] = 1;
+            // Zlecenie starsze niz dwie minuty jest nieaktualne — pytajacy dawno przestal czekac.
+            if (!z.kiedy || Date.now() - z.kiedy > 120000) return;
+            odpowiedz({ id: z.id, etap: 'przyjete' });
+            let o;
+            try {
+                const q = temZapytanie(z.op, z.a, z.b, z.s);
+                const res = await fetch(q.sciezka, { method: 'POST', credentials: 'include', headers: TEM_NAGL, body: q.tresc });
+                o = { id: z.id, etap: 'wynik', ok: true, status: res.status, typ: String(res.headers.get('content-type') || ''),
+                      tresc: await res.text() };
+            } catch (e){
+                o = { id: z.id, etap: 'wynik', ok: false, blad: String((e && e.message) || e) };
+            }
+            // Pytajacy trzyma zlecenie w magazynie, dopoki nie dostanie wyniku. Gdy go tam juz nie ma, wynik (rozliczenie)
+            // nie idzie do magazynu wcale.
+            let czeka = false;
+            try { czeka = String(GM_getValue(MK_TEM_MZ, '') || '').indexOf('"' + z.id + '"') >= 0; } catch (e){}
+            if (!czeka) return;
+            odpowiedz(o);
+            setTimeout(function (){
+                try {
+                    const t = String(GM_getValue(MK_TEM_MO, '') || '');
+                    if (t && t.indexOf('"' + z.id + '"') >= 0) GM_setValue(MK_TEM_MO, '');
+                } catch (e){}
+            }, 30000);
+        };
+        let pulsKiedy = 0;
+        const puls = function (){
+            const t = Date.now();
+            if (t - pulsKiedy < BOL_MOST_PULS) return;
+            pulsKiedy = t;
+            try { GM_setValue(MK_TEM_MP, t); } catch (e){}
+        };
+        const tyknij = function (){
+            puls();
+            let v = '';
+            try { v = String(GM_getValue(MK_TEM_MZ, '') || ''); } catch (e){ return; }
+            obsluz(v);
+        };
+        try { GM_addValueChangeListener(MK_TEM_MZ, function (k, s, n){ obsluz(n); }); } catch (e){}
+        try { window.addEventListener('pagehide', function (){ try { GM_setValue(MK_TEM_MP, 0); } catch (e){} }); } catch (e){}
+        // Zegar to zapas za nasluchem magazynu: Worker z blob-a (karta w tle dlawi setInterval), a gdy padnie — zwykly zegar.
+        let tykow = 0, zapas = false;
+        const zapasowy = function (){ if (zapas) return; zapas = true; setInterval(tyknij, 1000); };
+        try {
+            const url = URL.createObjectURL(new Blob(['setInterval(function(){ postMessage(1); }, 1000);'],
+                                                     { type: 'text/javascript' }));
+            const w = new Worker(url);
+            w.onmessage = function (){ tykow++; tyknij(); };
+            w.onerror = zapasowy;
+            setTimeout(function (){ if (tykow < 1) zapasowy(); }, 4000);
+        } catch (e){ zapasowy(); }
+        tyknij();
+        try {
+            if (!sessionStorage.getItem('hub_tem_gotowa')){
+                sessionStorage.setItem('hub_tem_gotowa', '1');
+                mkToast('HUB ' + MK_VER + ': ta karta podaje wypłaty Temu do prologistics. Nic tu nie trzeba klikać — wystarczy, że jest otwarta.');
+            }
+        } catch (e){}
+    }
+
+    async function temZapytaj(op, a, b, s){
+        let pamiec = '';
+        try { pamiec = String(GM_getValue(MK_TEM_DR, '') || ''); } catch (e){}
+        const kolej = ['bez', 'z', 'most'];
+        if (kolej.indexOf(pamiec) > 0){ kolej.splice(kolej.indexOf(pamiec), 1); kolej.unshift(pamiec); }
+        const proby = [];
+        let r = null, droga = '', ostatni = '';
+        for (let i = 0; i < kolej.length && !r; i++){
+            const d = kolej[i];
+            let x = null;
+            try {
+                if (d === 'most'){
+                    if (Date.now() - temMostBrak < 20000){ proby.push(TEM_DROGI[d] + ': karta nie odpowiada'); continue; }
+                    x = await temMost(op, a, b, s);
+                    if (!x){ proby.push(TEM_DROGI[d] + ': żadna karta ' + MK_TEM_HOST + ' nie odpowiedziała'); continue; }
+                } else x = await temWprost(op, a, b, s, d === 'z');
+            } catch (e){
+                proby.push(TEM_DROGI[d] + ': ' + ((e && e.message) || e));
+                continue;
+            }
+            // Przez most takze 401/403 — to prawdziwy stan sesji na panelu.
+            if (temDobra(op, x) || (d === 'most' && (x.status === 401 || x.status === 403))){ r = x; droga = d; }
+            else {
+                const opis = 'HTTP ' + x.status + temKsztalt(x);
+                proby.push(TEM_DROGI[d] + ': ' + (opis === ostatni ? 'to samo' : opis));
+                ostatni = opis;
+            }
+        }
+        const co = op === 'wyplaty' ? ('lista wypłat, strona ' + a) : ('rozliczenie ' + temData(Number(a)) + ' – ' + temData(Number(b)) + ', strona ' + s);
+        if (!r){
+            throw new Error('Temu: nie dotarłem do panelu (' + co + '). Otwórz ' + MK_TEM_PANEL
+                + ' w drugiej karcie, zaloguj się i zostaw ją otwartą (jeśli już jest otwarta — odśwież ją),'
+                + ' potem kliknij „⬇ Pobierz zestawienia” jeszcze raz TUTAJ. Na panelu Temu nic nie trzeba klikać.'
+                + ' [próby: ' + proby.join(' · ') + ']');
+        }
+        try { mkLog('temu', co + ' — droga: ' + TEM_DROGI[droga] + ', HTTP ' + r.status
+                           + (proby.length ? (' (wcześniej: ' + proby.join(' · ') + ')') : '')); } catch (e){}
+        if (!temDobra(op, r))
+            throw new Error('Temu odrzuciło zapytanie (HTTP ' + r.status + temKsztalt(r) + ') — zaloguj się na ' + MK_TEM_PANEL);
+        if (droga !== pamiec){ try { GM_setValue(MK_TEM_DR, droga); } catch (e){} }
+        return r;
+    }
+    // Lista wyplat od najnowszej (strony po 10). Konczymy, gdy mamy wszystkie (total) albo strona przyszla pusta.
+    async function temWyplaty(){
+        const out = [], byl = {};
+        let stron = 0, total = null;
+        for (let p = 1; p <= MK_TEM_WYPL_STRON; p++){
+            const r = await temZapytaj('wyplaty', p);
+            stron++;
+            const j = temJson(r);
+            const L = temLista('wyplaty', j) || [];
+            if (total == null) total = Number(j.result.total);
+            L.forEach(function (w){
+                const k = String((w && w.withdraw_order_id) || '');
+                if (k && !byl[k]){ byl[k] = 1; out.push(w); }
+            });
+            if (!L.length || (isFinite(total) && out.length >= total)) break;
+        }
+        return { lista: out, stron: stron, total: total };
+    }
+    // Pozycje rozliczenia z okresu [od, doo] (ms, tak jak podaje je lista wyplat). „pelna" = mamy tyle, ile mowi total.
+    async function temRuchy(od, doo){
+        const out = [], byl = {};
+        let stron = 0, total = null;
+        for (let p = 1; p <= MK_TEM_STRON; p++){
+            const r = await temZapytaj('ruchy', od, doo, p);
+            stron++;
+            const j = temJson(r);
+            const L = temLista('ruchy', j) || [];
+            if (total == null) total = Number(j.result.total);
+            // Strona po przesunieciu: pozycja dopisana miedzy zapytaniami wraca na nastepnej — odsiewamy po flow_id.
+            L.forEach(function (x){
+                const k = String((x && (x.flow_id || x.trans_sn)) || '') + '|' + String((x && x.order_id) || '') + '|' + String((x && x.created_at) || '');
+                if (!byl[k]){ byl[k] = 1; out.push(x); }
+            });
+            if (!L.length || (isFinite(total) && out.length >= total)) break;
+        }
+        return { lista: out, stron: stron, total: total, pelna: isFinite(total) && out.length === total };
+    }
+    // Kwota z obiektu Temu: „amount" to grosze (z „decimals"), „digital_text" to zapas.
+    function temKw(v){
+        if (v == null) return null;
+        if (typeof v === 'number') return isFinite(v) ? r2(v) : null;
+        const dz = Number(v.decimals), a = Number(v.amount);
+        if (v.amount != null && isFinite(a)) return r2(a / Math.pow(10, isFinite(dz) && dz >= 0 && dz <= 4 ? dz : 2));
+        const n = Number(String(v.digital_text == null ? '' : v.digital_text).replace(/[^\d.\-]/g, ''));
+        return (v.digital_text != null && isFinite(n)) ? r2(n) : null;
+    }
+    function temWal(v){ return String((v && (v.currency_code || v.symbol)) || ''); }
+    // Dzien (czas lokalny) z milisekund: „RRRR-MM-DD".
+    function temDzien(ms){
+        const t = Number(ms);
+        if (!isFinite(t) || t <= 0) return '';
+        const d = new Date(t);
+        return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+    }
+    function temData(ms){ const d = temDzien(ms); return d ? (d.slice(8, 10) + '.' + d.slice(5, 7) + '.' + d.slice(0, 4)) : '?'; }
+    function temCzas(ms){
+        const t = Number(ms);
+        if (!isFinite(t) || t <= 0) return '';
+        const d = new Date(t);
+        return temData(t) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+    // Data z arkusza to dzien wplywu: Temu zleca wyplate rano dnia rozliczenia, bank ksieguje do 5 dni roboczych pozniej.
+    function temWOknie(dataArk, msWyplaty){
+        const a = mkDay(dataArk), b = mkDay(temDzien(msWyplaty));
+        if (a == null || b == null) return false;
+        const dni = Math.round((a - b) / 86400000);
+        return dni >= MK_TEM_OKNO[0] && dni <= MK_TEM_OKNO[1];
+    }
+    // Wplata, ktora przelot moze obsluzyc. TEN SAM warunek liczy licznik — PULAPKI: „Licznik i przelot muszą stawiać ten sam
+    // warunek".
+    function temDoPobrania(j){
+        return !!j && j.kind === 'temu' && mkTodo(j) && j.amount != null && isFinite(j.amount)
+            && /^\d{4}-\d{2}-\d{2}$/.test(String(j.date || ''));
+    }
+
+    // ---------- rozliczenie jednej wyplaty ----------
+    // Pozycje okresu wyplaty. Wynik:
+    //   ord      — zamowienie -> kwota do importu: suma „Order Payment" (prod_amount) z tego okresu, jeden wiersz na zamowienie;
+    //   ref      — zamowienie -> zwrot (−prod_amount „Refund") — idzie na liste zwrotow;
+    //   inne     — potracenia („Others") i oplaty doklejone do platnosci/zwrotu: TYLKO informacja (Sage 6615);
+    //   rezerwa  — zatrzymana („Reserve amount") i zwolniona („Released amount") — informacja (Sage 1381);
+    //   nieznane — pozycje, ktorych HUB nie zna: wstrzymuja import (jak przy Shöpping).
+    function temRozlicz(lista, w){
+        const kw = temKw(w.amount);
+        const p = { wyplata: { id: String(w.withdraw_order_id || ''), kwota: kw, kiedy: Number(w.created_at) || 0,
+                               od: Number(w.statement_begin_time) || 0, doo: Number(w.statement_end_time) || 0,
+                               waluta: String(w.currency || '') },
+                    ord: {}, ref: {}, kolej: [], inne: [], nieznane: [], bledy: [],
+                    sprzedaz: 0, zwroty: 0, inneSuma: 0, rezerwa: 0, zwolniona: 0, suma: 0, nRuchow: 0, csv: '' };
+        if (p.wyplata.waluta && p.wyplata.waluta !== MK_TEM_CUR)
+            p.bledy.push('wypłata Temu jest w ' + p.wyplata.waluta + ', a konto 1380 prowadzimy w ' + MK_TEM_CUR);
+        const nieznana = function (x, dlaczego){
+            p.nieznane.push({ typ: String(x.ori_biz_category || '?') + (x.sub_biz_category && x.sub_biz_category !== x.ori_biz_category ? (' / ' + x.sub_biz_category) : ''),
+                              nr: String(x.order_id || '').slice(0, 40), kw: temKw(x.total_amount), dlaczego: dlaczego });
+        };
+        const pierwszy = {};
+        (lista || []).slice().sort(function (a, b){ return (Number(a.created_at) || 0) - (Number(b.created_at) || 0); }).forEach(function (x){
+            if (!x) return;
+            const tot = temKw(x.total_amount);
+            if (tot == null){ nieznana(x, 'bez kwoty'); return; }
+            p.nRuchow++;
+            p.suma = r2(p.suma + tot);
+            const wal = temWal(x.total_amount);
+            if (wal && wal !== MK_TEM_CUR) p.bledy.push('pozycja ' + String(x.order_id || '?').slice(0, 40) + ' w walucie ' + wal);
+            const kat = String(x.ori_biz_category || '').trim(), pod = String(x.sub_biz_category || '').trim();
+            const nr = String(x.order_id || '').trim(), rodzic = String(x.parent_order_sn || '').trim();
+            const prod = temKw(x.prod_amount);
+            const opl = r2((temKw(x.fee_amount) || 0) + (temKw(x.other_amount) || 0));
+            // Platnosc i zwrot: kwota produktu + oplaty = suma pozycji. Inaczej nie wiemy, co jest czym.
+            const zgodna = prod != null && eq(r2(prod + opl), tot);
+            if (/^Order Payment$/i.test(kat)){
+                if (!TEM_NR.test(nr)){ nieznana(x, 'numer zamówienia nie w kształcie PO-…'); return; }
+                if (!zgodna || !(prod > 0)){ nieznana(x, 'kwota produktu ' + f2(prod) + ' + opłaty ' + f2(opl) + ' ≠ ' + f2(tot)); return; }
+                if (p.ord[nr] == null){ p.ord[nr] = 0; p.kolej.push(nr); pierwszy[nr] = Number(x.created_at) || 0; }
+                p.ord[nr] = r2(p.ord[nr] + prod);
+                if (opl){ p.inne.push({ typ: 'opłata przy płatności', nr: nr, kw: opl, kiedy: Number(x.created_at) || 0 }); p.inneSuma = r2(p.inneSuma + opl); }
+            } else if (/^Refund$/i.test(kat)){
+                if (!TEM_NR.test(nr)){ nieznana(x, 'numer zamówienia nie w kształcie PO-…'); return; }
+                if (!zgodna || !(prod < 0)){ nieznana(x, 'kwota produktu ' + f2(prod) + ' + opłaty ' + f2(opl) + ' ≠ ' + f2(tot)); return; }
+                p.ref[nr] = r2((p.ref[nr] || 0) - prod);
+                if (opl){ p.inne.push({ typ: 'opłata przy zwrocie', nr: nr, kw: opl, kiedy: Number(x.created_at) || 0 }); p.inneSuma = r2(p.inneSuma + opl); }
+            } else if (/^Others$/i.test(kat)){
+                // Potracenie (np. „Delayed fulfillment deduction") — decyzja uzytkownika 08.12.2026: tylko informacja.
+                p.inne.push({ typ: pod || kat, nr: TEM_NR.test(rodzic) ? rodzic : (TEM_NR.test(nr) ? nr : ''), kw: tot,
+                              kiedy: Number(x.created_at) || 0 });
+                p.inneSuma = r2(p.inneSuma + tot);
+            } else if (/^Reserve$/i.test(kat)){
+                if (tot < 0) p.rezerwa = r2(p.rezerwa - tot); else p.zwolniona = r2(p.zwolniona + tot);
+            } else nieznana(x, 'rodzaj pozycji nieznany HUB-owi');
+        });
+        // Zwrot na minus (odwrocony) to nie zwrot.
+        Object.keys(p.ref).forEach(function (nr){
+            if (p.ref[nr] > 0) return;
+            if (p.ref[nr]) p.nieznane.push({ typ: 'Refund (suma na plus)', nr: nr, kw: -p.ref[nr], dlaczego: 'zwrot zamówienia sumuje się na plus' });
+            delete p.ref[nr];
+        });
+        p.kolej.sort(function (a, b){ return (pierwszy[a] || 0) - (pierwszy[b] || 0); });
+        p.sprzedaz = r2(p.kolej.reduce(function (s, k){ return s + p.ord[k]; }, 0));
+        p.zwroty = r2(Object.keys(p.ref).reduce(function (s, k){ return s + p.ref[k]; }, 0));
+        if (kw == null) p.bledy.push('wypłata Temu ' + p.wyplata.id + ' bez kwoty');
+        else if (!eq(p.suma, kw))
+            p.bledy.push('pozycje rozliczenia ' + temData(p.wyplata.od) + ' – ' + temData(p.wyplata.doo) + ' sumują się do ' + f2(p.suma)
+                       + ', a wypłata Temu to ' + f2(kw) + ' (różnica ' + f2(r2(kw - p.suma)) + ') — sprawdź rozliczenie w panelu; tej wypłaty HUB nie zaimportuje');
+        if (p.nieznane.length)
+            p.bledy.push('pozycje, których HUB nie zna: ' + p.nieznane.map(function (x){
+                return x.typ + (x.nr ? (' ' + x.nr) : '') + ' ' + f2(x.kw) + ' (' + x.dlaczego + ')';
+            }).join(' · ') + ' — sprawdź je w panelu');
+        if (!p.kolej.length)
+            p.bledy.push('w tej wypłacie nie ma ani jednego zamówienia do importu'
+                       + (p.zwolniona ? (' (jest w niej zwolnienie rezerwy ' + f2(p.zwolniona) + ' — to sprawa Sage, konto 1381)') : ''));
+        return p;
+    }
+    function temZastosuj(j, p){
+        const bad = p.bledy.slice();
+        if (!eq(p.wyplata.kwota, j.amount)) bad.unshift('wypłata Temu ' + f2(p.wyplata.kwota) + ' ≠ ' + f2(j.amount) + ' z arkusza');
+        const both = Object.keys(p.ord).filter(function (k){ return p.ref[k] != null; });
+        j.data = { temu: p, shop: j.shop || MK_TEM_SHOP, gross: p.sprzedaz, refund: p.zwroty, net: p.wyplata.kwota,
+                   netOk: !bad.length, ord: p.ord, ref: p.ref, unknown: {}, skipped: {}, full: true, both: both,
+                   pays: 1, split: false, rows: p.kolej.length, total: p.kolej.length, pages: 1,
+                   how: 'wypłata Temu ' + p.wyplata.id };
+        j.status = bad.length ? 'partial' : 'ready';
+        j.msg = bad.join('; ');
+        const ni = p.inne.length;
+        j.note = 'do importu sprzedaż, jeden wiersz na zamówienie (' + p.kolej.length + ')'
+               + (p.zwroty ? (' · zwroty ' + Object.keys(p.ref).length + ' na ' + f2(p.zwroty) + ' — idą na listę zwrotów') : '')
+               + (ni ? (' · potrącenia Temu ' + f2(-p.inneSuma) + ' — tylko informacja (w Sage 6615)') : '')
+               + ((p.rezerwa || p.zwolniona) ? (' · rezerwa: zatrzymana ' + f2(p.rezerwa) + ', zwolniona ' + f2(p.zwolniona) + ' — tylko informacja (w Sage 1381)') : '');
+        return bad;
+    }
+    // Ramka przy zleceniu: z czego sklada sie wyplata, potracenia i rezerwa (tylko do wgladu), pozycje nieznane.
+    function temBox(j){
+        if (!onProlo || j.kind !== 'temu' || !j.data || !j.data.temu || !j.data.temu.wyplata) return '';
+        const p = j.data.temu, w = p.wyplata;
+        const kwOk = eq(j.data.net, j.amount) && eq(p.suma, w.kwota);
+        const plus = function (x){ return (x < 0 ? ' − ' : ' + ') + f2(Math.abs(x)); };
+        let h = '<div>wypłata Temu <b>' + esc(w.id) + '</b> z ' + esc(temCzas(w.kiedy))
+              + ' · rozliczenie ' + esc(temData(w.od)) + ' – ' + esc(temData(w.doo))
+              + ' · <a href="' + esc(MK_TEM_PANEL) + '" target="_blank" rel="noopener" style="color:#1d4ed8">Payments w panelu Temu</a></div>'
+              + '<div>sprzedaż <b>' + f2(p.sprzedaz) + '</b>'
+              + (p.zwroty ? (plus(-p.zwroty) + ' zwroty') : '')
+              + (p.inneSuma ? (plus(p.inneSuma) + ' potrącenia') : '')
+              + (p.rezerwa ? (plus(-p.rezerwa) + ' rezerwa') : '')
+              + (p.zwolniona ? (plus(p.zwolniona) + ' zwolniona rezerwa') : '')
+              + ' = <b>' + f2(p.suma) + '</b> '
+              + (kwOk ? '<b style="color:#0a7a2f">✓ wpłata z arkusza</b>' : ('<b style="color:#c00">✗ arkusz: ' + f2(j.amount) + '</b>'))
+              + '</div>';
+        if ((p.inne || []).length)
+            h += '<div style="margin-top:3px;color:#64748b">Potrącenia Temu — tylko informacja, na auftrag idzie pełna kwota zamówienia'
+               + ' (w Sage księguje je osoba od wyciągu, konto 6615): ' + p.inne.map(function (x){
+                     return esc(x.typ) + (x.nr ? (' ' + esc(x.nr)) : '') + ' <b>' + f2(x.kw) + '</b>';
+                 }).join(' · ') + '</div>';
+        if (p.rezerwa || p.zwolniona)
+            h += '<div style="margin-top:3px;color:#64748b">Rezerwa Temu (ok. 10% sprzedaży, wraca w następnej wypłacie) — tylko informacja,'
+               + ' w Sage konto 1381: zatrzymana <b>' + f2(p.rezerwa) + '</b>, zwolniona <b>' + f2(p.zwolniona) + '</b>.</div>';
+        if ((p.nieznane || []).length)
+            h += '<div style="margin-top:3px;color:#b45309">Pozycje, których HUB nie zna: ' + p.nieznane.map(function (x){
+                     return esc(x.typ) + (x.nr ? (' ' + esc(x.nr)) : '') + ' <b>' + f2(x.kw) + '</b> (' + esc(x.dlaczego) + ')';
+                 }).join(' · ') + '</div>';
+        // „Wymaga sprawdzenia" nie wraca do „⬇ Pobierz zestawienia" samo (mkTodo bierze tylko nowe i bledy).
+        if (j.status === 'partial' && !j.juzWPaczce)
+            h += '<div style="margin-top:3px"><button class="mk-temponow" data-k="' + esc(mkKlucz(j)) + '" '
+               + 'style="padding:1px 7px;border:1px solid #1d4ed8;border-radius:5px;background:#fff;color:#1d4ed8;font-size:10px;cursor:pointer">'
+               + '↻ Pobierz z Temu jeszcze raz</button> <span style="color:#64748b">— zlecenie wróci do „⬇ Pobierz zestawienia”</span></div>';
+        return '<div style="margin-top:4px;padding:4px 7px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:5px;'
+             + 'font-size:11px;color:#1e3a8a">' + h + '</div>';
     }
 
     // ================= ROBERT DYAS UK =================
@@ -76444,7 +77307,9 @@
                        // MediaMarkt Saturn CH — ten sam wykaz rozliczen (16.11.2026).
                        'mediamarktsaturn.mirakl.net': '/sellerpayment/shop/shop-billing-cycles',
                        // Payback DE — ten sam wykaz rozliczen (25.11.2026).
-                       'paybackde-prod.mirakl.net': '/sellerpayment/shop/shop-billing-cycles' };
+                       'paybackde-prod.mirakl.net': '/sellerpayment/shop/shop-billing-cycles',
+                       // Bauhaus DE — ten sam wykaz rozliczen (08.12.2026).
+                       'bauhausde-prod.mirakl.net': '/sellerpayment/shop/shop-billing-cycles' };
     function mkPanelUrl(host){ return 'https://' + host + (MK_PANEL[host] || '/'); }
     // Ciasteczko sesji VTEX ma SameSite, wiec przy zapytaniu z prologistics przegladarka
     // go NIE dolacza — i VTEX oddaje 404 zamiast 401. Czytamy je wiec wprost dla domeny
@@ -77153,6 +78018,8 @@
         // osoba saldujaca poprawia go potem RECZNIE i musi wiedziec, gdzie ich szukac.
         // 5.60: A-to-z Guarantee Refund tez (decyzja 08.10.2026: claim bez VAT-u). Amazon nas nim obciaza,
         // wiec jego nota stoi po stronie zwrotu - jak Goodwill.
+        // 08.12.2026: Liquidations z numerem zamowienia (MK_AMZ_LIQ) - w raporcie dodatnie, nota na minus,
+        // wiec stoi po stronie wplaty, jak SAFE-T. Kod nizej jest wspolny dla wszystkich refExtra.
         //
         // 5.59.8: sladem jest WIERSZ O KWOCIE CLAIMU, a nie dowolny wiersz tego zamowienia. Lista
         // pokazywala wszystko, co w Export Payments stalo pod numerem, i nic nie zglaszala — 07.10.2026
@@ -77954,7 +78821,8 @@
     // Portal bol.com — jak Wayfair: bez guzika i bez panelu, karta tylko odpowiada na zapytania z prologistics.
     // Portal Shöpping, panel Altex i Seller Portal Kauflanda — tak samo.
     // Panel Robert Dyas (app.virtualstock.com) — tak samo: karta tylko oddaje faktury i debit notes.
-    if (!onMirakl && !onWayf && !onBolP && !onShpP && !onAlxP && !onKflP && !onVsP && !onAlleP){
+    // Panel Temu CH (ch.seller.temu.com) — tak samo: karta tylko oddaje liste wyplat i pozycje rozliczen.
+    if (!onMirakl && !onWayf && !onBolP && !onShpP && !onAlxP && !onKflP && !onVsP && !onAlleP && !onTemP){
         (document.body || document.documentElement).appendChild(btn);
         (document.body || document.documentElement).appendChild(panel);
     }
@@ -78544,7 +79412,8 @@
               : (j.kind === 'bol' ? '→ krok 2: „⬇ Pobierz zestawienia” (portal bol zalogowany w tej przeglądarce)'
               : (j.kind === 'shoep' ? '→ krok 2: „⬇ Pobierz zestawienia” (portal Shöpping zalogowany w tej przeglądarce)'
               : (j.kind === 'altex' ? '→ krok 2: „⬇ Pobierz zestawienia” (panel Altex zalogowany w tej przeglądarce)'
-              : '→ krok 2: „⬇ Pobierz zestawienia” albo raport plikiem'))))));
+              : (j.kind === 'temu' ? '→ krok 2: „⬇ Pobierz zestawienia” (panel Temu zalogowany w tej przeglądarce)'
+              : '→ krok 2: „⬇ Pobierz zestawienia” albo raport plikiem')))))));
         }
         else if (st === 'partial') t = '→ import wstrzymany: powód obok';
         else if (st === 'ready' && epcCzy(j)) t = '→ sekcja „e-Price IT — księgowanie wprost na auftragach” pod listą (bez importu)';
@@ -79183,6 +80052,7 @@
                 det += cnovRecznieBox(j);
                 det += bolBox(j);
                 det += shpBox(j);
+                det += temBox(j);
                 det += alxBox(j);
                 det += rdBox(j);
                 det += vivBox(j);
@@ -79947,6 +80817,18 @@
                 say('Zlecenie Shöpping na ' + f2(j.amount) + ' wróciło do pobrania — kliknij „⬇ Pobierz zestawienia”.', '#0a7a2f');
             };
         });
+        // Temu „wymaga sprawdzenia" (temBox) — jak przy Shöpping: po wyjasnieniu przyczyny zlecenie wraca do pobrania.
+        out.querySelectorAll('.mk-temponow').forEach(function (b){
+            b.onclick = function(){
+                if (mkPrzelotTrwa()){ say('Trwa pobieranie zestawień — spróbuj po jego zakończeniu.', '#c47f00'); return; }
+                const k = b.getAttribute('data-k'), jobs = jobsLoad(), j = jobs[k];
+                if (!j || j.kind !== 'temu' || j.status !== 'partial' || j.juzWPaczce) return;
+                j.status = 'new'; j.msg = ''; j.note = '';
+                delete j.data;
+                jobsSave(jobs); render();
+                say('Zlecenie Temu na ' + f2(j.amount) + ' wróciło do pobrania — kliknij „⬇ Pobierz zestawienia”.', '#0a7a2f');
+            };
+        });
         // Altex „wymaga sprawdzenia" (alxBox) — jak przy Shöpping: po wyjasnieniu przyczyny zlecenie wraca do pobrania.
         out.querySelectorAll('.mk-alxponow').forEach(function (b){
             b.onclick = function(){
@@ -80108,7 +80990,7 @@
         // recznie i musi miec je pod reka, zanim zajmie sie usterkami.
         if ((k.claimy || []).length){
             h += sek('\u2139\ufe0f Claimy zaksięgowane — do wglądu: ' + k.claimy.length, '#5b21b6',
-                '<div style="font-size:10px;color:#666;margin-bottom:3px">SAFE-T, REVERSAL, Goodwill i A-to-z to nie są zwykłe zwroty — Amazon oddaje nam pieniądze, dokłada rekompensatę albo obciąża nas claimem klienta z gwarancji A-to-z, więc nie mają zwykłego VAT-u sprzedaży i saldując trzeba go poprawić ręcznie. Poniżej: co mówi raport i wiersz w księgach na kwotę claimu. Ta lista niczego nie zgłasza — claim bez takiego wiersza stoi niżej, w „❌ Claim bez noty w Export Payments”.</div>'
+                '<div style="font-size:10px;color:#666;margin-bottom:3px">SAFE-T, REVERSAL, Goodwill i A-to-z to nie są zwykłe zwroty — Amazon oddaje nam pieniądze, dokłada rekompensatę albo obciąża nas claimem klienta z gwarancji A-to-z, więc nie mają zwykłego VAT-u sprzedaży i saldując trzeba go poprawić ręcznie. Stoją tu też likwidacje z numerem zamówienia (Liquidations): wpływ ze sprzedaży zwróconego towaru, nota na minus na tickecie zwrotu. Poniżej: co mówi raport i wiersz w księgach na kwotę claimu. Ta lista niczego nie zgłasza — claim bez takiego wiersza stoi niżej, w „❌ Claim bez noty w Export Payments”.</div>'
                 + '<div style="' + mono + '">'
                 + k.claimy.map(function (x){
                       const glowa = esc(x.rodzaj) + '  <b>' + esc(x.id) + '</b>  ' + f2(x.kwota)
@@ -80231,7 +81113,7 @@
         // obok wierszy zwrotu i sprzedazy tego samego zamowienia i nikt go nie zauwazyl.
         if ((k.claimyBez || []).length){
             h += sek('❌ Claim bez noty w Export Payments — ' + k.claimyBez.length, '#c00',
-                '<div style="font-size:10px;color:#666;margin-bottom:3px">SAFE-T, REVERSAL, Goodwill i A-to-z z tego rozliczenia, dla których w Export Payments nie ma noty na kwotę claimu (ani noty, której pozycje dają ją razem) po jego stronie: claim na minus — po stronie wpłaty, na plus — po stronie zwrotu. Wiersze sprzedaży i zwrotu tego zamówienia się nie liczą — przy każdym stoi, co dla tego numeru w ogóle jest.</div>'
+                '<div style="font-size:10px;color:#666;margin-bottom:3px">SAFE-T, REVERSAL, Goodwill, A-to-z i likwidacje z numerem zamówienia z tego rozliczenia, dla których w Export Payments nie ma noty na kwotę claimu (ani noty, której pozycje dają ją razem) po jego stronie: claim na minus — po stronie wpłaty, na plus — po stronie zwrotu. Wiersze sprzedaży i zwrotu tego zamówienia się nie liczą — przy każdym stoi, co dla tego numeru w ogóle jest.</div>'
                 + '<div style="' + mono + '">'
                 + k.claimyBez.map(function (x){
                       return esc(x.rodzaj) + '  <b>' + esc(x.id) + '</b>  ' + f2(x.kwota) + (x.data ? ('  ' + esc(x.data)) : '')
@@ -82368,7 +83250,7 @@
                             lim: 'Limango',
                             c24: 'CHECK24', c24pdf: 'CHECK24', galx: 'Galaxus',
                             joy: 'JOOM', vtex: 'OBI', bank: 'wyciag', f1: 'Furniture 1', tm: 'Trademax',
-                            obich: 'OBI CH', bol: 'bol.com', shoep: 'Shöpping', altex: 'Altex',
+                            obich: 'OBI CH', bol: 'bol.com', shoep: 'Shöpping', altex: 'Altex', temu: 'Temu',
                             // Manor, Vente-Unique i Home24 jada wspolna sciezka Mirakla —
                             // w logu i tak stoi obok lista sklepow, wiec wiadomo ktory to.
                             mirakl: 'Mirakl' };
@@ -85975,7 +86857,7 @@
             // potracenia z rozliczenia Wayfaira.
             return { msg: 'opisów nie dopisuję — żadna pozycja nie ma opisu potrącenia '
                           + '(mają go tylko pozycje wymagające wyjaśnienia: potrącenia '
-                          + 'z rozliczenia Wayfaira, SAFE-T, Goodwill, A-to-z, chargeback)', col: '#666' };
+                          + 'z rozliczenia Wayfaira, SAFE-T, Goodwill, A-to-z, likwidacje, chargeback)', col: '#666' };
         }
         // v3.66: powod pominiecia zapisujemy PRZY POZYCJI. Dotad zostawal wylacznie
         // w komunikacie na pasku, ktory znikal — i pozycja bez komentarza wygladala
@@ -87259,7 +88141,8 @@
                    : (w.kind === 'bol' ? ' — kliknij „⬇ Pobierz zestawienia" (portal bol zalogowany w tej przeglądarce).'
                    : (w.kind === 'shoep' ? ' — kliknij „⬇ Pobierz zestawienia" (portal Shöpping zalogowany w tej przeglądarce).'
                    : (w.kind === 'altex' ? ' — kliknij „⬇ Pobierz zestawienia" (panel Altex zalogowany w tej przeglądarce).'
-                   : ' — teraz wgraj raport z portalu.')))), '#0a7a2f');
+                   : (w.kind === 'temu' ? ' — kliknij „⬇ Pobierz zestawienia" (panel Temu zalogowany w tej przeglądarce).'
+                   : ' — teraz wgraj raport z portalu.'))))), '#0a7a2f');
         };
 
         // ---------- niezaksięgowane z arkusza ----------
@@ -88879,6 +89762,10 @@
                             + ' — claim bez VAT-u, na listę zwrotów osobną pozycją') : '')
                        + (p.atozVat ? (' · UWAGA: A-to-z z wierszem Tax (' + p.atozVat + ' zam.) — kwota claimu zawiera '
                             + 'podatek, a dotąd A-to-z przychodził bez niego; sprawdź, zanim zaksięgujesz') : '')
+                       + (p.liqN ? (' · Liquidations z numerem zamówienia ' + p.liqN + ' zam. na ' + f2(p.liqSum)
+                            + ' — na listę zwrotów osobną pozycją ze znakiem minus (wpływ z likwidacji zwróconego towaru)') : '')
+                       + (p.liqVat ? (' · UWAGA: likwidacja z wierszem Tax (' + p.liqVat + ' zam.) — kwota zawiera podatek, '
+                            + 'a dotąd likwidacja z numerem zamówienia przychodziła bez niego; sprawdź, zanim zaksięgujesz') : '')
                        + (p.chargeback ? (' · Chargeback Refund ' + p.chargeback + ' zam. — jak zwykły zwrot') : '')
                        + (p.tylkoDE ? '' : ' · UWAGA: tabela kont dla tego kraju NIE była sprawdzona na żywych danych (sprawdzone: DE, IT)')
                        + (p.goodwill ? (' · Goodwill ' + p.goodwill + ' poz.'
@@ -88919,6 +89806,7 @@
                              + (p.rekomp ? (', SAFE-T/REVERSAL ' + p.rekompN + ' na '
                                             + f2(p.rekompSum) + ' ze znakiem minus') : '')
                              + (p.atozN ? (', A-to-z ' + p.atozN + ' na ' + f2(p.atozSum)) : '')
+                             + (p.liqN ? (', Liquidations ' + p.liqN + ' na ' + f2(p.liqSum) + ' ze znakiem minus') : '')
                              + (p.goodwill ? (', Goodwill ' + p.goodwill) : '') + ')';
                       })()
                     + ' · kontrola pliku ✓', '#0a7a2f');
@@ -90665,6 +91553,86 @@
         function shpLeft(jobs){
             return Object.keys(jobs).filter(function (k){ return shpDoPobrania(jobs[k]); }).length;
         }
+        // Przejscie po zleceniach Temu: lista wyplat z panelu, dopasowanie po KWOCIE wyplaty i dacie, pozycje rozliczenia
+        // z okresu tej wyplaty, kontrola sumy i plik importu (mkCsvText z data.ord). Zwraca liczbe zamknietych zlecen.
+        async function temPass(jobs){
+            const left = Object.keys(jobs).filter(function (k){ return temDoPobrania(jobs[k]); });
+            if (!left.length) return 0;
+            // Komunikat musi zostac PRZY ZLECENIU, nie tylko na pasku — pasek nadpisze nastepna platforma.
+            const wszystkim = function (tekst, blad){
+                left.forEach(function (k){ jobs[k].msg = tekst; if (blad) jobs[k].status = 'err'; });
+                jobsSave(jobs); render();
+                say('Temu: ' + tekst, '#c47f00');
+            };
+            say('Temu — pobieram listę wypłat…');
+            let W;
+            try { W = await temWyplaty(); }
+            catch (e){ wszystkim(withLogin({ brand: 'TEMU', shop: MK_TEM_SHOP, host: MK_TEM_HOST }, (e && e.message) || String(e)), true); return 0; }
+            if (!W.lista.length){
+                wszystkim('panel Temu nie pokazał ani jednej wypłaty — sprawdź, czy jesteś zalogowany na ' + MK_TEM_PANEL, true);
+                return 0;
+            }
+            let ok = 0;
+            for (let i = 0; i < left.length; i++){
+                const j = jobs[left[i]];
+                const hit = W.lista.filter(function (w){ return eq(temKw(w.amount), j.amount) && temWOknie(j.date, w.created_at); });
+                if (!hit.length){
+                    // Sama informacja „nie ma" jest bezuzyteczna — dopisujemy wyplaty, ktore panel pokazuje.
+                    const bliskie = W.lista.filter(function (w){ return temKw(w.amount) != null; })
+                        .sort(function (a, b){ return Math.abs(temKw(a.amount) - j.amount) - Math.abs(temKw(b.amount) - j.amount); })
+                        .slice(0, 3)
+                        .map(function (w){ return f2(temKw(w.amount)) + ' z ' + temData(w.created_at); });
+                    j.msg = 'w Temu nie ma wypłaty na ' + f2(j.amount) + ' z okolic ' + j.date
+                          + (bliskie.length ? ('. Najbliższe: ' + bliskie.join(' · ')) : '');
+                    jobsSave(jobs); continue;
+                }
+                if (hit.length > 1){
+                    j.msg = 'kilka wypłat Temu na tę samą kwotę (' + hit.map(function (w){ return String(w.withdraw_order_id || '?') + ' z ' + temData(w.created_at); }).join(', ')
+                          + ') — nie zgaduję, która';
+                    jobsSave(jobs); continue;
+                }
+                const w = hit[0];
+                // Ta sama wyplata przy INNYM zleceniu (dwa wiersze arkusza na te sama wyplate) — drugi raz jej nie bierzemy,
+                // bo poszedlby drugi import tej samej wyplaty.
+                const zajete = Object.keys(jobs).filter(function (k){
+                    const x = jobs[k];
+                    return k !== left[i] && x && x.kind === 'temu' && x.data && x.data.temu && x.data.temu.wyplata
+                        && x.data.temu.wyplata.id === String(w.withdraw_order_id || '');
+                });
+                if (zajete.length){
+                    const x = jobs[zajete[0]];
+                    j.msg = 'wypłata Temu ' + String(w.withdraw_order_id || '?') + ' (' + f2(temKw(w.amount)) + ' z ' + temData(w.created_at)
+                          + ') jest już przy zleceniu z ' + (x.date || '?') + ' na ' + f2(x.amount) + ' — to ta sama wypłata dwa razy?';
+                    jobsSave(jobs); continue;
+                }
+                const od = Number(w.statement_begin_time), doo = Number(w.statement_end_time);
+                if (!(od > 0) || !(doo > od)){
+                    j.status = 'err';
+                    j.msg = 'wypłata Temu ' + String(w.withdraw_order_id || '?') + ' nie podaje okresu rozliczenia — nie wiem, które pozycje do niej należą';
+                    jobsSave(jobs); render(); continue;
+                }
+                try {
+                    say('Temu — rozliczenie ' + temData(od) + ' – ' + temData(doo) + '…');
+                    const L = await temRuchy(od, doo);
+                    // Wyplata to suma pozycji — z niepelnej listy wyszlaby zla suma albo zly podzial na zamowienia.
+                    if (!L.pelna)
+                        throw new Error('panel Temu oddał ' + L.lista.length + ' z ' + L.total + ' pozycji rozliczenia ' + temData(od) + ' – ' + temData(doo)
+                                      + ' (' + L.stron + ' stron) — z niepełnych danych wypłaty nie liczę');
+                    const p = temRozlicz(L.lista, w);
+                    temZastosuj(j, p);
+                    j.data.pages = L.stron;
+                    mkLog('temu', 'wypłata ' + p.wyplata.id + ' ' + f2(p.wyplata.kwota) + ': ' + p.kolej.length + ' zamówień ' + f2(p.sprzedaz)
+                                + ', zwroty ' + f2(p.zwroty) + ', potrącenia ' + f2(p.inneSuma) + ', rezerwa −' + f2(p.rezerwa) + ' +' + f2(p.zwolniona)
+                                + ' → ' + j.status + (j.msg ? (' — ' + j.msg) : ''));
+                    ok++;
+                } catch (e){ j.status = 'err'; j.msg = withLogin(j, (e && e.message) || String(e)); }
+                jobsSave(jobs); render();
+            }
+            return ok;
+        }
+        function temLeft(jobs){
+            return Object.keys(jobs).filter(function (k){ return temDoPobrania(jobs[k]); }).length;
+        }
         // Altex RO — lista raportow i raporty z panelu (wprost albo przez otwarta karte panelu). Kandydaci: raporty utworzone
         // MK_ALX_OKNO dni przed data wplywu, od najnowszego; do kazdego doliczamy starsze raporty bez wlasnej wyplaty (wynik ≤ 0).
         // Wygrywa raport zgodny z wplata CO DO GROSZA; dopiero gdy takiego nie ma — pierwszy wytlumaczony pozycja wstrzymana
@@ -90917,7 +91885,7 @@
                 const kind = j.kind || 'mirakl';
                 // Furniture 1 ma numer z tytulu i nie ma hosta — bez tego liczylaby sie jako Mirakl
                 // i zawyzala „zostało N na innych sklepach". Liczy ja f1Left.
-                if (kind === 'joy' || kind === 'galx' || kind === 'wayf' || kind === 'f1' || kind === 'tm' || kind === 'bol' || kind === 'shoep' || kind === 'altex' || kind === 'kfl') return false;
+                if (kind === 'joy' || kind === 'galx' || kind === 'wayf' || kind === 'f1' || kind === 'tm' || kind === 'bol' || kind === 'shoep' || kind === 'altex' || kind === 'kfl' || kind === 'temu') return false;
                 const h = j.host || (kind === 'mirakl' ? 'venteunique-prod.mirakl.net' : '');
                 // Zlecenie „NN" z kilkoma panelami nalezy do KAZDEGO z nich, dopoki
                 // ktorys nie odda rozliczenia.
@@ -91343,9 +92311,9 @@
             // Trademax: tytul odlozony w trakcie importu — zlecenie wraca do kolejki z tym tytulem, zanim policzymy, co pobrac.
             try { tmTytulyOdlozone(); } catch (e){}
             let jobs = jobsLoad();
-            const nGalx = galxLeft(jobs), nWayf = wayfLeft(jobs), nEbay = ebayLeft(jobs), nC24 = c24Left(jobs), nMano = manoLeft(jobs), nCnov = cnovLeft(jobs), nBb = bbLeft(jobs), nHd = hdLeft(jobs), nF1 = f1Left(jobs), nTm = tmLeft(jobs), nBol = bolLeft(jobs), nShp = shpLeft(jobs), nAlx = alxLeft(jobs), nViv = vivLeft(jobs), nRd = rdLeft(jobs);
+            const nGalx = galxLeft(jobs), nWayf = wayfLeft(jobs), nEbay = ebayLeft(jobs), nC24 = c24Left(jobs), nMano = manoLeft(jobs), nCnov = cnovLeft(jobs), nBb = bbLeft(jobs), nHd = hdLeft(jobs), nF1 = f1Left(jobs), nTm = tmLeft(jobs), nBol = bolLeft(jobs), nShp = shpLeft(jobs), nAlx = alxLeft(jobs), nViv = vivLeft(jobs), nRd = rdLeft(jobs), nTem = temLeft(jobs);
             // CHECK24 doliczamy do komunikatu, ale NIE do przelotu — nie ma czym go pobrac.
-            if (!mkLeft(jobs) && !nGalx && !nWayf && !nEbay && !nC24 && !nMano && !nCnov && !nBb && !nHd && !nF1 && !nTm && !nBol && !nShp && !nAlx && !nViv && !nRd){ say('Nie ma zleceń do pobrania.' + hdCzekaNaPlik(jobs), '#c47f00'); return; }
+            if (!mkLeft(jobs) && !nGalx && !nWayf && !nEbay && !nC24 && !nMano && !nCnov && !nBb && !nHd && !nF1 && !nTm && !nBol && !nShp && !nAlx && !nViv && !nRd && !nTem){ say('Nie ma zleceń do pobrania.' + hdCzekaNaPlik(jobs), '#c47f00'); return; }
             // Na samym Miraklu obslugujemy tylko ta instancje, na ktorej stoimy —
             // z prologistics mozemy przelecac wszystkie po kolei.
             // Na stronie danej platformy obslugujemy tylko ja — z prologistics wszystkie.
@@ -91372,21 +92340,23 @@
             const bol  = obca ? 0 : nBol;
             // Shöpping — ruchy konta Adyen z api.shoepping.at (wprost albo przez otwarta karte portalu): z prologistics.
             const shp  = obca ? 0 : nShp;
+            // Temu CH — wyplaty i rozliczenia z ch.seller.temu.com (wprost albo przez otwarta karte panelu): z prologistics.
+            const tem  = obca ? 0 : nTem;
             // Altex RO — raporty z marketplace.altex.ro (wprost albo przez otwarta karte panelu): z prologistics.
             const alx  = obca ? 0 : nAlx;
             // Vivre RO — ksiega balansu z partners.vivre.eu (wprost albo przez otwarta karte panelu): z prologistics.
             const viv  = obca ? 0 : nViv;
             // Robert Dyas — faktury i debit notes z app.virtualstock.com, wylacznie przez otwarta karte panelu.
             const rdn  = obca ? 0 : nRd;
-            if (!hosts.length && !vhosts.length && !galx && !wayf && !ebay && !c24p && !mano && !cnov && !bb && !hd && !f1n && !tmn && !bol && !shp && !alx && !viv && !rdn){ say('Nie ma zleceń do pobrania.', '#c47f00'); return; }
+            if (!hosts.length && !vhosts.length && !galx && !wayf && !ebay && !c24p && !mano && !cnov && !bb && !hd && !f1n && !tmn && !bol && !shp && !alx && !viv && !rdn && !tem){ say('Nie ma zleceń do pobrania.', '#c47f00'); return; }
             const plat = hosts.concat(vhosts).concat(galx ? [MK_GALX_HOST] : []).concat(wayf ? [MK_WAYF_HOST] : [])
                               .concat(ebay ? [MK_EBAY_HOST] : []).concat(c24p ? [MK_C24_HOST] : [])
                               .concat(mano ? [MK_MM_HOST] : []).concat(cnov ? [MK_CN_HOST] : [])
                               .concat(bb ? [MK_BB_HOST] : []).concat(hd ? [MK_HD_HOST] : [])
                               .concat(f1n ? [F1_PRZELOT_NAZWA] : []).concat(tmn ? [TM_PRZELOT_NAZWA] : []).concat(bol ? [MK_BOL_HOST] : [])
                               .concat(shp ? [MK_SHP_HOST] : []).concat(alx ? [MK_ALX_HOST] : [])
-                              .concat(viv ? [MK_VIV_HOST] : []).concat(rdn ? [MK_RD_HOST] : []);
-            if (!confirm('Pobrać ' + (mkLeft(jobs) + galx + wayf + ebay + c24p + mano + cnov + bb + hd + f1n + tmn + bol + shp + alx + viv + rdn) + ' rozliczeń z ' + plat.length + ' platform?\n\n'
+                              .concat(viv ? [MK_VIV_HOST] : []).concat(rdn ? [MK_RD_HOST] : []).concat(tem ? [MK_TEM_HOST] : []);
+            if (!confirm('Pobrać ' + (mkLeft(jobs) + galx + wayf + ebay + c24p + mano + cnov + bb + hd + f1n + tmn + bol + shp + alx + viv + rdn + tem) + ' rozliczeń z ' + plat.length + ' platform?\n\n'
                 + hosts.concat(vhosts).map(function (h){ return '  • ' + h + ' — ' + mkLeft(jobs, h) + ' szt.'; })
                     .concat(galx ? ['  • ' + MK_GALX_HOST + ' — ' + galx + ' szt.'] : [])
                     .concat(wayf ? ['  • ' + MK_WAYF_HOST + ' — ' + wayf + ' szt.'] : [])
@@ -91402,7 +92372,8 @@
                     .concat(shp ? ['  • ' + MK_SHP_HOST + ' — ' + shp + ' szt.'] : [])
                     .concat(alx ? ['  • ' + MK_ALX_HOST + ' — ' + alx + ' szt.'] : [])
                     .concat(viv ? ['  • ' + MK_VIV_HOST + ' — ' + viv + ' szt.'] : [])
-                    .concat(rdn ? ['  • ' + MK_RD_HOST + ' — ' + rdn + ' szt.'] : []).join('\n')
+                    .concat(rdn ? ['  • ' + MK_RD_HOST + ' — ' + rdn + ' szt.'] : [])
+                    .concat(tem ? ['  • ' + MK_TEM_HOST + ' — ' + tem + ' szt.'] : []).join('\n')
                 + '\n\nModuł będzie przełączał aktywny sklep w Twojej sesji Mirakla. Nie korzystaj w tym czasie z Mirakla w innych kartach.'
                 + '\nNa koniec każdej platformy wracam na sklep, od którego zacząłem.')) return;
             b.disabled = true; if (b2) b2.disabled = true;
@@ -91498,6 +92469,11 @@
                 seen++;
                 try { ok += await mkPrzelot('Robert Dyas', 'rd', MK_RD_HOST, 'Robert Dyas', rdPass); }
                 catch (e){ problem.push(MK_RD_HOST + ': ' + ((e && e.message) || e)); }
+            }
+            if (tem){
+                seen++;
+                try { ok += await mkPrzelot('Temu', 'temu', MK_TEM_HOST, 'TEMU', temPass); }
+                catch (e){ problem.push(MK_TEM_HOST + ': ' + ((e && e.message) || e)); }
             }
             for (let hi = 0; hi < hosts.length; hi++){
                 const host = hosts[hi];
@@ -95135,6 +96111,9 @@
         // Altex: numery raportow komisoane (glowny i doliczone bez wyplaty).
         if (j.kind === 'altex' && j.data && j.data.altex && (j.data.altex.raporty || []).length)
             return 'raport ' + j.data.altex.raporty.join(', ');
+        // Temu: numer wyplaty z panelu (LWO…) — po nim znajdziesz ja w Payments → Payouts.
+        if (j.kind === 'temu' && j.data && j.data.temu && j.data.temu.wyplata && j.data.temu.wyplata.id)
+            return 'wypłata ' + j.data.temu.wyplata.id;
         const c = j.data && j.data.cycle;
         if (!c) return '';
         return 'cykl ' + String(c).split(',').map(function (x){
@@ -98521,6 +99500,54 @@
     function profSave(d){ try { GM_setValue(EXP_KEY, JSON.stringify(d)); } catch (e){} }
     function profCur(d){ return d.list.filter(function (p){ return p.id === d.cur; })[0] || d.list[0]; }
     function profNewId(){ return 'p' + Math.random().toString(36).slice(2, 9); }
+    function profKopia(p){ return JSON.parse(JSON.stringify(p)); }
+
+    // ---------- szkic: to, co widac w panelu (09.12.2026) ----------
+    // Do 5.63.43 kazda zmiana w panelu szla OD RAZU do wybranego profilu, a „Zapisz profil" tylko mowil „Zapisane.".
+    // Zgloszenie 09.12.2026: profil „Klarna” z kontami, potem — jeszcze na Klarnie — odznaczone konta i wybrane konta
+    // Saferpay, „Nowy” → „Saferpay”. Po powrocie na Klarne kont nie bylo: zmiany poszly do niej, zanim powstal nowy profil.
+    // Teraz zmiany ida do SZKICU (osobny klucz GM — przezywa przeladowanie strony i widza go inne karty), a zapisany
+    // profil zmienia sie tylko guzikiem „Zapisz profil”. „Zapisz jako nowy” robi nowy profil z tego, co na ekranie,
+    // a poprzedni zostaje taki, jaki byl zapisany. „▶ Uruchom” bierze szkic, czyli dokladnie to, co widac — z tego
+    // powodu kiedys zapisywalo sie od razu (zeby nie polecial stary zestaw) i to zostaje zachowane.
+    const EXP_SZKIC_KEY = 'expp_szkic';
+    function szkicZapisz(s){ try { GM_setValue(EXP_SZKIC_KEY, JSON.stringify(s || null)); } catch (e){} }
+    // Odcisk do porownania szkicu z zapisanym profilem: kolejnosc kluczy i zaznaczen bez znaczenia,
+    // brak pola = pole puste (stare profile nie maja np. „fx”).
+    function profOdcisk(p){
+        const o = {};
+        Object.keys(p || {}).sort().forEach(function (k){
+            const v = p[k];
+            if (v === undefined || v === null || v === '' || v === false) return;
+            if (Array.isArray(v)){ if (v.length) o[k] = v.map(String).sort(); return; }
+            o[k] = String(v);
+        });
+        return JSON.stringify(o);
+    }
+    // Stan panelu: d — zapisane profile, zap — wybrany profil tak, jak jest zapisany, p — szkic (to, co na ekranie),
+    // zmiany — szkic rozni sie od zapisu. Szkic profilu, ktorego juz nie ma (usuniety w innej karcie), przepada.
+    function expAktualny(){
+        const d = profLoad();
+        let s = null;
+        try { s = JSON.parse(GM_getValue(EXP_SZKIC_KEY, 'null')); } catch (e){}
+        let zap = (s && s.p) ? d.list.filter(function (x){ return x.id === s.id; })[0] : null;
+        if (!zap){ zap = profCur(d); s = { id: zap.id, p: profKopia(zap) }; }
+        s.p.id = zap.id;
+        return { d: d, zap: zap, s: s, p: s.p, zmiany: profOdcisk(s.p) !== profOdcisk(zap) };
+    }
+    // Szkic do zapisanych profili (bez profSave — robi to wolajacy, razem z reszta zmian w d).
+    function expWpiszSzkic(a){
+        a.d.list = a.d.list.map(function (x){ return x.id === a.p.id ? profKopia(a.p) : x; });
+    }
+    // Przed przejsciem na inny profil przy niezapisanych zmianach: zapisac je czy zostac. Nic nie ginie po cichu.
+    function expMoznaOpuscic(a){
+        if (!a.zmiany) return true;
+        if (!confirm('Profil „' + a.p.name + '” ma niezapisane zmiany.\n\n'
+                   + 'OK — zapisz je w tym profilu i przejdź dalej\n'
+                   + 'Anuluj — zostań na nim (zmiany możesz też odrzucić guzikiem „Cofnij zmiany”)')) return false;
+        expWpiszSzkic(a);
+        return true;
+    }
 
     // ---------- zakres dat ----------
     function expRange(p){
@@ -99389,7 +100416,7 @@
         });
     }
     function expCounts(){
-        const p = profCur(profLoad());
+        const p = expAktualny().p;
         const a = $('#exp-scount'), b = $('#exp-acount');
         if (a) a.textContent = '(' + (p.users || []).length + ')';
         if (b) b.textContent = '(' + (p.accounts || []).length + ')';
@@ -99492,7 +100519,7 @@
         if (wiek >= 7)
             h += '<div style="margin-top:6px;font-size:11px;color:#c47f00">⚠ Ten plik ma ' + wiek
                + ' dni. Upewnij się, że oznaczasz właśnie ten, który wszedł do księgowości.</div>';
-        if (S.profId && S.profId !== profLoad().cur)
+        if (S.profId && S.profId !== expAktualny().p.id)
             h += '<div style="margin-top:6px;font-size:11px;color:#c47f00">⚠ Powstał na profilu „' + esc(S.profName)
                + '", a teraz masz wybrany inny.</div>';
         if (markuje)
@@ -99551,7 +100578,8 @@
     function render(){
         // W trakcie pobierania albo oznaczania NIE przerysowujemy (opis przy EXP_RENDER_PO) — zrobi to koniec pracy.
         if (running){ EXP_RENDER_PO = true; return; }
-        const d = profLoad(), p = profCur(d);
+        // Panel pokazuje szkic (opis przy EXP_SZKIC_KEY); znacznik „niezapisane zmiany” stawia expZnacznik() na koncu wire().
+        const A = expAktualny(), d = A.d, p = A.p;
         const sellers = expSellers(), accounts = expAccounts();
         const firms = {};
         sellers.forEach(function (s){ firms[s.firm] = (firms[s.firm] || 0) + 1; });
@@ -99574,7 +100602,7 @@
            +   '</select>'
            +   '<button id="exp-run" style="padding:5px 12px;border:none;border-radius:6px;background:#0f766e;color:#fff;font-weight:700;cursor:pointer">▶ Uruchom</button>'
            +   '<button id="exp-stop" style="display:none;padding:5px 12px;border:none;border-radius:6px;background:#b91c1c;color:#fff;font-weight:700;cursor:pointer">■ Przerwij</button>'
-           +   '<button id="exp-new" style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Nowy</button>'
+           +   '<button id="exp-new" title="Nowy profil z tego, co widać teraz w panelu. Wybrany profil zostaje taki, jaki był zapisany." style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Zapisz jako nowy</button>'
            +   '<button id="exp-del" style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Usuń</button>'
            +   '<button id="exp-copy" style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Kopiuj</button>'
            +   '<button id="exp-paste" style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Wklej</button>'
@@ -99727,7 +100755,11 @@
            +     'przewalutowanie na CHF'
            +   '</label>'
            + '</div>'
-           + '<div style="margin-top:8px"><button id="exp-save" style="padding:5px 12px;border:none;border-radius:6px;background:#5b21b6;color:#fff;font-weight:700;cursor:pointer">Zapisz profil</button></div>'
+           + '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+           +   '<button id="exp-save" style="padding:5px 12px;border:none;border-radius:6px;background:#5b21b6;color:#fff;font-weight:700;cursor:pointer">Zapisz profil</button>'
+           +   '<button id="exp-undo" title="Wraca do tego, co jest zapisane w profilu" style="display:none;padding:4px 10px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Cofnij zmiany</button>'
+           +   '<span id="exp-zmiany" style="font-size:11px;color:#b91c1c"></span>'
+           + '</div>'
            + '<div id="exp-fxbox" style="margin-top:10px"></div>'
            + '<div id="exp-prog" style="margin-top:10px"></div>';
 
@@ -99735,17 +100767,39 @@
         wire();
     }
 
-    // Zmiane zapisujemy do profilu od razu, bez „Zapisz" — inaczej po kliknieciu
-    // Uruchom lecialby stary zestaw, a to najgorszy rodzaj niespodzianki.
+    // Zmiana idzie do SZKICU od razu, bez „Zapisz” — „▶ Uruchom” bierze szkic, wiec nie poleci stary zestaw.
+    // Zapisany profil zmienia dopiero „Zapisz profil” (opis przy EXP_SZKIC_KEY).
     function patch(fn){
-        const d = profLoad(), p = profCur(d);
-        fn(p, d);
-        profSave(d);
+        const a = expAktualny();
+        fn(a.p);
+        szkicZapisz(a.s);
+        expZnacznik();
+    }
+    // Znacznik niezapisanych zmian: guzik „Zapisz profil •”, „Cofnij zmiany”, napis obok i dopisek w liscie profili.
+    // Bez przerysowania panelu — wolany po kazdym ptaszku.
+    function expZnacznik(){
+        const a = expAktualny();
+        const b = $('#exp-save'), u = $('#exp-undo'), n = $('#exp-zmiany'), o = $('#exp-prof');
+        if (b){ b.style.background = a.zmiany ? '#b91c1c' : '#5b21b6'; b.textContent = a.zmiany ? 'Zapisz profil •' : 'Zapisz profil'; }
+        if (u) u.style.display = a.zmiany ? '' : 'none';
+        if (n) n.textContent = a.zmiany ? 'Niezapisane zmiany. „▶ Uruchom” weźmie to, co widać; profil „' + a.zap.name
+                                        + '” zmieni się dopiero po „Zapisz profil”.' : '';
+        if (o) [].slice.call(o.options).forEach(function (op){
+            if (op.value === a.p.id) op.textContent = a.p.name + (a.zmiany ? ' • niezapisane zmiany' : '');
+        });
     }
 
     function wire(){
-        $('#exp-prof').onchange = function (){ patch(function (p, d){ d.cur = this.value; }.bind(this)); render(); };
-        $('#exp-name').onchange = function (){ const v = this.value; patch(function (p){ p.name = v; }); render(); };
+        $('#exp-prof').onchange = function (){
+            const sel = this, nowy = sel.value, a = expAktualny();
+            if (nowy === a.p.id) return;
+            if (!expMoznaOpuscic(a)){ sel.value = a.p.id; return; }
+            a.d.cur = nowy;
+            profSave(a.d); szkicZapisz(null);
+            render();
+            if (a.zmiany) say('Zmiany zapisane w profilu „' + a.p.name + '”.', '#0a7a2f');
+        };
+        $('#exp-name').onchange = function (){ const v = this.value.trim(); if (!v) { render(); return; } patch(function (p){ p.name = v; }); render(); };
 
         panel.querySelectorAll('.exp-firm').forEach(function (b){
             b.onclick = function (){ const f = b.getAttribute('data-f'); uiFirm = (uiFirm === f) ? '' : f; expFilter(); };
@@ -99877,28 +100931,47 @@
         })();
         bind('#exp-par', 'par');
 
-        $('#exp-save').onclick = function (){ say('Zapisane.', '#0a7a2f'); };
+        $('#exp-save').onclick = function (){
+            const a = expAktualny();
+            if (!a.zmiany){ say('Bez zmian — profil „' + a.zap.name + '” jest zapisany.', '#0a7a2f'); return; }
+            expWpiszSzkic(a);
+            a.d.cur = a.p.id;
+            profSave(a.d); szkicZapisz(null);
+            render();
+            say('Zapisane w profilu „' + a.p.name + '”.', '#0a7a2f');
+        };
+        $('#exp-undo').onclick = function (){
+            const a = expAktualny();
+            szkicZapisz(null);
+            render();
+            say('Cofnięte — profil „' + a.zap.name + '” jak przy ostatnim zapisie.', '#666');
+        };
+        // „Zapisz jako nowy” (do 5.63.43 „Nowy”): nowy profil z SZKICU, czyli z tego, co na ekranie. Wybrany profil
+        // zostaje taki, jaki byl zapisany — jego niezapisane zmiany przechodza do nowego, a nie do niego.
         $('#exp-new').onclick = function (){
-            const nm = prompt('Nazwa nowego profilu:', 'Mój zestaw');
-            if (!nm) return;
-            const d = profLoad(), cur = profCur(d);
-            const p = JSON.parse(JSON.stringify(cur));
-            p.id = profNewId(); p.name = nm;
-            d.list.push(p); d.cur = p.id;
-            profSave(d); render();
-            say('Nowy profil to kopia poprzedniego — popraw, co trzeba.', '#666');
+            const a = expAktualny();
+            const nm = prompt('Nazwa nowego profilu — zapisze się w nim to, co widzisz teraz w panelu:', '');
+            if (!nm || !nm.trim()) return;
+            const p = profKopia(a.p);
+            p.id = profNewId(); p.name = nm.trim();
+            a.d.list.push(p); a.d.cur = p.id;
+            profSave(a.d); szkicZapisz(null);
+            render();
+            say('Zapisane jako nowy profil „' + p.name + '”.'
+                + (a.zmiany ? ' Profil „' + a.zap.name + '” został taki, jak był zapisany.' : ''), '#0a7a2f');
         };
         $('#exp-del').onclick = function (){
-            const d = profLoad();
+            const a = expAktualny(), d = a.d;
             if (d.list.length < 2){ say('To jedyny profil — nie ma czego usuwać.', '#c47f00'); return; }
-            const p = profCur(d);
+            const p = a.zap;
             if (!confirm('Usunąć profil „' + p.name + '"?')) return;
             d.list = d.list.filter(function (x){ return x.id !== p.id; });
             d.cur = d.list[0].id;
-            profSave(d); render();
+            profSave(d); szkicZapisz(null);
+            render();
         };
         $('#exp-copy').onclick = function (){
-            try { GM_setClipboard(JSON.stringify(profCur(profLoad()), null, 2)); say('Profil w schowku — możesz go komuś podesłać.', '#0a7a2f'); }
+            try { GM_setClipboard(JSON.stringify(expAktualny().p, null, 2)); say('Profil w schowku (tak, jak widać w panelu) — możesz go komuś podesłać.', '#0a7a2f'); }
             catch (e){ say('Nie mogę zapisać do schowka: ' + ((e && e.message) || e), '#c00'); }
         };
         $('#exp-paste').onclick = function (){
@@ -99907,10 +100980,12 @@
             let p = null;
             try { p = JSON.parse(t); } catch (e){ say('To nie jest poprawny JSON.', '#c00'); return; }
             if (!p || !p.accounts || !p.users){ say('W tym JSON-ie nie ma ani sprzedawców, ani kont — nie przyjmuję.', '#c00'); return; }
-            const d = profLoad();
+            const a = expAktualny();
+            if (!expMoznaOpuscic(a)) return;
             p.id = profNewId(); p.name = (p.name || 'Wklejony profil') + ' (wklejony)';
-            d.list.push(p); d.cur = p.id;
-            profSave(d); render();
+            a.d.list.push(p); a.d.cur = p.id;
+            profSave(a.d); szkicZapisz(null);
+            render();
             say('Wklejone jako nowy profil.', '#0a7a2f');
         };
 
@@ -99932,6 +101007,7 @@
         // Panel powstal od nowa — przywracamy filtry, ktore uzytkownik mial ustawione.
         expFilter();
         markRender();
+        expZnacznik();
     }
 
     // ---------- przelot ----------
@@ -100321,7 +101397,8 @@
                                         : 'Trwa oznaczanie — pobierzesz po jego końcu.', '#c47f00');
             return;
         }
-        const p = profCur(profLoad());
+        // Szkic, nie zapisany profil: leci dokladnie to, co widac w panelu (opis przy EXP_SZKIC_KEY).
+        const p = expAktualny().p;
         const accs = (p.accounts || []).slice();
         if (!accs.length){ say('Nie wybrałeś żadnego konta.', '#c47f00'); return; }
         const users = expUsers(p);
@@ -134792,7 +135869,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '647977d · 07.12.2026 14:36';
+    const HUB_BUDOWA = 'cdd5417 · 09.12.2026 12:15';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -135984,10 +137061,17 @@
         var mu = String(r.url || '').match(/import_payments\/(\d+)/); if (mu) imp = mu[1];
         if (!imp){ var mt = String(t).match(/import_payments\/(\d+)/); if (mt) imp = mt[1]; }
         if (imp && Number(imp) <= przed) imp = '';
-        if (!imp){
+        // Odpowiedź bywa listą paczek (parsing_list) — nasz plik po nazwie (z sekundami) i numerze większym niż przed wysyłką.
+        var nasz = function (x){ return x && Number(x.file_id) > przed && String(x.filename || '').indexOf(plik.nazwa) >= 0
+                                        && (!x.bank_id || String(x.bank_id) === String(P.bank)); };
+        if (!imp){ try { var jo = JSON.parse(t), ho = ((jo && jo.parsing_list) || []).filter(nasz); if (ho.length) imp = String(ho[0].file_id); } catch (e){} }
+        // Lista paczek ustawienia — kilka razy: 08.12.2026 GLS HU 2414904 powstała o 07:41:43, a odpowiedź z 07:41:44 i jedno
+        // pytanie o listę jej jeszcze nie widziały („wysłane, ale bez numeru paczki”; w odpowiedzi stała paczka DHL wysłana chwilę wcześniej).
+        for (var pr = 0; !imp && pr < 4; pr++){
+            if (pr) await czekaj(1500);
             try {
                 var L = await lista(P.bank);
-                var hit = L.filter(function (x){ return Number(x.file_id) > przed && String(x.filename || '').indexOf(plik.nazwa) >= 0; });
+                var hit = L.filter(nasz);
                 if (hit.length) imp = String(hit[0].file_id);
             } catch (e){}
         }
@@ -136524,7 +137608,7 @@
             h += '<div style="margin-top:3px;color:#c47f00">🔍 NOT FOUND po numerze przesyłki (' + a.nfTrack.length + ') — wskaż auftrag ręcznie: ' + szczeg.join('; ') + '</div>';
         }
         if (a.inna.length) h += '<div style="color:#1d4ed8;margin-top:3px">💱 Inna kwota przy pewnym auftragu (' + a.inna.length + ') — „▶ Zaksięguj OK” ustawi OK '
-            + 'i zaksięguje całą kwotę; reszta na auftragu do 2 EUR pójdzie na 8100 („Book on sub-account”), większa — odbita na CS Finance rynku: '
+            + 'i zaksięguje całą kwotę; reszta na auftragu do 2 EUR pójdzie na 8100 („Book on sub-account”), większa — odbita na CS Finance rynku (nadpłata: „Please request refund via refund tool”): '
             + a.inna.slice(0, 12).map(function (w){ return linkAuf(w.a) + ' (wpłata ' + tys(liczba(w.x.amount)) + ')'; }).join(', ')
             + (a.inna.length > 12 ? (' i ' + (a.inna.length - 12) + ' innych') : '') + '</div>';
         var zz = zlecenie(z.id) || {}, innZ = zz.inna || {}, konZ = zz.konc || {};
@@ -136641,12 +137725,15 @@
             zapiszZ(z);
             log('wysyłam', P.nazwa, plik.nazwa, 'do', P.bank, 'booking', u.booking, 'data', n.data, 'wierszy', plik.wierszy);
             try {
+                var t0s = Date.now();
                 var wy = await wyslij(plik, P, u, n.data, przed);
                 z.impId = wy.impId;
                 z.stan = wy.impId ? 'import' : 'niepewne';
                 if (!wy.impId) z.blad = 'prologistics nie oddał numeru paczki — ' + wy.opis;
                 zapiszZ(z);
                 log(wy.impId ? ('✔ paczka ' + wy.impId) : ('⚠ bez numeru paczki: ' + wy.opis));
+                if (n.mailiani) mostSlad('WYSYŁKA', P.nazwa + ' ' + n.wyn.suma + ' → ustawienie ' + P.bank + ', data ' + n.data + ': '
+                                         + (wy.impId ? ('paczka ' + wy.impId) : ('BEZ NUMERU PACZKI — ' + wy.opis)) + ' (' + mostIle(t0s) + ')');
                 S.nowe.splice(S.nowe.indexOf(n), 1);
                 wyslane++;
                 if (wy.impId) sprawdzZ(zid, true);
@@ -136826,6 +137913,25 @@
         PT: 'CSPTFinance', RO: 'CSROFinance', SE: 'CSSEFinance', SI: 'CSSIFinance',
         UK: 'CSUKFinance'
     };
+    // Nadpłata COD (09.12.2026, decyzja użytkownika): klient zapłacił kurierowi, więc zwrot zleca CS przez refund tool —
+    // komentarz „Please request refund via refund tool (Bank name: …)” i odbicie na CS Finance rynku. Bank = ten, którym
+    // idą zwroty rynku (lista Refund w Import payments 09.12.2026: Unicredit HU [24] 166 zwrotów, BNP Paribas PL SP [220] 154,
+    // Raiffeisenbank CZ Beliani SP GmbH [203] 110; RON — bank importu COD rynku, UNICREDIT RON [236]).
+    var COD_BANK_ZWROTU = { PLN: 'BNP Paribas PL SP', CZK: 'Raiffeisenbank CZ Beliani SP GmbH', HUF: 'Unicredit HU', RON: 'UNICREDIT RON' };
+    // Rynek auftragu zgodny z walutą przewoźnika — NOT FOUND przypinamy z pliku tylko na auftrag z tego rynku.
+    var COD_KRAJ_WALUTY = { PLN: ['PL'], CZK: ['CZ'], HUF: ['HU'], RON: ['RO'] };
+    // Auftrag z pliku przed przypięciem do wiersza NOT FOUND: istnieje, nie jest skasowany, z jakiego rynku. Odczyt, nic więcej.
+    // Status ze źródła strony (`const isDeleted = +"1";`) — nieznana wartość = „nie wiem”, nie przypinamy.
+    async function codAufStan(num){
+        var res = await fetch('/auction.php?number=' + encodeURIComponent(num) + '&txnid=3', { credentials: 'same-origin' });
+        if (!res || !res.ok) return { ok: false, powod: 'auftrag ' + num + ': HTTP ' + (res ? res.status : '?') };
+        var html = await res.text(), m = html.match(/\bconst\s+isDeleted\s*=\s*([^;\n]{0,40});/);
+        if (!m) return { ok: false, powod: 'strona auftragu ' + num + ' bez danych (nie ma takiego auftragu albo sesja wygasła)' };
+        var v = m[1].replace(/[\s+"']/g, '').toLowerCase();
+        if (v === '1' || v === 'true') return { ok: false, powod: 'auftrag ' + num + ' z pliku jest skasowany (Deleted)' };
+        if (!(v === '0' || v === '' || v === 'false' || v === 'null')) return { ok: false, powod: 'nie rozpoznałem statusu auftragu ' + num };
+        return { ok: true, kraj: codKrajAuftragu(html) };
+    }
     function codKrajAuftragu(html){
         var t = String(html || ''), m = t.match(/Beliani\s+([A-Z]{2})\s*(?:<[^>]*>\s*)*=/);
         if (m) return m[1];
@@ -137019,9 +138125,15 @@
                 var oid = codObjId(doc, html);
                 if (!oid) throw new Error('nie odczytałem obj_id auftragu');
                 var przed = e.openPrzed != null ? e.openPrzed : (e.kwota != null ? r2(open + e.kwota) : null);
-                var tekst = 'COD ' + (P.nazwa || z.przew) + ' (paczka ' + z.impId + '): wpłata ' + f2c(e.kwota) + ' ' + (P.waluta || '')
-                          + ' zaksięgowana przy open ' + f2c(przed)
-                          + ' — Auftrag value - Total of Payments: ' + f2c(open);
+                // Nadpłata (Auftrag value - Total of Payments < 0, np. VAT zmieniony po wysyłce — 16246071): zwrot przez refund tool (09.12.2026)
+                var bankZw = COD_BANK_ZWROTU[P.waluta] || '';
+                // Przy nadpłacie sama prośba o zwrot — bez opisu wpłaty i salda (użytkownik 09.12.2026: „tego nie musi już pisać”)
+                var tekst = open < 0
+                    ? ('Please request refund via refund tool' + (bankZw ? ' (Bank name: ' + bankZw + ')' : '') + ' — '
+                       + f2c(-open) + ' ' + (P.waluta || '') + ' overpaid.')
+                    : ('COD ' + (P.nazwa || z.przew) + ' (paczka ' + z.impId + '): wpłata ' + f2c(e.kwota) + ' ' + (P.waluta || '')
+                       + ' zaksięgowana przy open ' + f2c(przed)
+                       + ' — Auftrag value - Total of Payments: ' + f2c(open));
                 await codOdbij(tekst, oid, kto);
                 e.odbite = { kto: kto, czas: czas(), open: open };
                 wynik.odbite.push({ auf: e.auf, open: open, kto: kto });
@@ -137114,9 +138226,35 @@
                 d = await szukNf(z, d);
                 z = zlecenie(id) || z; a = analiza(z, d);
             }
+            // NOT FOUND z auftragiem w pliku (09.12.2026, decyzja użytkownika: „niech i tak przypisuje i księguje”) — dotąd tylko guzikiem
+            // „🔗 Przypisz auftragi z pliku”. Zadbano CZ (251) import sam nie znajduje (filetype CSV_TN_COD); paczka 2418393 zostawiła
+            // 16246071/3/1 (12 438 CZK, po „Make 0% VAT” open 10 279,34) do ręcznego. Przypinamy auftrag z pliku, gdy istnieje, nie jest
+            // skasowany i jest z rynku przewoźnika. Inna kwota idzie dalej drogą „inna kwota”: całość na auftrag, a nadpłata → odbicie
+            // na CS Finance rynku z prośbą o zwrot przez refund tool. Do dwóch prób przypięcia na wiersz, potem ręcznie.
+            if (a.nfAuf.length){
+                var Pn = COD_PRZEW[z.przew] || {}, krajeN = COD_KRAJ_WALUTY[Pn.waluta] || [], nfDo = [];
+                z = zlecenie(id) || z; z.nfOdm = z.nfOdm || {};
+                for (var iN = 0; iN < a.nfAuf.length; iN++){
+                    var wN = a.nfAuf[iN], ridN = String(wN.x.id), eP = (z.przep || {})[ridN];
+                    if (eP && (eP.proby || 0) >= 2) continue;
+                    S.zajete[id] = 'sprawdzam auftrag ' + aufCel(wN) + ' z pliku (wiersz NOT FOUND)…'; rysuj();
+                    var sN;
+                    try { sN = await codAufStan(aufCel(wN)); } catch (eN){ sN = { ok: false, powod: 'auftrag ' + aufCel(wN) + ': ' + ((eN && eN.message) || eN) }; }
+                    if (sN.ok && krajeN.length && sN.kraj && krajeN.indexOf(sN.kraj) < 0)
+                        sN = { ok: false, powod: 'auftrag ' + aufCel(wN) + ' jest z rynku ' + sN.kraj + ', a przewoźnik rozlicza ' + Pn.waluta };
+                    if (sN.ok){ nfDo.push(wN); delete z.nfOdm[ridN]; } else z.nfOdm[ridN] = sN.powod;
+                }
+                zapiszZ(z);
+                if (nfDo.length){
+                    S.zajete[id] = 'przypisuję ' + nfDo.length + ' wierszom NOT FOUND auftrag z pliku…'; rysuj();
+                    d = await przepnij(z, d, nfDo, 'NOT FOUND — auftrag z pliku (automatycznie)');
+                    z = zlecenie(id) || z; a = analiza(z, d);
+                }
+            }
             S.anal[id] = a; S.d[id] = d;
             var P = COD_PRZEW[z.przew] || {};
             if (!a.doKs.length && !a.inna.length){
+                if (z.doKsZost){ z = zlecenie(id) || z; delete z.doKsZost; zapiszZ(z); }     // nic OK bez płatności już nie ma
                 // Wiersze już zaksięgowane, a reszta na auftragach została (przerwany przebieg, starsza kopia HUB-a) — tylko ten krok.
                 var zost0 = codPoKsDoZrobienia(z, a);
                 if (!zost0.length){
@@ -137124,7 +138262,12 @@
                     // Wszystko z pliku już zaksięgowane — ręcznie albo poza HUB-em (2372613: 27.11.2026 z karty, gdy HUB jeszcze
                     // wisiał na „zaimportowane”). To nie porażka: zamykamy zlecenie, żeby dogrywka nie zgłaszała „NIE zaksięgowane”.
                     if (a.zaks.length && !a.doKs.length && !a.check.length && !a.nf.length && !a.niezgodne.length && !a.czeka.length && !a.bezPliku.length){
-                        z = zlecenie(id) || z; z.booked = true; z.stan = 'zaksiegowane'; zapiszZ(z);
+                        z = zlecenie(id) || z;
+                        // Mailiani jeszcze tego nie wie (zapis z HTTP 500 jednak przeszedł, ręczne księgowanie) — inaczej zestawienie
+                        // wisiało „NIE zaksięgowane” (Ambro 2414905, 08.12.2026: dogrywka zamknęła zlecenie po cichu)
+                        if (z.mailiani && !z.booked)
+                            mostWynik(z.mailiani, z.impId, 'zaksięgowane — paczka ' + z.impId + ': wszystkie ' + a.zaks.length + ' wierszy mają płatność (sprawdzone ponownie)', true, true);
+                        z.booked = true; z.stan = 'zaksiegowane'; zapiszZ(z);
                         mow(id, '✔ Paczka jest już zaksięgowana (' + a.zaks.length + ' wierszy) — nic do zrobienia.', '#15803d'); return;
                     }
                     mow(id, 'Nie ma czego księgować: brak wierszy OK bez płatności z auftragiem zgodnym z plikiem.', '#c47f00'); return;
@@ -137174,7 +138317,19 @@
                     if (String(xi.state || '').trim().toUpperCase() !== 'OK') await ustawStan(z.impId, String(xi.id), 'OK');
                     if (iI % 20 === 19){ S.zajete[id] = 'ustawiam wiersze z inną kwotą na OK: ' + (iI + 1) + ' z ' + innaN + '…'; rysuj(); }
                 }
-                d = await paczka(z.impId); a = analiza(z, d); S.anal[id] = a; S.d[id] = d;
+                // Nowy status prologistics pokazuje z opóźnieniem: odczyt 0,6 s po zmianie widział jeszcze CHECK i wiersz wypadał
+                // z księgowania (PTT RO 2418559, 09.12.2026: 16132023, 1 877 RON przy open 1 551,23 po „Make 0% VAT” — „zaksięgowane
+                // 13 z 13”, wiersz został OK bez płatności). Czekamy, aż wszystkie wiersze z inną kwotą będą OK (do ~20 s).
+                var innaIds = a.inna.map(function (w){ return String(w.x.id); });
+                for (var iW = 0; iW < 10; iW++){
+                    d = await paczka(z.impId);
+                    var stOk = {};
+                    d.rows.forEach(function (x){ stOk[String(x.id)] = String(x.state || '').trim().toUpperCase() === 'OK'; });
+                    if (innaIds.every(function (rid){ return stOk[rid]; })) break;
+                    S.zajete[id] = 'czekam, aż prologistics pokaże OK przy wierszach z inną kwotą…'; rysuj();
+                    await czekaj(2000);
+                }
+                a = analiza(z, d); S.anal[id] = a; S.d[id] = d;
                 log('paczka', z.impId, 'inna kwota → OK:', innaN, '| do księgowania teraz:', a.doKs.length);
             }
             S.zajete[id] = 'księguję ' + a.doKs.length + ' wierszy…'; rysuj();
@@ -137207,6 +138362,12 @@
             }
             var a3 = analiza(z, odb.d || d3);
             S.anal[id] = a3; S.d[id] = odb.d || d3;
+            // Wiersz OK bez płatności po księgowaniu (status przyszedł za późno, zapis nie wszedł) — dotąd zostawał po cichu: dogrywka
+            // brała tylko paczki niezaksięgowane, a mail o problemach go nie wymieniał (2418559, 09.12.2026). Ślad doKsZost → dogrywka
+            // mostu (mostDokoncz) księguje go jeszcze raz, do 3 prób; potem mail do osoby od rynku.
+            z = zlecenie(id) || z;
+            if (a3.doKs.length) z.doKsZost = a3.doKs.length; else delete z.doKsZost;
+            zapiszZ(z);
             if (!a3.doKs.length && !a3.check.length && !a3.nf.length && !a3.niezgodne.length && !z.poKs){ z.stan = 'zaksiegowane'; zapiszZ(z); }
             var odbOpis = codPoKsOpis(odb, P.waluta);
             if (z.mailiani && weszlo){
@@ -137372,6 +138533,25 @@
         mostReq('POST', '/most/wynik', { id: id, paczka: paczka || '', opis: opis || '', zakonczone: !!zakonczone, zaksiegowane: !!zaksiegowane })
             .catch(function (e){ log('✖ Mailiani (wynik):', (e && e.message) || e); });
     }
+    // Ślad przebiegów do pliku most.log w Mailiani (08.12.2026, prośba: „logi w pliku — co się robi, jakie opóźnienie, wszystko,
+    // co potrzebne, aby wyciągnąć informacje”). Kroki z czasem trwania, stan karty (w tle / na wierzchu), przerwy między pełnymi
+    // przebiegami (karta w tle ma zegary dławione) i zawieszenia (07.12 13:57 przebieg stanął na pół godziny bez śladu).
+    // Bufor w pamięci karty, wysyłka na końcu przebiegu (i przy zawieszeniu) — nigdy nie wstrzymuje pracy, błąd wysyłki = cisza.
+    var MOST_SLAD = [];
+    function mostCzasLok(){ var d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().replace('Z', ''); }
+    function mostSlad(co, tekst){
+        try {
+            MOST_SLAD.push({ t: mostCzasLok(), co: String(co).slice(0, 40), tekst: String(tekst == null ? '' : tekst).slice(0, 600) });
+            if (MOST_SLAD.length > 300) MOST_SLAD.splice(0, MOST_SLAD.length - 300);
+        } catch (e){}
+    }
+    function mostSladWyslij(){
+        if (!MOST_SLAD.length || MOST.brak) return;
+        var paczkaS = MOST_SLAD.splice(0, 200);
+        mostReq('POST', '/most/log', { zdarzenia: paczkaS }).catch(function (){});
+    }
+    function mostKarta(){ try { return (document.hidden ? 'karta w tle' : 'karta na wierzchu') + (document.hasFocus() ? '' : ', bez fokusu'); } catch (e){ return '?'; } }
+    function mostIle(t0){ var ms = Date.now() - t0; return ms < 2000 ? (ms + ' ms') : ((ms / 1000).toFixed(1) + ' s'); }
     // Zamek „pyta jedna karta naraz” niesie znacznik budowy kopii (hubBudowaKlucz, „rrrrmmddggmm”; bez znacznika „0”).
     // Karta z NOWSZĄ kopią przejmuje go od razu: karta otwarta przed wklejeniem kopii odświeża zamek co 20 s, więc nowa kopia
     // nie pytała Mailiani wcale i przejęcie mostu po znaczniku (Mailiani) nie miało szans zadziałać (02.12.2026: marketplace'y
@@ -137525,12 +138705,25 @@
     // szybki = co 20 s tylko zlecone „Importuj” (tani odczyt z Mailiani); pełny przebieg (import, wpłaty) co 2 min
     async function mostPrzebieg(reczny, szybki){
         var u = mostUst();
+        // Przebieg wisi (czeka na odpowiedź, której nie ma) — do most.log co 2 min: od kiedy i na jakim kroku (07.12.2026 13:57).
+        if (MOST.trwa && MOST.trwaOd && Date.now() - MOST.trwaOd > 120000 && Date.now() - (MOST.trwaZgl || 0) > 120000){
+            MOST.trwaZgl = Date.now();
+            mostSlad('WISI', 'przebieg trwa od ' + Math.round((Date.now() - MOST.trwaOd) / 1000) + ' s, krok: ' + (MOST.stan || '?') + ' · ' + mostKarta());
+            mostSladWyslij();
+        }
         // klucz jest wbudowany (MOST_KLUCZ_WBUD) — most działa bez wklejania; bez Mailiani na komputerze szybkie pytania milkną
         if ((u.wl === false && !reczny) || MOST.trwa || (szybki && MOST.brak)) return;
         if (!reczny && !mostMoge()) return;
         if (reczny) jSet(MOST_LOCK, mostZamek());
         var poprz = { stan: MOST.stan, czas: MOST.czas };
         MOST.trwa = true;
+        MOST.trwaOd = Date.now();
+        var t0P = Date.now();
+        if (!szybki){
+            mostSlad('START', 'pełny przebieg' + (reczny ? ' (ręczny)' : '') + ' · ' + mostKarta() + ' · karta ' + COD_KARTA
+                     + (MOST.ostPelny ? (' · od poprzedniego pełnego ' + Math.round((Date.now() - MOST.ostPelny) / 1000) + ' s (powinno być ~120)') : ''));
+            MOST.ostPelny = Date.now();
+        }
         if (!szybki){ MOST.blad = ''; MOST.stan = 'pytam Mailiani…'; if (panel.style.display === 'block') rysuj(); }
         var licz = { imp: 0, jest: 0, wpl: 0, auto: 0, lista: 0, ks: 0 };
         var pilne = false;      // „Sprawdź pocztę i wpłaty” w Mailiani (07.12.2026): pełny przebieg zaraz po szybkim pytaniu
@@ -137545,6 +138738,9 @@
             MOST.auto = j.auto || null;
             var autoWl = !!(j.auto && j.auto.wl), autoPrzew = (j.auto && j.auto.przew) || [];
             var ksieguj = !!(j.auto && j.auto.ksieguj);      // „po imporcie od razu księguj wiersze OK” (ustawienie w Mailiani)
+            mostSlad('LISTY', (szybki ? 'szybki' : 'pełny') + ': zleceń ' + (j.zlecenia || []).length + ', do sprawdzenia importu ' + (j.importy || []).length
+                     + ', wpłat ' + (j.wplaty || []).length + ', paczek ' + (j.paczki || []).length + ' (odpowiedź Mailiani ' + mostIle(t0P) + ')'
+                     + ' · automat ' + (autoWl ? 'WŁ' : 'wył.') + (ksieguj ? ', księguj od razu' : ''));
             // Dogrywka NA POCZĄTKU pełnego przebiegu i z własnym try: dalej są pętle po paczkach z krótkimi pauzami, a karta
             // w tle ma minutniki dławione do 1/min — na końcu przebiegu dogrywka nie przyszła przez 14 min (2372613, 27.11.2026).
             if (!szybki && ksieguj && !S.wysylam){
@@ -137563,7 +138759,11 @@
                 recznie[q0.id] = 1;
                 MOST.stan = 'import zlecony w Mailiani: ' + (z0 + 1) + ' z ' + zl.length + ' (' + q0.przewoznik + ')';
                 if (panel.style.display === 'block') rysuj();
+                var t0z = Date.now();
                 var r0 = await mostCzyJest(q0.wyn);
+                mostSlad('ZLECONY', q0.przewoznik + ' ' + q0.kwota + ': ' + (r0.paczka ? ('już w imporcie, paczka ' + r0.paczka) : (r0.poza ? 'zaksięgowane poza importem'
+                         : (r0.stop ? ('STOP — ' + r0.opis) : (!w0.data ? 'bez wpłaty — czeka' : ('wpłata ' + w0.data + (w0.nadawca === true || w0.nadawca === 'True' ? ' od przewoźnika → import' : ' od obcego nadawcy → „Nowe pliki”'))))))
+                         + ' (sprawdzenie ' + mostIle(t0z) + ')');
                 if (r0.paczka){
                     licz.jest++;
                     await mostReq('POST', '/most/import', { id: q0.id, paczka: r0.paczka, n: r0.n || 0, z: r0.z || 0, opis: r0.opis || '' });
@@ -137605,12 +138805,20 @@
                 var q = imp[i];
                 MOST.stan = 'czy już w imporcie: ' + (i + 1) + ' z ' + imp.length + ' (' + q.przewoznik + ')';
                 if (panel.style.display === 'block') rysuj();
+                var t0i = Date.now();
                 var r = await mostCzyJest(q.wyn);
                 licz.imp++; if (r.paczka) licz.jest++;
                 await mostReq('POST', '/most/import', { id: q.id, paczka: r.paczka || '', n: r.n || 0, z: r.z || 0, opis: r.opis || '', poza: !!r.poza });
                 // bez_auto: paczkę tego zestawienia ktoś usunął w prologistics — automat nie wgrywa jej drugi raz sam
-                if (r.paczka || r.stop || q.bez_auto || !autoWl || autoPrzew.indexOf(q.przew) < 0 || !q.bank) continue;
+                var bezAuto = r.paczka ? ('już w imporcie, paczka ' + r.paczka) : r.stop ? ('STOP — ' + r.opis)
+                            : q.bez_auto ? (q.stare ? 'zestawienie starsze niż okno automatu — bez automatu („Importuj” w Mailiani)' : 'paczkę usunięto wcześniej — bez automatu')
+                            : !autoWl ? 'automat wyłączony' : autoPrzew.indexOf(q.przew) < 0 ? 'przewoźnik bez automatu' : !q.bank ? 'bez banku kraju' : '';
+                mostSlad('CZY W IMPORCIE', q.przewoznik + ' ' + q.kwota + ': ' + (bezAuto || 'nie ma — automat szuka wpłaty') + ' (' + mostIle(t0i) + ')');
+                if (bezAuto) continue;
+                var t0w = Date.now();
                 var w = (q.wplata && q.wplata.data) ? q.wplata : await mostWplata(q, uzyte);
+                mostSlad('WPŁATA', q.przewoznik + ' ' + q.kwota + ': ' + (w ? ('jest ' + w.data + (q.wplata && q.wplata.data ? ' (znana)' : '') + ', nadawca przewoźnika: '
+                         + ((w.nadawca === true || w.nadawca === 'True') ? 'TAK → do importu' : 'nie')) : 'brak w imporcie banku') + ' (' + mostIle(t0w) + ')');
                 if (w && !(q.wplata && q.wplata.data)){
                     zrobione[q.id] = 1; licz.wpl++;
                     await mostReq('POST', '/most/wplata', mostCialoWplaty(q.id, w));
@@ -137623,16 +138831,24 @@
                 var q2 = wpl[k];
                 MOST.stan = 'wpłata w banku: ' + (k + 1) + ' z ' + wpl.length + ' (' + q2.przewoznik + ')';
                 if (panel.style.display === 'block') rysuj();
+                var t0w2 = Date.now();
                 var w2 = await mostWplata(q2, uzyte);
+                mostSlad('WPŁATA', q2.przewoznik + ' ' + q2.kwota + ': ' + (w2 ? ('jest ' + w2.data + ', nadawca przewoźnika: ' + ((w2.nadawca === true || w2.nadawca === 'True') ? 'TAK' : 'nie'))
+                         : 'brak w imporcie banku') + ' (' + mostIle(t0w2) + ')');
                 if (w2) licz.wpl++;
                 await mostReq('POST', '/most/wplata', w2 ? mostCialoWplaty(q2.id, w2) : { id: q2.id, brak: true });
             }
+            if (doAuto.length && S.wysylam) mostSlad('IMPORT', 'do importu ' + doAuto.length + ', ale w tej karcie trwa już wysyłka — następnym razem');
             if (doAuto.length && !S.wysylam){
                 MOST.stan = 'import z Mailiani: ' + doAuto.length + ' plików';
+                var t0d = Date.now();
                 var na = await mostDoListy(doAuto, true);
                 var gotowe = na.filter(gotowy);
+                mostSlad('IMPORT', 'do importu ' + doAuto.length + ' (' + doAuto.map(function (p){ return p.przewoznik; }).join(', ') + '), po kontroli dubli gotowych '
+                         + gotowe.length + ' (kontrola ' + mostIle(t0d) + ')');
                 na.filter(function (n){ return !gotowy(n); }).forEach(function (n){
                     var pow = (n.wyn.bledy || []).concat((n.duble && n.duble.bledy) || []).join('; ') || 'nie przeszedł kontroli';
+                    mostSlad('IMPORT WSTRZYMANY', (COD_PRZEW[n.wyn.przew] || {}).nazwa + ' ' + n.wyn.suma + ': ' + pow);
                     // zlecony w Mailiani: koniec zlecenia, powód widać w Mailiani; automat: spróbuje znów za 20 min
                     mostWynik(n.mailiani, '', (n.reczny ? 'import' : 'automatyczny import') + ' wstrzymany — ' + pow, !!n.reczny, false);
                     S.nowe.splice(S.nowe.indexOf(n), 1);
@@ -137664,8 +138880,10 @@
                    + (licz.auto ? (', wysłane do importu ' + licz.auto) : '') + (licz.ks ? (', zaksięgowane ' + licz.ks) : '') + (licz.lista ? (', na listę ' + licz.lista) : '')
                    + (licz.usun ? (', usuniętych paczek ' + licz.usun) : ''));
             if (licz.imp || licz.wpl || licz.auto || licz.lista || licz.jest || licz.usun) log('Mailiani:', MOST.stan);
+            if (!szybki || licz.auto || licz.ks || licz.jest || licz.lista) mostSlad('KONIEC', MOST.stan + ' · trwało ' + mostIle(t0P));
         } catch (e){
             var t = (e && e.message) || String(e);
+            mostSlad('BŁĄD', t + ' (po ' + mostIle(t0P) + ', krok: ' + (MOST.stan || '?') + ')');
             if (e && e.brak){
                 // na komputerze bez Mailiani to normalny stan, nie błąd: bez czerwonego komunikatu, bez wpisów co 2 min
                 // i bez HUB Log (tylko log modułu na ekranie)
@@ -137678,20 +138896,48 @@
             }
         } finally {
             MOST.trwa = false;
+            MOST.trwaOd = 0;
             mostZnaczek();
             // szybki przebieg bez zmian nie przerysowuje panelu (co 20 s gubiłby to, co człowiek właśnie wpisuje)
             var zmiana = !szybki || MOST.stan !== poprz.stan || MOST.czas !== poprz.czas;
             if (zmiana && panel.style.display === 'block') rysuj();
-            if (pilne){ logTu('Mailiani: „Sprawdź pocztę i wpłaty” — pełny przebieg teraz'); setTimeout(function (){ mostPrzebieg(false); }, 300); }
+            if (pilne){ logTu('Mailiani: „Sprawdź pocztę i wpłaty” — pełny przebieg teraz'); mostSlad('PILNE', 'guzik w Mailiani — pełny przebieg teraz'); setTimeout(function (){ mostPrzebieg(false); }, 300); }
+            mostSladWyslij();
         }
     }
+    // Wiersz z inną kwotą w śladzie (z.inna), przy którym nic się nie skończyło: ani odbicia na CS, ani końcówki/zera, ani błędu
+    // odbicia — wiersz nie wszedł do księgowania (2418559, 09.12.2026, sprzed poprawki: ślad był, płatności nie). Dogrywka go dokańcza.
+    function codInnaOtwarte(z){
+        var inn = (z && z.inna) || {};
+        return Object.keys(inn).some(function (rid){ var e = inn[rid]; return !!e && !e.odbite && !e.zero && !e.koncowka && !e.bladOdb; });
+    }
     // Dokończenie: import z Mailiani z ostatniej doby, który nie został zaksięgowany (prologistics dopasowywał, starsza kopia
-    // HUB-a, zamknięta karta) albo zaksięgowany bez kroku „po księgowaniu” (poKs) — najwyżej 3 próby na paczkę.
+    // HUB-a, zamknięta karta), zaksięgowany bez kroku „po księgowaniu” (poKs) albo z wierszem OK bez płatności (doKsZost,
+    // codInnaOtwarte) — najwyżej 3 próby na paczkę.
     async function mostDokoncz(){
-        var mz2 = zlecenia(), gr24 = Date.now() - 86400000, n = 0;
+        var mz0 = zlecenia(), gr24 = Date.now() - 86400000, n = 0;
+        // Wysłane z Mailiani „bez numeru paczki” (stan niepewne): paczka zwykle JEST — szukamy jej po nazwie pliku (z sekundami)
+        // i podpinamy, zanim dogrywka zaksięguje. 08.12.2026 GLS HU 2414904 stała niepodpięta i niezaksięgowana.
+        var niep = Object.keys(mz0).filter(function (k){
+            var z = mz0[k], t = Date.parse(z.czas || '');
+            return z.mailiani && z.stan === 'niepewne' && !z.impId && z.nazwa && z.bank && isFinite(t) && t >= gr24 && !S.zajete[k];
+        });
+        for (var n0 = 0; n0 < niep.length; n0++){
+            var zn = zlecenie(niep[n0]); if (!zn) continue;
+            try {
+                var Ln = await lista(zn.bank);
+                var hn = Ln.filter(function (x){ return String(x.filename || '').indexOf(zn.nazwa) >= 0; });
+                if (hn.length !== 1) continue;
+                zn.impId = String(hn[0].file_id); zn.stan = 'import'; delete zn.blad; zapiszZ(zn);
+                log('Mailiani: paczka', zn.impId, 'odnaleziona po nazwie pliku', zn.nazwa, '— podpięta');
+                mostSlad('niepewne→import', 'paczka ' + zn.impId + ' po nazwie ' + zn.nazwa);
+                mostWynik(zn.mailiani, zn.impId, 'paczka ' + zn.impId + ' odnaleziona po nazwie pliku — księguję', true, false);
+            } catch (eN){}
+        }
+        var mz2 = zlecenia();
         var dok = Object.keys(mz2).filter(function (k){
             var z = mz2[k], t = Date.parse(z.czas || '');
-            return z.mailiani && z.impId && z.stan === 'import' && (!z.booked || z.poKs === 'do') && (z.ksProby || 0) < 3
+            return z.mailiani && z.impId && z.stan === 'import' && (!z.booked || z.poKs === 'do' || z.doKsZost > 0 || codInnaOtwarte(z)) && (z.ksProby || 0) < 3
                 && isFinite(t) && t >= gr24 && !S.zajete[k];
         });
         for (var d0 = 0; d0 < dok.length; d0++){
@@ -137726,12 +138972,32 @@
         } catch (e){}
         if (bezSt !== 0){
             // bez maila: dogrywka mostu (pełny przebieg) spróbuje jeszcze dwa razy
+            mostSlad('KSIĘGOWANIE', 'paczka ' + z.impId + ': prologistics jeszcze dopasowuje wiersze (' + (bezSt > 0 ? bezSt + ' bez statusu' : 'bez wierszy') + ') — następnym razem');
             mostWynik(mailianiId, z.impId, 'zaimportowane (paczka ' + z.impId + '), prologistics jeszcze dopasowuje wiersze'
                 + (bezSt > 0 ? (' (' + bezSt + ' bez statusu)') : ' (paczka bez wierszy)') + ' — zaksięguję przy następnym przebiegu', true, false);
             return false;
         }
+        var t0k = Date.now();
         await zaksieguj(zid, true);
         var po = zlecenie(zid) || {}, pow = '';
+        // Zapis bez odpowiedzi (HTTP 500, zerwane połączenie) zwykle i tak przechodzi: 08.12.2026 Ambro 2414905 — „HTTP 500 przy
+        // zapisie w paczce”, a wszystkie 88 wierszy zaksięgowane w tej samej minucie; poszedł zbędny mail „NIE zaksięgowane”.
+        // Ślad ksWToku zostaje → po 20 s drugie podejście: zaksieguj() czeka, aż paczka się uspokoi, i zamyka zlecenie.
+        if (!po.booked && po.ksWToku){
+            mostSlad('KSIĘGOWANIE', 'paczka ' + z.impId + ': zapis bez odpowiedzi (' + String((S.msg[zid] && S.msg[zid].t) || '?').replace(/<[^>]+>/g, '').slice(0, 100)
+                     + ') — za 20 s sprawdzam, czy wiersze weszły');
+            await czekaj(20000);
+            await zaksieguj(zid, true);
+            po = zlecenie(zid) || {};
+            // prologistics dalej księguje — bez maila; dogrywka mostu sprawdzi przy następnym pełnym przebiegu (do 3 prób)
+            if (!po.booked && po.ksWToku && (po.ksProby || 0) < 3){
+                mostSlad('KSIĘGOWANIE', 'paczka ' + z.impId + ': prologistics jeszcze księguje — sprawdzę przy następnym przebiegu (' + mostIle(t0k) + ')');
+                mostWynik(mailianiId, z.impId, 'zaimportowane (paczka ' + z.impId + '), zapis księgowania bez odpowiedzi — prologistics jeszcze księguje, sprawdzę przy następnym przebiegu', true, false);
+                return false;
+            }
+        }
+        mostSlad('KSIĘGOWANIE', 'paczka ' + z.impId + ' (' + ((COD_PRZEW[z.przew] || {}).nazwa || z.przew) + '): ' + (po.booked ? 'zaksięgowana' : ('NIE zaksięgowana — '
+                 + String((S.msg[zid] && S.msg[zid].t) || '?').replace(/<[^>]+>/g, '').slice(0, 200))) + ' (' + mostIle(t0k) + ')');
         if (!po.booked){
             pow = String((S.msg[zid] && S.msg[zid].t) || 'nie wiem dlaczego').replace(/<[^>]+>/g, '');
             mostWynik(mailianiId, z.impId, 'zaimportowane (paczka ' + z.impId + ', data ' + isoPl(z.data) + '), ale NIE zaksięgowane — ' + pow + ' (dokończ w panelu COD)', true, false);
@@ -137790,13 +139056,23 @@
             if (e && (e.odbite || e.bladOdb)) return;               // odbite na CS albo zgłoszone niżej jako „odbicie”
             poz('open', w, 'zaksięgowane, na auftragu zostało ' + tys(r) + ' ' + (P.waluta || '') + ' (ponad 2 EUR) — do sprawdzenia', { open: r });
         });
+        // Wiersz OK bez płatności po zaksięgowaniu paczki (09.12.2026, 2418559) — dogrywka próbuje do 3 razy, mail po ostatniej próbie
+        var ponowiDo = (zk.doKsZost > 0 || codInnaOtwarte(zk)) && zk.stan === 'import' && (zk.ksProby || 0) < 3;
+        if (!powod && !ponowiDo) a.doKs.forEach(function (w){
+            poz('niezaksiegowane', w, 'status OK, ale wiersz NIE jest zaksięgowany (wpłata ' + tys(liczba(w.x.amount)) + ' ' + (P.waluta || '')
+                + ', open ' + (txt(w.x.open_amount) || '—') + ') — zaksięguj w panelu COD („▶ Zaksięguj OK”)');
+        });
         a.nf.forEach(function (w){
             var sz = w.fp && w.fp.szuk, e = sz ? ((zlecenie(zid) || {}).szuk || {})[String(w.x.id)] : null;
             if (sz) poz('notfound', w, 'w pliku zamiast numeru auftragu „' + (sz.ref || '?') + '” (paczka ' + (sz.paczka || '?') + ', ' + (sz.nazwa || 'bez nazwiska')
                         + (sz.miasto ? ', ' + sz.miasto : '') + ') — wyszukiwarka po kwocie i nazwisku: '
                         + (!e ? 'jeszcze nie szukano' : (e.blad ? ('błąd: ' + e.blad) : ((e.nums || []).length ? ('kilka auftragów: ' + e.nums.join(', ')) : 'nic')))
                         + ' — przypisz ręcznie');
-            else poz('notfound', w, 'NOT FOUND — prologistics nie znalazł auftragu ' + ((w.fp && w.fp.auf) || txt(w.x.payment_descr)));
+            else {
+                var odm = ((zlecenie(zid) || {}).nfOdm || {})[String(w.x.id)];
+                poz('notfound', w, 'NOT FOUND — prologistics nie znalazł auftragu ' + ((w.fp && w.fp.auf) || txt(w.x.payment_descr))
+                    + (odm ? (' — HUB nie przypiął z pliku: ' + odm) : ''));
+            }
         });
         // Inna kwota przy pewnym auftragu: zaksięgowana i odbita na CS — bez maila. Mail tylko, gdy odbicie nie wyszło.
         var inn = (zlecenie(zid) || {}).inna || {};
@@ -138327,17 +139603,11 @@
         while ((m = re.exec(String(html || '')))) out.push(m[1].replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim());
         return out;
     }
-    // Kolejny numer korekty: pliki „12112933 1.pdf", „Korekta_12112933-1.pdf", „Korekta 12112933/2.pdf"…
-    // Numery /1, /2… sa juz zajete przez wersje w tabeli Invoices auftragu (/1 = oryginal, dalej storno + nowa
-    // faktura). Osobna korekta dostaje kolejny wolny numer PO tabeli (analiza 25.11.2026: 334 z 347 osobnych
-    // korekt mialo numer zdublowany z tabela, np. „12112933 1.pdf" przy /1 = oryginal).
-    function nastepnyNumer(pliki, fv, rej){
-        if (!fv) return 1;
-        var re = new RegExp('(?:^|\\D)' + fv + '[ _\\-/]+(\\d{1,2})(?!\\d)[^/]*\\.pdf$', 'i'), max = 0;
-        (pliki || []).forEach(function (n){ var m = String(n).match(re); if (m) max = Math.max(max, +m[1]); });
-        (rej || []).forEach(function (w){ if (String(w.baza) === String(fv)) max = Math.max(max, +w.k || 0); });
-        return max + 1;
-    }
+    // Numer korekty: ZAWSZE <nr faktury>/2 (prosba 08.12.2026). Dokumenty pod „Show static invoice” na stronie
+    // auftragu — pliki w „Attached documents” („12112933 1.pdf”) i wersje z tabeli Invoices (/1–/7 na 16067436) —
+    // numeru nie podbijaja. Do 5.63.43 korekta dostawala kolejny wolny numer po nich (16067436 → /8).
+    // Inny numer wpisuje sie recznie w polu „Nr korekty”; plik o tej samej nazwie w auftragu blokuje wgranie.
+    var KOR_NR_KOREKTY = 2;
     // Wersje faktury z tabeli Invoices: `const invoiceShippingLinks` stoi w pierwszych ~200 kB HTML-a auftragu
     // (obok auction_Id) — doc.php?invoice_id=N&file_name=Invoice <nr>-<k>. PDF kazdej wersji oddaje prologistics.
     function wersjeTabeli(html){
@@ -138359,9 +139629,96 @@
             var c = (m[1].match(/<td[^>]*>([\s\S]*?)<\/td>/g) || []).map(function (x){ return x.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim(); });
             var id = (c[0] || '').match(/^(\d{6,9})\/(\d{1,2})$/);
             if (!id) continue;
-            o[id[2]] = { data: c[2] || '', kwota: gr(c[3]), vat: (c[8] && /^\d/.test(c[8])) ? liczba(c[8]) : null };
+            o[id[2]] = { data: c[2] || '', kwota: gr(c[3]), vat: (c[8] && /^\d/.test(c[8])) ? liczba(c[8]) : null,
+                         eksport: /^yes$/i.test(c[9] || '') };
         }
         return o;
+    }
+
+    // ---------- faktura, którą klient MA (decyzja użytkownika 09.12.2026) ----------
+    // „Korekta zawsze do faktury, którą klient otrzymał.” Pomiar 09.12.2026 (101 auftragów PL z arkusza korekt): /1 z tabeli
+    // Invoices różni się od faktury z maila w ~22% par (inna data 6/55, inne kwoty/stawka 6/55 — /1 powstaje po zmianie
+    // zamówienia), więc ani /1, ani faktura statyczna nie zastępują faktury klienta. Źródła po kolei: (1) protokół e-maili
+    // auftragu, (2) plik faktury w „Attached documents” — z portalu marketplace'u („Invoice-<nr zam.>-A.pdf”, Allegro
+    // „Invoice-<uuid>.pdf”) albo dołączony przez CS (11 z 13 spraw marketplace; treść = /1 w 10/11, 16231722: portal 19% z NIP,
+    // /1 23%). Bez pliku: komentarz CS o wysłaniu faktury (16349224, 16307212) albo marketplace po wysyłce (16267416) → stop.
+    // Towar niewysłany i bez śladu faktury → korekta niepotrzebna (zmiana w zamówieniu, faktura wyjdzie przy wysyłce).
+    var KOR_PLIK_FV = /^(?:Invoice-[A-Za-z0-9][A-Za-z0-9-]*|Faktura(?: VAT)? \d{6,9}|Rechnung \d{6,9}|Factura \d{6,9})(?: ?\(\d+\))?\.pdf$/i;
+    var KOR_PLIK_KOREKTA = /^(?:Korekta[_ ]|Invoice \d{6,9}-\d{1,2}\.pdf$|Faktura koryguj|Storno)/i;
+    var KOR_KANAL_WLASNY = /^(?:Beliani\b|mobile shop|Newsletter|Phone Orders?|Shop\b)/i;
+    var KOR_CS_FV = /(?:przesy[łl]am[y]?|za[łl][ąa]czam[y]?|w za[łl][ąa]czeniu|w za[łl][ąa]czniku|wysy[łl]am[y]?)[^.]{0,80}faktur|faktur[^.]{0,80}(?:zosta[łl]a[^.]{0,30}wys[łl]ana|w za[łl][ąa]czniku|w za[łl][ąa]czeniu)|invoice[^.]{0,60}(?:attached|has been sent|was sent)|(?:attached|attaching|please find)[^.]{0,60}invoice/i;
+    var KOR_AUTOR_SYS = /^(?:System|SYSTEM|cron|Automatic Booking|Mirakl Orders|User with System|)$/;
+    // „Attached documents”: <a href="/doc.php?number=N&doc_id=X">nazwa.pdf</a> (odczyt 09.12.2026; nazwa w tekście linku).
+    function zalaczoneAuftragu(html){
+        var re = /<a\b([^>]*?\bhref=["']([^"']*doc\.php\?number=(\d+)&(?:amp;)?doc_id=(\d+)[^"']*)["'][^>]*)>([\s\S]{0,400}?)<\/a>/gi, m, out = [], byl = {};
+        while ((m = re.exec(String(html || '')))){
+            var t = (m[1].match(/\btitle=["']([^"']+)["']/) || [])[1] || m[5].replace(/<[^>]+>/g, ' ');
+            t = t.replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+            if (!t || byl[m[4]]) continue;
+            byl[m[4]] = 1;
+            out.push({ id: m[4], nazwa: t, url: '/doc.php?number=' + m[3] + '&doc_id=' + m[4] });
+        }
+        return out;
+    }
+    // Wysyłka: wiersz „Shipping date” (data albo brak) i „marked as shipped on …”. Niewysłany auftrag nie ma ani daty,
+    // ani wierszy w tabeli Invoices (/1 powstaje przy wysyłce — 16536200, 16544952, 09.12.2026).
+    function wysylkaAuftragu(html){
+        var s = String(html || ''), m = s.match(/<b>\s*Shipping date\s*<\/b>\s*<\/td>\s*<td[^>]*>\s*([^<]*?)\s*<\/td>/i) || s.match(/marked as shipped on\s+(\d{4}-\d{2}-\d{2}[\d :]*)/i);
+        var d = m ? m[1].trim() : '';
+        return /^0000/.test(d) ? '' : d;
+    }
+    // Kanał sprzedaży: <select name="source_seller_id"> z zaznaczoną opcją („Black Red White”, „Beliani Shop PL”…).
+    function kanalAuftragu(html){
+        var s = String(html || ''), i = s.search(/<select[^>]*name=["']source_seller_id["']/i);
+        if (i < 0) return '';
+        var sel = s.slice(i, s.indexOf('</select>', i)), m = sel.match(/<option[^>]*\bselected\b[^>]*>([^<]*)</i);
+        return m ? m[1].replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim() : '';
+    }
+    // Komentarze auftragu jako wiersze { d, a, t } — lekko, js_backend getComment (jak dotąd NIP z „Make 0% VAT”).
+    async function komentarzeAuftragu(objId){
+        if (!objId) return [];
+        var r = await pobierz('/js_backend.php', { method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8', 'x-requested-with': 'XMLHttpRequest', 'accept': '*/*' },
+            body: 'fn=getComment&obj=auction&obj_id=' + encodeURIComponent(objId) }, 30000, 'komentarze');
+        var j = JSON.parse(await r.text());
+        var d = new DOMParser().parseFromString('<table>' + String((j && j.res) || '') + '</table>', 'text/html');
+        return Array.prototype.map.call(d.querySelectorAll('tr.comment-row'), function (tr){
+            var c = Array.prototype.map.call(tr.children, function (td){ return String(td.textContent || '').replace(/\s+/g, ' ').trim(); });
+            return { d: c[0] || '', a: c[1] || '', t: c[2] || '' };
+        });
+    }
+    function vatZWierszy(wiersze){
+        var t = (wiersze || []).map(function (w){ return w.t; }).join(' '), m, out = '', re = /VAT number:\s*([A-Z]{2})\s*([0-9A-Z]{6,14})/g;
+        while ((m = re.exec(t))) out = m[1] + m[2];
+        return out;
+    }
+    // Ślady wysłania faktury przez obsługę klienta (kopie odpowiedzi w komentarzach: „W załączniku przesyłam fakturę”…).
+    function csFaktury(wiersze){
+        // „Files have been attached: Invoice-….pdf” / „Document deleted …” to dołączenie pliku do auftragu, nie wysyłka klientowi
+        return (wiersze || []).filter(function (w){ return !KOR_AUTOR_SYS.test(w.a) && !/^(?:Files have been attached|Document deleted)/i.test(w.t) && KOR_CS_FV.test(w.t); })
+            .map(function (w){ return String(w.d).slice(0, 16) + ' ' + w.a + ': „' + w.t.slice(0, 90) + (w.t.length > 90 ? '…' : '') + '”'; });
+    }
+    // Gdy faktury klienta nie ma w protokole e-maili ani w „Attached documents”: { stop, t }. stop=false — korekta niepotrzebna.
+    function bezFakturyKlienta(A){
+        var rejK = (A.rej || []).length, kw0 = A.rejKw || {}, eksp = Object.keys(kw0).some(function (k){ return kw0[k] && kw0[k].eksport; });
+        if (A.komBlad) return { stop: true, t: 'Nie odczytałem komentarzy auftragu (' + A.komBlad + ') — nie wiem, czy obsługa klienta nie wysłała faktury. Spróbuj jeszcze raz.' };
+        if ((A.csFv || []).length) return { stop: true, t: 'Obsługa klienta wysłała klientowi fakturę (' + A.csFv[0] + (A.csFv.length > 1 ? ' i ' + (A.csFv.length - 1) + ' więcej' : '') + '), ale jej pliku nie ma ani w protokole e-maili, ani w „Attached documents”. Dołącz do auftragu plik, który dostał klient, albo wczytaj go „z pliku”.' };
+        if (A.kanal && !KOR_KANAL_WLASNY.test(A.kanal) && (A.wysylka || rejK)) return { stop: true, t: 'Zamówienie z „' + A.kanal + '” — klient ma fakturę w portalu, a w auftragu nie ma jej pliku. Pobierz ją z portalu i dołącz do „Attached documents” (albo wczytaj „z pliku”).' };
+        if (!A.wysylka && !rejK && !eksp) return { stop: false, t: 'Towar jeszcze niewysłany i klient nie dostał faktury — korekta niepotrzebna. Popraw dane albo stawkę VAT w zamówieniu; poprawna faktura wyjdzie przy wysyłce.' };
+        return { stop: true, t: 'Nie wiem, jaką fakturę ma klient: ' + (A.wysylka ? 'towar wysłany ' + A.wysylka : 'w tabeli Invoices są wersje') + ', a w protokole e-maili, w „Attached documents” i w komentarzach nie ma faktury. Ustal z obsługą klienta, co klient dostał, i wczytaj ten PDF „z pliku”.' };
+    }
+    // Storno z tabeli Invoices anuluje /1 — wolno je dołączyć tylko, gdy /1 to ta sama faktura, którą ma klient.
+    // Zerowe wiersze („Dopłata za kartę 0.00”) są tylko w szablonie maila — do liczby pozycji i stawek się nie liczą.
+    function rozniceFaktur(Fk, F1){
+        var out = [], pk = Fk.poz.filter(function (p){ return p.brutto !== 0; }), p1 = F1.poz.filter(function (p){ return p.brutto !== 0; });
+        var bk = Fk.sumy.brutto != null ? Fk.sumy.brutto : sumyPoz(pk).brutto, b1 = F1.sumy.brutto != null ? F1.sumy.brutto : sumyPoz(p1).brutto;
+        if (Fk.nr && F1.nr && String(Fk.nr) !== String(F1.nr)) out.push('numer ' + Fk.nr + ' u klienta, ' + F1.nr + ' na /1');
+        if (Fk.data && F1.data && Fk.data !== F1.data) out.push('data wystawienia ' + Fk.data + ' u klienta, ' + F1.data + ' na /1');
+        if (bk !== b1) out.push('brutto ' + kw(bk) + ' u klienta, ' + kw(b1) + ' na /1');
+        var sk = stawkiPoz(pk), s1 = stawkiPoz(p1);
+        if (sk !== s1) out.push('stawki ' + sk + ' u klienta, ' + s1 + ' na /1');
+        if (pk.length !== p1.length) out.push('pozycji ' + pk.length + ' u klienta, ' + p1.length + ' na /1');
+        return out;
     }
     // Auftrag otwarty w tej karcie: strona auftragu (number= w adresie) albo ticket z odnosnikiem do auftragu.
     function otwartyAuftrag(){
@@ -138385,7 +139742,8 @@
         return { nr: String(nr), kk: kk, objId: objId,
                  fv: (txt.match(/Numer Faktury:\s*(\d+)/) || [])[1] || '',
                  konto: ((txt.match(/Username seller\s+(.{3,70}?GmbH)/) || [])[1] || '').trim(),
-                 pliki: plikiAuftragu(html), rej: wersjeTabeli(html), rejKw: kwotyTabeli(html) };
+                 pliki: plikiAuftragu(html), rej: wersjeTabeli(html), rejKw: kwotyTabeli(html),
+                 zal: zalaczoneAuftragu(html), wysylka: wysylkaAuftragu(html), kanal: kanalAuftragu(html) };
     }
     async function wersjeZMaili(nr){
         var r = await pobierz('/api/comments/emaillog?log_type=3&page_id=' + encodeURIComponent(nr) + '&order_dir=ASC&output=1',
@@ -138394,7 +139752,8 @@
         (j && j.email_log || []).forEach(function (e){
             (e.docs || []).forEach(function (doc){
                 var m = String(doc.url || '').match(/attachment_id=(\d+)/), nazwa = String(doc.name || '');
-                if (!m || !/^faktura\b/i.test(nazwa) || /proforma|zaliczk|koryg/i.test(nazwa)) return;
+                // także „Rechnung N.pdf” / „Factura N.pdf” (zamówienia PL w innym języku, pomiar 09.12.2026) — to też faktura klienta
+                if (!m || !/^(?:faktura|rechnung|factura|facture|fattura|invoice)\b/i.test(nazwa) || /proforma|zaliczk|koryg|storno|gutschrift|credit|rectific/i.test(nazwa)) return;
                 out.push({ data: String(e.date || ''), szablon: String(e.template || ''), nazwa: nazwa, id: m[1] });
             });
         });
@@ -138431,10 +139790,85 @@
     }
     function zmiana(){ KS.zaakc = false; KS.pdf = null; KS.podglad = null; KS.zapis = null; zapiszSzkic(); }
 
+    // ---------- NIP w nawiasie przy nazwie, osoba przy firmie (prosba 08.12.2026) ----------
+    // Klient wpisuje NIP w nawiasie przy nazwie firmy: „KOLEGIUM EUROPY (NIP: 9512022854)”, a w Odbiorcy PDF lamie go
+    // na dwie linie („…(NIP:” / „9512022854)”). Nawias znika, NIP idzie na sam dol bloku jak NIP sprzedawcy:
+    // „NIP PL9512022854” (10 cyfr bez prefiksu = PL; inny prefiks UE zostaje). W NABYWCY znika dodatkowo linia z imieniem
+    // i nazwiskiem osoby zamawiajacej (faktura jest na firme); Odbiorca zostaje z osoba. Czy ta osoba nie jest czescia
+    // nazwy firmy (dzialalnosc jednoosobowa), mowi rejestr z panelu „NIP nabywcy” (Biala lista → KRS → VIES) — wtedy
+    // linia wraca sama (osobaWgRejestru). VIES 08.12.2026 dla PL9512022854: „KOLEGIUM EUROPY”, bez osoby.
+    // Bez NIP-u w nawiasie blok zostaje dokladnie taki, jak na fakturze.
+    var KOR_NIP_NAWIAS = /\(\s*(?:(NIP\s*\/\s*VAT|NIP(?:\s*UE)?|VAT(?:\s*ID)?|USt-?Id(?:Nr)?|Tax\s*ID)\.?\s*(?:nr\.?|no\.?)?\s*[:.\-]?\s*)?((?:[A-Z]{2}[\s\-]*)?[0-9](?:[\s\-]*[0-9A-Z]){7,13})\s*\)/gi;
+    var KOR_NIP_LINIA = /^(?:NIP(?:\s*UE)?|VAT(?:\s*ID)?)\.?\s*(?:nr\.?)?\s*[:.\-]?\s*((?:[A-Z]{2}[\s\-]*)?[0-9](?:[\s\-]*[0-9A-Z]){7,13})$/i;
+    // etyk = przed numerem stalo „NIP”/„VAT”. Gole 10 cyfr bez etykiety musza miec poprawna sume kontrolna NIP-u
+    // (inaczej to moze byc telefon), goly prefiks bez etykiety — byc krajem UE.
+    function nipDruk(etyk, surowy){
+        var v = String(surowy || '').toUpperCase().replace(/[\s\-]/g, ''), kr = /^[A-Z]{2}/.test(v) ? v.slice(0, 2) : '', nr = kr ? v.slice(2) : v;
+        if (!kr){
+            if (!/^\d{10}$/.test(nr) || (!etyk && !nipPlOk(nr))) return null;
+            kr = 'PL';
+        } else if ((!NIP_UE.test(kr === 'GR' ? 'EL' : kr) && !etyk) || (nr.match(/\d/g) || []).length < 6 || (kr === 'PL' && !/^\d{10}$/.test(nr))) return null;
+        return { druk: 'NIP ' + kr + nr, k: (kr === 'GR' ? 'EL' : kr) + nr };
+    }
+    function porzadekBloku(t, nabywca){
+        var s = String(t == null ? '' : t), nipy = [], osoba = '', zOsoba = '';
+        function dodaj(d){ if (!nipy.some(function (x){ return x.k === d.k; })) nipy.push(d); }
+        var bez = s.replace(KOR_NIP_NAWIAS, function (cale, etyk, nr){ var d = nipDruk(!!etyk, nr); if (!d) return cale; dodaj(d); return ' '; });
+        if (!nipy.length) return { t: s, nipy: [] };
+        // osobna linia z tym samym (albo innym) NIP-em tez idzie na dol — jeden zapis, bez dubla
+        var linie = bez.split('\n').map(function (l){ return l.replace(/\s+/g, ' ').replace(/\s+([,;])/g, '$1').replace(/^[\s,;:]+|[\s,;:]+$/g, ''); })
+            .filter(function (l){
+                var m = l.match(KOR_NIP_LINIA), d = m && nipDruk(true, m[1]);
+                if (d){ dodaj(d); return false; }
+                return !!l;
+            });
+        var druk = nipy.map(function (d){ return d.druk; });
+        // Nabywca: firma, osoba, ulica, kod i miasto, kraj — osoba to linia z 2–3 slow „Imie Nazwisko” miedzy nazwa a adresem.
+        if (nabywca){
+            for (var i = 1; i < linie.length - 1; i++){
+                if (/\d/.test(linie[i])) break;
+                var sl = linie[i].split(' ');
+                if (sl.length >= 2 && sl.length <= 3 && sl.every(function (w){ return RJ_OSOBA.test(w); })){
+                    osoba = linie[i]; zOsoba = linie.concat(druk).join('\n'); linie.splice(i, 1); break;
+                }
+            }
+        }
+        return { t: linie.concat(druk).join('\n'), nipy: druk, k: nipy[0].k, osoba: osoba, zOsoba: zOsoba };
+    }
+    // Rejestr (Biala lista → KRS → VIES) rozstrzyga, czy usunieta osoba jest czescia nazwy firmy. Jest — linia wraca
+    // do Nabywcy, o ile pole nie bylo ruszane recznie. Porownanie slowami bez polskich znakow i form prawnych (nipSlowa).
+    function osobaWgRejestru(k){
+        var f = KS.f, p = f && f.porz, W = KS.nipW[k];
+        if (!p || !p.osoba || p.k !== k || !W || W.trwa) return;
+        var nazwa = (W.wl && !W.wl.blad && W.wl.nazwa) || (W.krs && !W.krs.blad && W.krs.nazwa) || (W.vies && !W.vies.blad && W.vies.nazwa) || '';
+        var os = nipSlowa(p.osoba);
+        if (!nazwa || !os.length) return;
+        var r = ' ' + nipSlowa(nazwa).join(' ') + ' ', wNazwie = os.every(function (w){ return r.indexOf(' ' + w + ' ') >= 0; });
+        if (p.rej === (wNazwie ? 'w-nazwie' : 'spoza')) return;
+        p.rej = wNazwie ? 'w-nazwie' : 'spoza';
+        if (wNazwie && String(f.nabywca) === p.bezOsoby){
+            f.nabywca = p.zOsoba; zmiana();
+            log('Nabywca: osoba wraca do bloku — jest w nazwie firmy w rejestrze (NIP ' + k + ')');
+        } else zapiszSzkic();
+    }
+    function porzNota(f){
+        var p = f && f.porz;
+        if (!p) return '';
+        var h = '<div style="margin-top:4px;font-size:10px;color:#555">NIP z nawiasu przy nazwie przeniesiony na dół bloku: <b>' + esc(p.nipy.join(', ')) + '</b>';
+        if (p.osoba){
+            var jest = String(f.nabywca) === p.zOsoba, bez = String(f.nabywca) === p.bezOsoby;
+            h += ' · Nabywca: ' + (jest ? 'osoba „' + esc(p.osoba) + '” zostaje' : 'usunięta osoba zamawiająca „' + esc(p.osoba) + '”');
+            if (p.rej === 'spoza') h += ' <span style="color:#1b5e20">(✔ rejestr: osoba nie należy do nazwy firmy)</span>';
+            else if (p.rej === 'w-nazwie') h += ' <span style="color:#8a5a00">(⚠ rejestr: osoba jest w nazwie firmy — działalność jednoosobowa)</span>';
+            if (jest || bez) h += ' <button data-a="nab-osoba" style="' + GUZ + ';font-size:10px;padding:1px 6px">' + (jest ? 'usuń osobę' : 'przywróć osobę') + '</button>';
+        }
+        return h + '</div>';
+    }
+
     // zachowaj = przelaczenie wersji faktury w tym samym auftragu: powod i tryb zostaja. Nowa faktura zaczyna od
     // „netto" i pustego powodu — wybor z poprzedniej korekty nie przechodzi po cichu na nastepna.
     function budujFormularz(F, A, zachowaj){
-        var st = (zachowaj && KS.f) || {}, dzis = isoDzis(), n = A ? nastepnyNumer(A.pliki, F.nr || A.fv, A.rej) : 1, bz = (A && A.biezaca) || {};
+        var st = (zachowaj && KS.f) || {}, dzis = isoDzis(), n = KOR_NR_KOREKTY, bz = (A && A.biezaca) || {};
         KS.fakt = F;
         KS.f = {
             auftrag: A ? A.nr : (F.zamowienie || ''),
@@ -138450,6 +139884,12 @@
             })
         };
         if (!KS.f.poz.length){ KS.f.poz.push(pustaPozycja()); KS.edytuj = true; }
+        var pN = porzadekBloku(KS.f.nabywca, true), pO = porzadekBloku(KS.f.odbiorca, false);
+        KS.f.nabywca = pN.t; KS.f.odbiorca = pO.t;
+        KS.f.porz = (pN.nipy.length || pO.nipy.length)
+            ? { nipy: pN.nipy.concat(pO.nipy.filter(function (x){ return pN.nipy.indexOf(x) < 0; })), k: pN.k || '',
+                osoba: pN.osoba || '', zOsoba: pN.zOsoba || '', bezOsoby: pN.t, rej: '' } : null;
+        if (KS.f.porz) log('Nabywca/Odbiorca: NIP z nawiasu przeniesiony na dół' + (pN.osoba ? ', osoba zamawiająca usunięta z nabywcy' : ''));
         zmiana();
         nipPoWczytaniu();
     }
@@ -139012,17 +140452,6 @@
         if (m >= 3 && (!kwT[m - 1] || kwT[m - 1].kwota == null || kwT[m - 1].kwota < 0)) return [m - 1, m];
         return [m];
     }
-    async function vatZKomentarzy(objId){
-        if (!objId) return '';
-        var r = await pobierz('/js_backend.php', { method: 'POST',
-            headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8', 'x-requested-with': 'XMLHttpRequest', 'accept': '*/*' },
-            body: 'fn=getComment&obj=auction&obj_id=' + encodeURIComponent(objId) }, 30000, 'komentarze');
-        var j = null; try { j = JSON.parse(await r.text()); } catch (e){ return ''; }
-        var t = String((j && j.res) || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '), m, out = '';
-        var re = /VAT number:\s*([A-Z]{2})\s*([0-9A-Z]{6,14})/g;
-        while ((m = re.exec(t))) out = m[1] + m[2];
-        return out;
-    }
     function rjWaluta(p){
         if (!p.sumy) return '';
         var l = p.sumy.linia.map(function (t){ return t.t; }).join(' '), m = l.match(/\b(PLN|EUR|CHF|GBP|CZK|HUF|SEK|DKK|NOK|RON)\b/);
@@ -139052,6 +140481,21 @@
         if (!A || !A.rej || !A.rej.length) return;
         var wyb = (KS.Rwyb || rjDomyslne(A)).slice().sort(function (a, b){ return a - b; });
         if (!wyb.length){ KS.blad = 'zaznacz wersje z tabeli Invoices do dołączenia'; rysuj(); return; }
+        // Storno z tabeli anuluje /1 — tylko gdy /1 = faktura, którą ma klient (09.12.2026: /1 ≠ faktura z maila w ~22% par;
+        // 16047187: klient ma 23% i 7607, /1 już 0% i 6354,59). Inaczej korekta od faktury klienta (formularz).
+        var Fk = A.wersje && A.wersje[A.wyb] && A.wersje[A.wyb].fakt;
+        if (!Fk){ KS.blad = 'nie znam faktury, którą ma klient — wczytaj auftrag („Z auftragu”) albo PDF klienta „z pliku”'; rysuj(); return; }
+        var r1 = A.rej.filter(function (x){ return x.k === 1 && (!Fk.nr || String(x.baza) === String(Fk.nr)); })[0];
+        if (!r1){ KS.blad = 'w tabeli Invoices nie ma /1 faktury ' + (Fk.nr || '') + ' — nie sprawdzę, czy storno dotyczy faktury klienta. Zrób korektę od faktury klienta (formularz).'; rysuj(); return; }
+        KS.blad = ''; KS.R = null; stan('porównuję ' + r1.baza + '/1 z fakturą, którą ma klient');
+        try {
+            var rz = rozniceFaktur(Fk, fakturaZPdf(await czytajPdf(await pdfZAdresu(r1.url, 'wersja /1'))));
+            if (rz.length){
+                KS.blad = 'Storno z tabeli Invoices anuluje ' + r1.baza + '/1, a klient ma inną fakturę: ' + rz.join('; ') + '. Zrób korektę od faktury klienta (formularz), nie z wersji tabeli.';
+                log('✖ tabela Invoices: /1 ≠ faktura klienta (auftrag ' + A.nr + '): ' + rz.join('; '));
+                KS.robie = ''; rysuj(); return;
+            }
+        } catch (e){ KS.blad = 'nie odczytałem ' + r1.baza + '/1 do porównania z fakturą klienta: ' + ((e && e.message) || e); KS.robie = ''; rysuj(); return; }
         KS.blad = ''; KS.R = null; KS.rr = {}; stan('pobieram i sprawdzam wersje ' + wyb.map(function (k){ return '/' + k; }).join(', ') + ' z tabeli Invoices');
         log('Tabela Invoices: przygotowanie ' + wyb.map(function (k){ return '/' + k; }).join(', ') + ' (auftrag ' + A.nr + ')', 'start');
         try {
@@ -139233,27 +140677,41 @@
             var nieczyt = wersje.filter(function (w){ return !w.fakt; }).length;
             if (nieczyt) KS.info = (KS.info ? KS.info + ' ' : '') + 'Nie odczytałem ' + nieczyt + ' z ' + wersje.length + ' wysłanych faktur (szczegóły w logu).';
             wersje = wersje.filter(function (w){ return w.fakt; });
-            // Bez faktury w mailach (marketplace'y: 92% zamowien) — oryginal /1 z tabeli Invoices jest zamrozony,
-            // wiec jest lepszy niz faktura statyczna, ktora prologistics przelicza po zmianach.
-            var r1 = (A.rej || []).filter(function (w){ return w.k === 1 && (!fvNr || String(w.baza) === String(fvNr)); })[0];
-            if (!wersje.length && r1){
-                stan('w protokole e-maili nie ma faktury — czytam oryginał /1 z tabeli Invoices');
-                try {
-                    var F1 = fakturaZPdf(await czytajPdf(await pdfZAdresu(r1.url, 'faktura /1 z tabeli Invoices')));
-                    wersje = [{ data: ((A.rejKw || {})[1] || {}).data || '—', szablon: 'tabela Invoices: ' + r1.plik + ' (oryginał z prologistics)', nazwa: r1.plik, id: '', fakt: F1 }];
-                    KS.info = (KS.info ? KS.info + ' ' : '') + 'W protokole e-maili nie ma faktury (np. zamówienie z marketplace) — wczytałem oryginał ' + r1.baza + '/1 z tabeli Invoices.';
-                } catch (e){ log('⚠ /1 z tabeli Invoices: ' + e.message); }
-            }
+            // Korekta zawsze do faktury, którą klient MA (09.12.2026). Bez faktury w mailach — plik faktury w „Attached
+            // documents” (portal marketplace'u albo dołączony przez CS). /1 z tabeli Invoices ani faktura statyczna nie
+            // zastępują już faktury klienta (/1 różniła się od faktury z maila w ~22% par).
             if (!wersje.length){
-                stan('w protokole e-maili nie ma faktury — czytam fakturę statyczną');
-                var Fs = fakturaZPdf(await czytajPdf(await pdfZAdresu(baza + '&shipping_list=0&static=static&show=1', 'faktura statyczna')));
-                wersje = [{ data: '—', szablon: 'faktura statyczna z auftragu (bieżąca — prologistics mógł ją nadpisać)', nazwa: '', id: '', fakt: Fs }];
-                KS.info = (KS.info ? KS.info + ' ' : '') + 'Klient nie dostał faktury mailem (brak w protokole) — wczytałem fakturę statyczną, która po zmianach auftragu bywa przeliczona. Porównaj z tym, co klient ma, albo wgraj jego PDF.';
+                var plFv = (A.zal || []).filter(function (z){ return KOR_PLIK_FV.test(z.nazwa) && !KOR_PLIK_KOREKTA.test(z.nazwa); });
+                for (var p = 0; p < plFv.length; p++){
+                    stan('czytam fakturę z „Attached documents”: ' + plFv[p].nazwa);
+                    try {
+                        var Fp = fakturaZPdf(await czytajPdf(await pdfZAdresu(plFv[p].url, 'plik ' + plFv[p].nazwa)));
+                        if (fvNr && Fp.nr && String(Fp.nr) !== String(fvNr)) Fp.uwagi.push('numer faktury w pliku ' + Fp.nr + ' ≠ ' + fvNr + ' z auftragu');
+                        wersje.push({ data: '—', nazwa: plFv[p].nazwa, id: '', fakt: Fp,
+                                      szablon: 'plik w „Attached documents”: ' + plFv[p].nazwa + (A.kanal && !KOR_KANAL_WLASNY.test(A.kanal) ? ' (faktura z portalu ' + A.kanal + ')' : '') });
+                    } catch (e){ log('⚠ plik ' + plFv[p].nazwa + ': ' + e.message); }
+                }
+                if (wersje.length) KS.info = (KS.info ? KS.info + ' ' : '') + 'W protokole e-maili nie ma faktury — wczytałem fakturę z „Attached documents” (' + wersje.map(function (w){ return w.nazwa; }).join(', ') + ').';
             }
+            stan('komentarze auftragu');
+            var kom = [];
+            try { kom = await komentarzeAuftragu(A.objId); } catch (e){ A.komBlad = (e && e.message) || String(e); log('⚠ komentarze: ' + A.komBlad); }
+            A.vatKom = vatZWierszy(kom); A.csFv = csFaktury(kom);
+            if (!wersje.length){
+                var bk0 = bezFakturyKlienta(A);
+                KS.A = null; KS.f = null; KS.fakt = null; KS.R = null; KS.Rwyb = null; KS.edytuj = false; zapiszSzkic();
+                if (bk0.stop) throw new Error(bk0.t);
+                KS.info = (KS.info ? KS.info + ' ' : '') + bk0.t;
+                log('bez korekty: auftrag ' + auf + ' — ' + bk0.t, 'koniec');
+                KS.robie = ''; rysuj();
+                return;
+            }
+            var juzKor = (A.zal || []).filter(function (z){ return KOR_PLIK_KOREKTA.test(z.nazwa); }).map(function (z){ return z.nazwa; });
+            if (juzKor.length) KS.info = (KS.info ? KS.info + ' ' : '') + 'W „Attached documents” jest już korekta: ' + juzKor.join(', ') + ' — sprawdź, czy nie robisz drugiej.';
+            if (A.csFv.length && wersje.every(function (w){ return w.id; })) KS.info = (KS.info ? KS.info + ' ' : '') + 'Obsługa klienta wysyłała też fakturę sama (' + A.csFv[0] + ') — sprawdź, czy klient nie ma innej wersji.';
             stan('stan bieżący auftragu');
             try { A.biezaca = fakturaZHtml(await (await pobierz(baza + '&shipping_list=0&static=', null, 60000, 'faktura bieżąca')).text()); }
             catch (e){ A.biezaca = null; log('⚠ stan bieżący: ' + e.message); }
-            try { A.vatKom = await vatZKomentarzy(A.objId); } catch (e){ A.vatKom = ''; }
             A.wersje = wersje; A.wyb = wersje.length - 1;
             KS.A = A; KS.edytuj = false; KS.R = null; KS.Rwyb = null;
             budujFormularz(wersje[A.wyb].fakt, A);
@@ -139607,8 +141065,6 @@
             var objId = (html.match(/\bconst\s+auction_Id\s*=\s*["'](\d+)["']/) || [])[1] || '';
             var pliki = plikiAuftragu(html);
             if (jestPlik(pliki, nazwa)) throw new Error('w auftragu ' + auf + ' już leży plik „' + nazwa + '” — nic nie wgrałem. Jeśli to nowa korekta, zmień jej numer');
-            var nast = nastepnyNumer(pliki, f.fvNr, wersjeTabeli(html)), moj = +(String(f.nr).split('/').pop() || 0);
-            if (f.fvNr && moj && moj < nast) throw new Error('numer ' + f.fvNr + '/' + moj + ' jest już zajęty (pliki korekt albo wersje w tabeli Invoices do /' + (nast - 1) + ') — ta korekta powinna mieć numer ' + f.fvNr + '/' + nast + '. Popraw numer i zaakceptuj ponownie');
             var fo = formularzPliku(html, url, auf, [nazwa]);
             html = null;
             etap = 'wysyłka pliku';
@@ -139737,7 +141193,7 @@
         var W = KS.nipW[x.k], dz = isoDzis();
         if (W && W.trwa) return;
         var kesz = nipKesz()[x.k];
-        if (!sila && kesz && kesz.dzien === dz){ KS.nipW[x.k] = { dzien: dz, vies: kesz.vies, wl: kesz.wl, krs: kesz.krs, zKeszu: true, gus: W && W.gus }; rysuj(); return; }
+        if (!sila && kesz && kesz.dzien === dz){ KS.nipW[x.k] = { dzien: dz, vies: kesz.vies, wl: kesz.wl, krs: kesz.krs, zKeszu: true, gus: W && W.gus }; osobaWgRejestru(x.k); rysuj(); return; }
         W = KS.nipW[x.k] = { trwa: true, dzien: dz, gus: W && W.gus };
         rysuj();
         var zad = [];
@@ -139745,6 +141201,7 @@
         if (x.kraj === 'PL') zad.push(nipWl(x.nr, dz).then(async function (w){ W.wl = w; if (w && w.krs) W.krs = await nipKrs(w.krs); }));
         try { await Promise.all(zad); } catch (e){ W.blad = (e && e.message) || String(e); }
         W.trwa = false;
+        osobaWgRejestru(x.k);
         if (!W.blad && !(W.vies && W.vies.blad) && !(W.wl && W.wl.blad)) nipKeszZapisz(x.k, W);
         log('NIP ' + x.k + ': ' + [W.vies ? 'VIES ' + (W.vies.blad ? '⚠ ' + W.vies.blad : (W.vies.ok ? 'ważny' : 'NIEważny')) : '',
             W.wl ? 'Biała lista ' + (W.wl.blad ? '⚠ ' + W.wl.blad : (W.wl.brak ? 'brak w wykazie' : W.wl.status)) : '',
@@ -139912,7 +141369,7 @@
         var sc = panel.scrollTop, h = '', otw = otwartyAuftrag();
         h += '<div style="font-size:15px;font-weight:700;margin-bottom:4px">🧾 Korekty faktur</div>'
            + '<div style="font-size:11px;color:#555;margin-bottom:8px">Faktura korygująca do faktury wysłanej klientowi (Beliani PL, po polsku). '
-           + 'Dane bierzesz z auftragu (faktura z protokołu e-maili) albo z PDF-u faktury, poprawiasz w formularzu, akceptujesz — PDF trafia do „Attached documents” auftragu z komentarzem. '
+           + 'Dane bierzesz z auftragu (faktura, którą klient dostał: z protokołu e-maili albo plik z „Attached documents”, np. z portalu) albo z PDF-u faktury, poprawiasz w formularzu, akceptujesz — PDF trafia do „Attached documents” auftragu z komentarzem. '
            + 'Kwoty po korekcie liczę sam (od brutto, VAT = brutto − netto), więc wychodzą spójnie także wtedy, gdy prologistics policzył inaczej.</div>';
         h += '<div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">'
            + '<label style="display:flex;flex-direction:column;font-size:10px;color:#555">Auftrag<input id="kor-auf" value="' + esc(KS.wejAuf) + '" style="' + INP + ';width:100px;font-size:12px"></label>'
@@ -140114,6 +141571,7 @@
                  return '<label style="display:flex;flex-direction:column;font-size:10px;color:#555">' + b[1]
                       + '<textarea data-k="' + b[0] + '" rows="6" style="' + INP + ';font-size:11px;color:#000;resize:vertical">' + esc(f[b[0]]) + '</textarea></label>';
              }).join('') + '</div>';
+        h += porzNota(f);
         h += rysujSzybka(f);
         // pozycje
         var bz = KS.A && KS.A.biezaca, mozeBz = bz && bz.poz && bz.poz.length === f.poz.length;
@@ -140327,6 +141785,11 @@
         }
         if (a === 'wyczysc'){ if (!confirm('Wyczyścić formularz?')) return; KS.f = null; KS.A = null; KS.fakt = null; KS.R = null; KS.Rwyb = null; KS.blad = ''; KS.info = ''; KS.nipR = ''; zmiana(); rysuj(); return; }
         if (!f) return;
+        if (a === 'nab-osoba'){
+            var po = f.porz;
+            if (po && po.osoba){ f.nabywca = (String(f.nabywca) === po.zOsoba) ? po.bezOsoby : po.zOsoba; zmiana(); rysuj(); }
+            return;
+        }
         if (a === 'stawka-all'){
             var s = liczba((tresc.querySelector('#kor-st-all') || {}).value);
             if (!isFinite(s)) return;
@@ -140380,7 +141843,7 @@
         { id: 'spmost',   name: 'Saferpay — most do panelu', test: onSaferpay,  init: init_spmost },
         { id: 'rec',      name: 'Rejestrator zapytań panelu', test: onOcto,   init: init_rec },
         { id: 'auftrag',  name: 'Ksiegowanie w auftragu',    test: onProlo,   init: init_auftrag },
-        { id: 'mkt',      name: "Ksiegowanie Marketplace's", test: () => onProlo() || onMirakl() || onVtex() || onWayfair() || onBol() || onShoep() || onAltex() || onKaufl() || onVivre() || onVs() || onKf() || onAllegro(), init: init_mkt },
+        { id: 'mkt',      name: "Ksiegowanie Marketplace's", test: () => onProlo() || onMirakl() || onVtex() || onWayfair() || onBol() || onShoep() || onAltex() || onKaufl() || onVivre() || onVs() || onKf() || onAllegro() || onTemu(), init: init_mkt },
         { id: 'bank',     name: 'Bank Import',               test: onProlo,   init: init_bank },
         { id: 'ins',      name: 'Ksiegowanie INS',           test: onProlo,   init: init_ins },
         { id: 'ucod',     name: 'Unpaid COD',                test: onProlo,   init: init_ucod },
