@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.43
+// @version      5.63.44
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -51176,7 +51176,8 @@
                     if (r.status !== 200 || !j) return nie(new Error('Mailiani odpowiedział HTTP ' + r.status));
                     ok(j);
                 },
-                onerror: function (){ nie(new Error('Mailiani nie odpowiada (nie działa na tym komputerze?)')); },
+                // brak = Mailiani nie działa na tym komputerze (działa tylko u jednej osoby) — to stan, nie błąd
+                onerror: function (){ const e = new Error('Mailiani nie odpowiada (nie działa na tym komputerze?)'); e.brak = true; nie(e); },
                 ontimeout: function (){ nie(new Error('Mailiani nie odpowiedział w 20 s')); }
             });
         });
@@ -51868,7 +51869,13 @@
         try {
             let m;
             try { m = await kkMost('GET', '/most/galx'); }
-            catch (e){ galxMostStan = String((e && e.message) || e); galxDiag('· Mailiani: ' + galxMostStan); return; }   // bez Mailiani — nic do roboty
+            catch (e){
+                galxMostStan = String((e && e.message) || e);
+                // Bez Mailiani na tym komputerze — nic do roboty i nic do HUB Log (09.12.2026: komputery bez Mailiani co 30 min pisały
+                // „Mailiani nie odpowiada”, a Mailiani działa tylko u jednej osoby). Do logu idą tylko błędy działającego Mailiani.
+                if (!(e && e.brak)) galxDiag('· Mailiani: ' + galxMostStan);
+                return;
+            }
             if (!m || !m.ok || m.inna_karta){
                 galxMostStan = m && m.inna_karta ? 'Galaxusa księguje inna karta' : 'Mailiani bez listy';
                 galxDiag('· ' + galxMostStan);
@@ -99502,17 +99509,39 @@
     function profNewId(){ return 'p' + Math.random().toString(36).slice(2, 9); }
     function profKopia(p){ return JSON.parse(JSON.stringify(p)); }
 
-    // ---------- szkic: to, co widac w panelu (09.12.2026) ----------
+    // ---------- wolny wybor i zestawy (10.12.2026) ----------
     // Do 5.63.43 kazda zmiana w panelu szla OD RAZU do wybranego profilu, a „Zapisz profil" tylko mowil „Zapisane.".
-    // Zgloszenie 09.12.2026: profil „Klarna” z kontami, potem — jeszcze na Klarnie — odznaczone konta i wybrane konta
-    // Saferpay, „Nowy” → „Saferpay”. Po powrocie na Klarne kont nie bylo: zmiany poszly do niej, zanim powstal nowy profil.
-    // Teraz zmiany ida do SZKICU (osobny klucz GM — przezywa przeladowanie strony i widza go inne karty), a zapisany
-    // profil zmienia sie tylko guzikiem „Zapisz profil”. „Zapisz jako nowy” robi nowy profil z tego, co na ekranie,
-    // a poprzedni zostaje taki, jaki byl zapisany. „▶ Uruchom” bierze szkic, czyli dokladnie to, co widac — z tego
-    // powodu kiedys zapisywalo sie od razu (zeby nie polecial stary zestaw) i to zostaje zachowane.
-    const EXP_SZKIC_KEY = 'expp_szkic';
-    function szkicZapisz(s){ try { GM_setValue(EXP_SZKIC_KEY, JSON.stringify(s || null)); } catch (e){} }
-    // Odcisk do porownania szkicu z zapisanym profilem: kolejnosc kluczy i zaznaczen bez znaczenia,
+    // Zgloszenie 09.12.2026: profil „Klarna” z kontami, potem — jeszcze na Klarnie — wybrane konta Saferpay i „Nowy” →
+    // „Saferpay”. Po powrocie na Klarne kont nie bylo: zmiany poszly do niej, zanim powstal nowy profil. Poprawka z 09.12
+    // (szkic + „Zapisz profil” + pytanie przy przelaczaniu) „cały czas każe zapisywać”, wiec od 10.12 (zyczenie uzytkownika):
+    //  - na starcie (nowa strona) zawsze „Wolny wybór” — nic nie zaznaczone, pola jak na swiezym export.php; zmian w nim
+    //    nie trzeba zapisywac, zyja w tej karcie (zamkniecie i otwarcie panelu ich nie kasuje, przeladowanie strony tak);
+    //  - profil (zestaw) to gotowiec: wybrany pokazuje swoje ustawienia, a dopiero gdy cos w nim zmienisz, pojawia sie
+    //    „Zapisz w „…”” i „Cofnij zmiany”. Bez zapisu profil zostaje taki, jaki byl — przy przejsciu na inny tylko napis,
+    //    zadnego okienka. „Zapisz jako nowy” robi profil z tego, co widac (takze z wolnego wyboru).
+    //  - „▶ Uruchom” bierze to, co widac w panelu (tego pilnowal kiedys zapis od razu i to zostaje).
+    // Stan jest w pamieci karty, nie w GM: druga karta ma swoj wolny wybor i nie przestawia tej.
+    const EXP_WOLNY = '__wolny';
+    let EXP_WYB = null;        // na ekranie: { id: EXP_WOLNY albo id profilu, p: ustawienia, baza: odcisk zapisu przy wczytaniu }
+    let EXP_WOLNY_P = null;    // wolny wybor tej karty — wraca po zajrzeniu do profilu
+    // Pusty wolny wybor: zadnego konta ani sprzedawcy, pola wyboru jak domyslnie na export.php (sprawdzone 10.12.2026:
+    // State „Not exported”, Sellers „Active”, Invoice status „Not deleted only”, Paid „All”, Format „Sesam Old”).
+    // Czytamy je z formularza (defaultSelected), wpisane wartosci sa tylko na wypadek, gdyby go jeszcze nie bylo.
+    function expWolnyPusty(){
+        const dom = function (name, zapas){
+            const s = EXP_DOC && EXP_DOC.querySelector('select[name="' + name + '"]');
+            if (!s || !s.options.length) return zapas;
+            const o = [].slice.call(s.options).filter(function (x){ return x.defaultSelected; })[0] || s.options[0];
+            return o.value;
+        };
+        return { id: EXP_WOLNY, name: 'Wolny wybór',
+                 state: dom('state', '0'), sellerType: dom('seller-type', 'active'), group: '0',
+                 users: [], allUsers: false, accounts: [],
+                 dateField: 'payment', range: 'prev', from: '', to: '',
+                 country: '', clearing: '0', inv: dom('inv_status', '0'), paid: dom('paid_status', ''),
+                 fname: '', minamount: '', maxamount: '', system: dom('system', 'sesam_old'), par: '5', fx: false };
+    }
+    // Odcisk do porownania tego, co na ekranie, z zapisanym profilem: kolejnosc kluczy i zaznaczen bez znaczenia,
     // brak pola = pole puste (stare profile nie maja np. „fx”).
     function profOdcisk(p){
         const o = {};
@@ -99524,29 +99553,33 @@
         });
         return JSON.stringify(o);
     }
-    // Stan panelu: d — zapisane profile, zap — wybrany profil tak, jak jest zapisany, p — szkic (to, co na ekranie),
-    // zmiany — szkic rozni sie od zapisu. Szkic profilu, ktorego juz nie ma (usuniety w innej karcie), przepada.
+    // Co na ekranie: id EXP_WOLNY albo id profilu. Profil wczytujemy jako kopie — zmiany nie dotykaja zapisu.
+    function expWybierz(id, d){
+        if (id !== EXP_WOLNY){
+            const zap = (d || profLoad()).list.filter(function (x){ return x.id === id; })[0];
+            if (zap){ EXP_WYB = { id: id, p: profKopia(zap), baza: profOdcisk(zap) }; return; }
+        }
+        if (!EXP_WOLNY_P) EXP_WOLNY_P = expWolnyPusty();
+        EXP_WYB = { id: EXP_WOLNY, p: EXP_WOLNY_P };
+    }
+    // Stan panelu: d — zapisane profile, zap — wybrany profil tak, jak jest zapisany (null przy wolnym wyborze),
+    // p — to, co na ekranie, zmiany — wybrany profil zmieniony, a niezapisany.
     function expAktualny(){
         const d = profLoad();
-        let s = null;
-        try { s = JSON.parse(GM_getValue(EXP_SZKIC_KEY, 'null')); } catch (e){}
-        let zap = (s && s.p) ? d.list.filter(function (x){ return x.id === s.id; })[0] : null;
-        if (!zap){ zap = profCur(d); s = { id: zap.id, p: profKopia(zap) }; }
-        s.p.id = zap.id;
-        return { d: d, zap: zap, s: s, p: s.p, zmiany: profOdcisk(s.p) !== profOdcisk(zap) };
-    }
-    // Szkic do zapisanych profili (bez profSave — robi to wolajacy, razem z reszta zmian w d).
-    function expWpiszSzkic(a){
-        a.d.list = a.d.list.map(function (x){ return x.id === a.p.id ? profKopia(a.p) : x; });
-    }
-    // Przed przejsciem na inny profil przy niezapisanych zmianach: zapisac je czy zostac. Nic nie ginie po cichu.
-    function expMoznaOpuscic(a){
-        if (!a.zmiany) return true;
-        if (!confirm('Profil „' + a.p.name + '” ma niezapisane zmiany.\n\n'
-                   + 'OK — zapisz je w tym profilu i przejdź dalej\n'
-                   + 'Anuluj — zostań na nim (zmiany możesz też odrzucić guzikiem „Cofnij zmiany”)')) return false;
-        expWpiszSzkic(a);
-        return true;
+        if (!EXP_WYB) expWybierz(EXP_WOLNY, d);
+        let zap = null;
+        if (EXP_WYB.id !== EXP_WOLNY){
+            zap = d.list.filter(function (x){ return x.id === EXP_WYB.id; })[0] || null;
+            if (!zap){
+                // Profil usuniety w innej karcie — to, co na ekranie, zostaje jako wolny wybor (nic nie ginie).
+                EXP_WOLNY_P = EXP_WYB.p; EXP_WOLNY_P.id = EXP_WOLNY; EXP_WOLNY_P.name = 'Wolny wybór';
+                EXP_WYB = { id: EXP_WOLNY, p: EXP_WOLNY_P };
+            } else if (profOdcisk(EXP_WYB.p) === EXP_WYB.baza && profOdcisk(zap) !== EXP_WYB.baza){
+                // Tu nic nie zmieniono, a profil zapisano w innej karcie — pokazujemy nowy zapis.
+                EXP_WYB.p = profKopia(zap); EXP_WYB.baza = profOdcisk(zap);
+            }
+        }
+        return { d: d, zap: zap, p: EXP_WYB.p, wolny: !zap, zmiany: !!zap && profOdcisk(EXP_WYB.p) !== profOdcisk(zap) };
     }
 
     // ---------- zakres dat ----------
@@ -100578,7 +100611,8 @@
     function render(){
         // W trakcie pobierania albo oznaczania NIE przerysowujemy (opis przy EXP_RENDER_PO) — zrobi to koniec pracy.
         if (running){ EXP_RENDER_PO = true; return; }
-        // Panel pokazuje szkic (opis przy EXP_SZKIC_KEY); znacznik „niezapisane zmiany” stawia expZnacznik() na koncu wire().
+        // Panel pokazuje to, co na ekranie: wolny wybor albo kopie profilu (opis przy EXP_WOLNY); „zmienione” i guziki
+        // zapisu stawia expZnacznik() na koncu wire().
         const A = expAktualny(), d = A.d, p = A.p;
         const sellers = expSellers(), accounts = expAccounts();
         const firms = {};
@@ -100598,18 +100632,19 @@
         h += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;border-bottom:1px solid #eee;padding-bottom:8px">'
            +   '<b style="font-size:13px">Export payments</b>'
            +   '<select id="exp-prof" style="flex:1;min-width:220px;font-size:12px">'
-           +     d.list.map(function (x){ return '<option value="' + esc(x.id) + '"' + (x.id === p.id ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('')
+           +     '<option value="' + EXP_WOLNY + '"' + (A.wolny ? ' selected' : '') + '>Wolny wybór (bez profilu)</option>'
+           +     d.list.map(function (x){ return '<option value="' + esc(x.id) + '"' + (!A.wolny && x.id === p.id ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('')
            +   '</select>'
            +   '<button id="exp-run" style="padding:5px 12px;border:none;border-radius:6px;background:#0f766e;color:#fff;font-weight:700;cursor:pointer">▶ Uruchom</button>'
            +   '<button id="exp-stop" style="display:none;padding:5px 12px;border:none;border-radius:6px;background:#b91c1c;color:#fff;font-weight:700;cursor:pointer">■ Przerwij</button>'
            +   '<button id="exp-new" title="Nowy profil z tego, co widać teraz w panelu. Wybrany profil zostaje taki, jaki był zapisany." style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Zapisz jako nowy</button>'
-           +   '<button id="exp-del" style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Usuń</button>'
+           +   '<button id="exp-del" title="usuń wybrany profil" style="' + (A.wolny ? 'display:none;' : '') + 'padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Usuń</button>'
            +   '<button id="exp-copy" style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Kopiuj</button>'
            +   '<button id="exp-paste" style="padding:4px 9px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Wklej</button>'
            +   '<button id="exp-close" title="zamknij (Esc)" style="margin-left:auto;width:24px;height:24px;line-height:1;'
            +     'border:1px solid #ddd;border-radius:6px;background:#f9fafb;cursor:pointer;font-size:14px;color:#666">×</button>'
            + '</div>'
-           + '<div style="margin:6px 0"><input id="exp-name" value="' + esc(p.name) + '" placeholder="nazwa profilu" style="width:100%;font-size:12px;padding:3px 5px;border:1px solid #ddd;border-radius:5px"></div>'
+           + '<div style="margin:6px 0' + (A.wolny ? ';display:none' : '') + '"><input id="exp-name" value="' + esc(p.name) + '" placeholder="nazwa profilu" style="width:100%;font-size:12px;padding:3px 5px;border:1px solid #ddd;border-radius:5px"></div>'
            + '<div id="exp-status" style="font-size:11px;color:#666;margin-bottom:6px"></div>'
            // Pudelko oznaczania stoi NAD ustawieniami, a nie pod tabelka postepu —
            // ktos wraca do niego po godzinie, z programu ksiegowego, i ma je zobaczyc
@@ -100755,10 +100790,11 @@
            +     'przewalutowanie na CHF'
            +   '</label>'
            + '</div>'
-           + '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-           +   '<button id="exp-save" style="padding:5px 12px;border:none;border-radius:6px;background:#5b21b6;color:#fff;font-weight:700;cursor:pointer">Zapisz profil</button>'
-           +   '<button id="exp-undo" title="Wraca do tego, co jest zapisane w profilu" style="display:none;padding:4px 10px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Cofnij zmiany</button>'
-           +   '<span id="exp-zmiany" style="font-size:11px;color:#b91c1c"></span>'
+           // Zapis pokazuje sie tylko wtedy, gdy wybrany profil zostal zmieniony (expZnacznik) — wolny wybor nic nie zapisuje.
+           + '<div id="exp-zapis" style="display:none;margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">'
+           +   '<button id="exp-save" style="padding:5px 12px;border:none;border-radius:6px;background:#5b21b6;color:#fff;font-weight:700;cursor:pointer">Zapisz w profilu</button>'
+           +   '<button id="exp-undo" title="Wraca do tego, co jest zapisane w profilu" style="padding:4px 10px;border:1px solid #ccc;border-radius:6px;background:#f9fafb;cursor:pointer">Cofnij zmiany</button>'
+           +   '<span id="exp-zmiany" style="font-size:11px;color:#666"></span>'
            + '</div>'
            + '<div id="exp-fxbox" style="margin-top:10px"></div>'
            + '<div id="exp-prog" style="margin-top:10px"></div>';
@@ -100767,37 +100803,35 @@
         wire();
     }
 
-    // Zmiana idzie do SZKICU od razu, bez „Zapisz” — „▶ Uruchom” bierze szkic, wiec nie poleci stary zestaw.
-    // Zapisany profil zmienia dopiero „Zapisz profil” (opis przy EXP_SZKIC_KEY).
+    // Zmiana idzie od razu do tego, co na ekranie (wolny wybor albo kopia profilu) — „▶ Uruchom” bierze wlasnie to.
+    // Zapisany profil zmienia dopiero „Zapisz w „…”” (opis przy EXP_WOLNY).
     function patch(fn){
-        const a = expAktualny();
-        fn(a.p);
-        szkicZapisz(a.s);
+        fn(expAktualny().p);
         expZnacznik();
     }
-    // Znacznik niezapisanych zmian: guzik „Zapisz profil •”, „Cofnij zmiany”, napis obok i dopisek w liscie profili.
-    // Bez przerysowania panelu — wolany po kazdym ptaszku.
+    // Zapis pojawia sie dopiero, gdy wybrany profil jest zmieniony: „Zapisz w „…””, „Cofnij zmiany”, napis i „• zmienione”
+    // w liscie profili. Bez przerysowania panelu — wolany po kazdym ptaszku.
     function expZnacznik(){
         const a = expAktualny();
-        const b = $('#exp-save'), u = $('#exp-undo'), n = $('#exp-zmiany'), o = $('#exp-prof');
-        if (b){ b.style.background = a.zmiany ? '#b91c1c' : '#5b21b6'; b.textContent = a.zmiany ? 'Zapisz profil •' : 'Zapisz profil'; }
-        if (u) u.style.display = a.zmiany ? '' : 'none';
-        if (n) n.textContent = a.zmiany ? 'Niezapisane zmiany. „▶ Uruchom” weźmie to, co widać; profil „' + a.zap.name
-                                        + '” zmieni się dopiero po „Zapisz profil”.' : '';
-        if (o) [].slice.call(o.options).forEach(function (op){
-            if (op.value === a.p.id) op.textContent = a.p.name + (a.zmiany ? ' • niezapisane zmiany' : '');
+        const z = $('#exp-zapis'), b = $('#exp-save'), n = $('#exp-zmiany'), o = $('#exp-prof');
+        if (z) z.style.display = a.zmiany ? 'flex' : 'none';
+        if (b && a.zap) b.textContent = 'Zapisz w „' + a.zap.name + '”';
+        if (n) n.textContent = a.zmiany ? 'Zmienione względem profilu. „▶ Uruchom” weźmie to, co widać; bez zapisu profil zostaje, jaki był.' : '';
+        if (o && a.zap) [].slice.call(o.options).forEach(function (op){
+            if (op.value === a.zap.id) op.textContent = a.p.name + (a.zmiany ? ' • zmienione' : '');
         });
     }
 
     function wire(){
+        // Przejscie na inny profil albo na wolny wybor nigdy nie pyta. Niezapisane zmiany profilu przepadaja (profil
+        // zostaje, jaki byl) — mowi o tym napis. Wolny wybor tej karty czeka na powrot.
         $('#exp-prof').onchange = function (){
-            const sel = this, nowy = sel.value, a = expAktualny();
-            if (nowy === a.p.id) return;
-            if (!expMoznaOpuscic(a)){ sel.value = a.p.id; return; }
-            a.d.cur = nowy;
-            profSave(a.d); szkicZapisz(null);
+            const nowy = this.value, a = expAktualny();
+            if (nowy === EXP_WYB.id) return;
+            const porzucone = a.zmiany ? a.zap.name : '';
+            expWybierz(nowy, a.d);
             render();
-            if (a.zmiany) say('Zmiany zapisane w profilu „' + a.p.name + '”.', '#0a7a2f');
+            if (porzucone) say('Zmian w „' + porzucone + '” nie zapisałem — profil jest taki, jak był.', '#666');
         };
         $('#exp-name').onchange = function (){ const v = this.value.trim(); if (!v) { render(); return; } patch(function (p){ p.name = v; }); render(); };
 
@@ -100933,42 +100967,47 @@
 
         $('#exp-save').onclick = function (){
             const a = expAktualny();
-            if (!a.zmiany){ say('Bez zmian — profil „' + a.zap.name + '” jest zapisany.', '#0a7a2f'); return; }
-            expWpiszSzkic(a);
-            a.d.cur = a.p.id;
-            profSave(a.d); szkicZapisz(null);
+            if (!a.zmiany) return;
+            const p = profKopia(a.p);
+            a.d.list = a.d.list.map(function (x){ return x.id === a.zap.id ? p : x; });
+            profSave(a.d);
+            EXP_WYB.baza = profOdcisk(p);
             render();
-            say('Zapisane w profilu „' + a.p.name + '”.', '#0a7a2f');
+            say('Zapisane w profilu „' + p.name + '”.', '#0a7a2f');
         };
         $('#exp-undo').onclick = function (){
             const a = expAktualny();
-            szkicZapisz(null);
+            if (!a.zap) return;
+            expWybierz(a.zap.id, a.d);
             render();
             say('Cofnięte — profil „' + a.zap.name + '” jak przy ostatnim zapisie.', '#666');
         };
-        // „Zapisz jako nowy” (do 5.63.43 „Nowy”): nowy profil z SZKICU, czyli z tego, co na ekranie. Wybrany profil
-        // zostaje taki, jaki byl zapisany — jego niezapisane zmiany przechodza do nowego, a nie do niego.
+        // „Zapisz jako nowy” (do 5.63.43 „Nowy”): nowy profil z tego, co na ekranie — z wolnego wyboru albo ze zmienionego
+        // profilu. Zmieniony profil zostaje taki, jaki byl zapisany; wolny wybor tej karty tez zostaje, jaki byl.
         $('#exp-new').onclick = function (){
             const a = expAktualny();
             const nm = prompt('Nazwa nowego profilu — zapisze się w nim to, co widzisz teraz w panelu:', '');
             if (!nm || !nm.trim()) return;
             const p = profKopia(a.p);
             p.id = profNewId(); p.name = nm.trim();
-            a.d.list.push(p); a.d.cur = p.id;
-            profSave(a.d); szkicZapisz(null);
+            a.d.list.push(p);
+            profSave(a.d);
+            expWybierz(p.id, a.d);
             render();
             say('Zapisane jako nowy profil „' + p.name + '”.'
                 + (a.zmiany ? ' Profil „' + a.zap.name + '” został taki, jak był zapisany.' : ''), '#0a7a2f');
         };
         $('#exp-del').onclick = function (){
             const a = expAktualny(), d = a.d;
+            if (!a.zap) return;                 // wolny wybor nie jest profilem (guzik i tak schowany)
             if (d.list.length < 2){ say('To jedyny profil — nie ma czego usuwać.', '#c47f00'); return; }
             const p = a.zap;
             if (!confirm('Usunąć profil „' + p.name + '"?')) return;
             d.list = d.list.filter(function (x){ return x.id !== p.id; });
-            d.cur = d.list[0].id;
-            profSave(d); szkicZapisz(null);
+            profSave(d);
+            expWybierz(EXP_WOLNY, d);
             render();
+            say('Profil „' + p.name + '” usunięty.', '#666');
         };
         $('#exp-copy').onclick = function (){
             try { GM_setClipboard(JSON.stringify(expAktualny().p, null, 2)); say('Profil w schowku (tak, jak widać w panelu) — możesz go komuś podesłać.', '#0a7a2f'); }
@@ -100981,12 +101020,12 @@
             try { p = JSON.parse(t); } catch (e){ say('To nie jest poprawny JSON.', '#c00'); return; }
             if (!p || !p.accounts || !p.users){ say('W tym JSON-ie nie ma ani sprzedawców, ani kont — nie przyjmuję.', '#c00'); return; }
             const a = expAktualny();
-            if (!expMoznaOpuscic(a)) return;
-            p.id = profNewId(); p.name = (p.name || 'Wklejony profil') + ' (wklejony)';
-            a.d.list.push(p); a.d.cur = p.id;
-            profSave(a.d); szkicZapisz(null);
+            p.id = profNewId(); p.name = (p.name && p.name !== 'Wolny wybór' ? p.name : 'Wklejony profil') + ' (wklejony)';
+            a.d.list.push(p);
+            profSave(a.d);
+            expWybierz(p.id, a.d);
             render();
-            say('Wklejone jako nowy profil.', '#0a7a2f');
+            say('Wklejone jako nowy profil „' + p.name + '”.', '#0a7a2f');
         };
 
         $('#exp-run').onclick = function (){ runAll(this); };
@@ -101391,13 +101430,25 @@
         if (no) no.onclick = function (){ EXP_FX = null; fxRender(); say('Anulowane.', '#666'); };
     }
 
+    // Filtry wyszukiwania po ludzku, do potwierdzenia przed pobraniem. Wolny wybor startuje od ustawien domyslnych
+    // export.php (np. Invoice status „Not deleted only”), wiec trzeba je zobaczyc, zanim cos poleci.
+    function expFiltry(p){
+        const lab = function (name, v){
+            const s = String(v == null ? '' : v);
+            const o = expOptions('select[name="' + name + '"]').filter(function (x){ return x.v === s; })[0];
+            return o ? o.txt : s;
+        };
+        return 'State ' + lab('state', p.state) + ' · Invoice status ' + lab('inv_status', p.inv)
+             + ' · Paid ' + lab('paid_status', p.paid);
+    }
+
     async function runAll(b){
         if (running){
             say(EXP_CO === 'pobieranie' ? 'Pobieranie już trwa — poczekaj na koniec.'
                                         : 'Trwa oznaczanie — pobierzesz po jego końcu.', '#c47f00');
             return;
         }
-        // Szkic, nie zapisany profil: leci dokladnie to, co widac w panelu (opis przy EXP_SZKIC_KEY).
+        // Leci dokladnie to, co widac w panelu — wolny wybor albo profil razem z niezapisanymi zmianami (opis przy EXP_WOLNY).
         const p = expAktualny().p;
         const accs = (p.accounts || []).slice();
         if (!accs.length){ say('Nie wybrałeś żadnego konta.', '#c47f00'); return; }
@@ -101435,6 +101486,7 @@
         if (!confirm('Pobrać ' + accs.length + ' ' + plural(accs.length, 'zestawienie', 'zestawienia', 'zestawień') + '?\n\n'
                    + 'Okres: ' + r[0] + ' … ' + r[1] + ' (' + (p.dateField === 'invoice' ? 'Invoice date' : 'Payment date') + ')\n'
                    + 'Sprzedawców: ' + users.length + (p.allUsers ? ' (wszyscy)' : '') + '\n'
+                   + 'Filtry: ' + expFiltry(p) + '\n'
                    + 'Format: ' + p.system + '\n'
                    + (p.fx ? ('Przewalutowanie: TAK, kursy ' + EXP_FX.mies + '\n') : '')
                    + 'Równolegle: ' + par + '\n\n'
@@ -135869,7 +135921,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = 'cdd5417 · 09.12.2026 12:15';
+    const HUB_BUDOWA = '9583be7 · 10.12.2026 08:06';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
