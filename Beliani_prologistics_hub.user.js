@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.45
+// @version      5.63.46
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -64779,10 +64779,14 @@
     function tmBezDaty(klucz){ return String(klucz || '').split('_').slice(0, -1).join('_'); }
     // Korekta: „CN/IO2843211", „CN_IO…" (nazwa pliku), „CH/IO2802340" (literowka w tytule 20.05.2026),
     // „Statement number : CN/IO2843211" -> „IO2843211".
+    // Za „CN/" przedrostek „IO" bywa zapisany cyframi albo pol na pol: „CN/I02874295" (19.11.2026), „CN/I0501384889" (07.12),
+    // „CN/10501367151" (10.12.2026, 162 983,22 SEK) — trzy z czterech wplat z korektami. Czytalismy tylko „IO" literami, wiec
+    // tytul wychodzil niepelny („w tytule poza numerami jest …") i HUB pokazywal propozycje doboru, choc znal komplet
+    // (zgloszenie 11.12.2026). Po „CN/" kazde [I1l|][O0] to „IO"; goly numer bez „CN" dalej tylko z literami.
     function tmNumerCN(v){
         const s = String(v == null ? '' : v);
-        const m = s.match(/(?:^|[^A-Za-z])C[NH]\s*[\/_\-:.#]?\s*(IO\s*\d{5,12})(?!\d)/i) || s.match(/^\s*(IO\s*\d{5,12})\s*$/i);
-        return m ? m[1].replace(/\s+/g, '').toUpperCase() : '';
+        const m = s.match(/(?:^|[^A-Za-z])C[NH]\s*[\/_\-:.#]?\s*([I1l|][O0]\s*\d{5,12})(?!\d)/i) || s.match(/^\s*(IO\s*\d{5,12})\s*$/i);
+        return m ? m[1].replace(/\s+/g, '').replace(/^[I1l|][O0]/i, 'IO').toUpperCase() : '';
     }
     // Klucz dokumentu na listach (docs zlecenia, potwierdzenia, pamiec uzytych): faktura = jej klucz, korekta = „CN IO…".
     function tmKlDok(rodzaj, numer){ return rodzaj === 'korekta' ? ('CN ' + numer) : String(numer || ''); }
@@ -64819,7 +64823,8 @@
             const nums = [x[2]].concat(x[3] ? [x[3]] : []);
             zn.push({ r: 'F', kl: nums.join('_') + '_' + tmDdmmrrrr(data), od: x.index + x[1].length, doo: x.index + x[0].length });
         }
-        const reK = /(^|[^A-Za-z])C[NH]\s*[\/_\-:.#]?\s*IO\s*(\d{5,12})(?!\d)/gi;
+        // „IO" po „CN/" takze zapisane cyframi („CN/10…", „CN/I0…") — patrz tmNumerCN.
+        const reK = /(^|[^A-Za-z])C[NH]\s*[\/_\-:.#]?\s*[I1l|][O0]\s*(\d{5,12})(?!\d)/gi;
         while ((x = reK.exec(tBez))){
             zn.push({ r: 'K', kl: 'CN IO' + x[2], od: x.index + x[1].length, doo: x.index + x[0].length });
         }
@@ -74584,6 +74589,7 @@
     const MK_KFL_DOLNY = 'mkt_kfl_dolny';       // od kiedy sa sztuki w zleceniach HUB-a, ktore jeszcze nie weszly do paczek (+ sufiks kraju)
     const MK_KFL_SLAD = 'mkt_kfl_slad';         // trwaly slad zapisow HUB-a (noty, platnosci storn) — przezywa „Wyczyść wszystko"; wspolny
     const MK_KFL_POZ = 'mkt_kfl_poz';           // ostatnie pobranie: zwroty, storna, oplaty (bez danych kupujacych) (+ sufiks kraju)
+    const MK_KFL_RECZNE = 'mkt_kfl_reczne';     // „✓ zrobione ręcznie” po kluczu pozycji — przezywa „Wyczyść wszystko”; wspolny dla krajow
     // Kraje Seller Portalu. Bank, konto i waluta odczytane 26.10.2026 z /api/bankSettings/index/<id>/ (uklad kolumn jak 55); bank i konto
     // mozna zmienic w ⚙ Konta (klucz „Kaufland · Kaufland AT"), tu sa wartosci domyslne. pb — „pending" niesie brutto anulacji.
     const KFL_KRAJE = {
@@ -75327,11 +75333,44 @@
     }
     // ----- pamiec: pozycje ostatniego pobrania i slad zapisow -----
     // Pozycje ostatniego pobrania — osobno dla kazdego kraju (DE: dotychczasowy klucz). Bez K — DE.
+    // „✓ zrobione ręcznie” trzymamy TEZ osobno (zgloszenie 11.12.2026, M45KDX5: oznaczone w poprzednim tygodniu, wrocilo). Lista pozycji
+    // ginie przy „Wyczyść wszystko” (slad zapisow zostaje), a pozycji, ktorej HUB nie ksieguje (typ R), nic potem nie rozpoznaje jako zrobionej —
+    // nastepne pobranie stawialo ja znowu w „Do rozstrzygnięcia ręcznie”. Klucz pozycji jest staly miedzy pobraniami; wpisy 180 dni.
     function kflPozLoad(K){
-        try { const o = JSON.parse(GM_getValue(MK_KFL_POZ + (K || KFL_KRAJE.de).sufiks, '') || 'null'); return (o && Array.isArray(o.poz)) ? o : null; }
+        try {
+            const o = JSON.parse(GM_getValue(MK_KFL_POZ + (K || KFL_KRAJE.de).sufiks, '') || 'null');
+            if (!(o && Array.isArray(o.poz))) return null;
+            const R = kflReczneLoad();
+            o.poz.forEach(function (p){ if (p && !p.recznie && R[p.k]) p.recznie = R[p.k]; });
+            return o;
+        }
         catch (e){ return null; }
     }
-    function kflPozZapisz(o, K){ try { GM_setValue(MK_KFL_POZ + (K || KFL_KRAJE.de).sufiks, o ? JSON.stringify(o) : ''); } catch (e){} }
+    function kflPozZapisz(o, K){
+        try { GM_setValue(MK_KFL_POZ + (K || KFL_KRAJE.de).sufiks, o ? JSON.stringify(o) : ''); } catch (e){}
+        // Znaczniki z listy (takze te sprzed tej zmiany) przechodza do pamieci, ktora przezywa „Wyczyść wszystko”.
+        if (o && Array.isArray(o.poz)){
+            const R = kflReczneLoad();
+            let nowe = 0;
+            o.poz.forEach(function (p){ if (p && p.recznie && !R[p.k]){ R[p.k] = p.recznie; nowe++; } });
+            if (nowe) kflReczneZapisz(R);
+        }
+    }
+    function kflReczneLoad(){
+        try { const o = JSON.parse(GM_getValue(MK_KFL_RECZNE, '{}') || '{}'); return (o && typeof o === 'object') ? o : {}; }
+        catch (e){ return {}; }
+    }
+    function kflReczneZapisz(o){
+        const granica = new Date(Date.now() - 180 * 86400000).toISOString().slice(0, 10);
+        Object.keys(o).forEach(function (x){ if (String((o[x] && o[x].kiedy) || '').slice(0, 10) < granica) delete o[x]; });
+        try { GM_setValue(MK_KFL_RECZNE, JSON.stringify(o)); } catch (e){}
+    }
+    // wpis { kiedy } — oznacz; null — cofnij. Cofniecie najpierw tu, potem na liscie (kflPozLoad dokleja znacznik z tej pamieci).
+    function kflReczneUstaw(k, wpis){
+        const o = kflReczneLoad();
+        if (wpis) o[k] = wpis; else delete o[k];
+        kflReczneZapisz(o);
+    }
     // Kraj z klucza pozycji (kflKrajK) — wolajacy nie musza go podawac.
     function kflPozUstaw(k, zmiana){
         const K = kflKrajK(k);
@@ -76798,7 +76837,9 @@
                 if (!confirm('Oznaczyć jako zrobione poza HUB-em?\n\n' + opisQ + '\n\nPozycja przestanie czekać (HUB nic nie księguje).'
                              + (niepewnaNota ? ('\n\n⚠ HUB wysłał notę do ticketu ' + sQ.rma + ' i nie dostał potwierdzenia — mogła wejść. Zanim dopiszesz notę '
                                                 + 'ręcznie, zajrzyj do ticketu albo kliknij „🔍 Sprawdź”.') : ''))) return;
-                kflPozUstaw(b.getAttribute('data-k'), { recznie: { kiedy: kflTeraz() } });
+                const rec = { kiedy: kflTeraz() };
+                kflReczneUstaw(kk, rec);
+                kflPozUstaw(kk, { recznie: rec });
                 render();
             };
         });
@@ -76813,7 +76854,7 @@
             };
         });
         Array.prototype.forEach.call(box.querySelectorAll('.mk-kfl-cof'), function (b){
-            b.onclick = function (){ kflPozUstaw(b.getAttribute('data-k'), { recznie: null }); render(); };
+            b.onclick = function (){ const kk = b.getAttribute('data-k'); kflReczneUstaw(kk, null); kflPozUstaw(kk, { recznie: null }); render(); };
         });
     }
     // Ramka przy zleceniu Kaufland: skad zlecenie i co w nim jest.
@@ -90695,7 +90736,7 @@
                 + (wisiNf ? ('\n   ⚠ wpłaty NOT FOUND wysłane na auftragi bez potwierdzenia: ' + wisiNf + ' — rozstrzygnij je w „🔎 NOT FOUND na auftragach” przed czyszczeniem; po nim HUB o nich nie przypomni') : '')
                 + (wisiProb ? ('\n   ⚠ wiersze z listy „Do wyjaśnienia”, którym HUB ustawił status OK, a księgowanie nie weszło albo nie wiadomo, czy weszło: ' + wisiProb + ' — sprawdź je w prologistics przed czyszczeniem; po nim HUB o nich nie przypomni') : '') + '\n'
                 + '• lista zwrotów' + (zwr ? (' (grup z czymś do zaksięgowania: ' + zwr + ')') : '') + ', oddane potrącenia i Joybuy — liczą się ze zleceń\n'
-                + (mkLicz.kflJest ? ('• Kaufland — zwroty i storna z ostatniego pobrania (wszystkie kraje, do zrobienia: ' + mkLicz.kfl + '); ślad zapisów HUB-a zostaje\n') : '')
+                + (mkLicz.kflJest ? ('• Kaufland — zwroty i storna z ostatniego pobrania (wszystkie kraje, do zrobienia: ' + mkLicz.kfl + '); ślad zapisów HUB-a i oznaczenia „zrobione ręcznie” zostają\n') : '')
                 + '• otwarte okna: paczka importu, typy klientów, końcówki, postęp zwrotów, lista „Z arkusza” i braki\n\n'
                 + 'Zostają: ⚙ Konta i ustawienia oraz ślad zaksięgowanych zwrotów i opisów — chroni przed zaksięgowaniem drugi raz.\n'
                 + 'W prologistics nic się nie zmienia.'
@@ -100828,6 +100869,91 @@
         });
         return { tekst: lin.join(eol), zamienione: zamienione, pominiete: pominiete };
     }
+    // ---------- tytul platnosci INS ----------
+    // Prologistics sklada Tx1 platnosci INS z adresu firmy: „INS 80212, Swiss Post Contact Center,   Post CH Direct,
+    // 4620, Härkingen” (63–132 znaki). Sage ucina tekst po cichu na 61. znaku, wiec ksiegowe skracaly tytul recznie
+    // w pliku przed kazdym importem (2026: 1478 INS-ow w ok. 180 plikach). Robimy to samo: „INS <nr>, <przewoznik>”.
+    // Nazwy ze slownika ulozonego z tego, jak INS-y naprawde stoja w Sage (pomiar 11.12.2026, 1831 dokumentow
+    // dopasowanych do eksportu) — tekst w pliku jest wtedy taki sam jak w Sage, a Sage Enjoyer rozpoznaje plik
+    // jako zaimportowany. Nieznana firma: jej nazwa bez formy prawnej, najwyzej 25 znakow.
+    // Konta i VAT zostaja, jak dal eksport — tu zmieniamy wylacznie tekst.
+    const INS_NAZWY = [
+        [/swiss\s*post/i, 'POST CH'],
+        [/^hellmann/i, 'Hellmann'],
+        // Wynik musi sie mapowac sam na siebie („DPD AG” → „DPD AG”), zeby drugi przebieg niczego nie zmienial.
+        [/^dpd\s*(\(\s*schweiz\s*\)|ag(\s|$))/i, 'DPD AG'],
+        [/^dpd(\s|$)/i, 'DPD'],
+        [/^t\.?\s*w\.?\s*s\.?(\s|$)/i, 'T.W.S.'],
+        [/^dhl\s+express(\s|$)/i, 'DHL Express'],
+        [/^dhl(\s|$)/i, 'DHL'],
+        [/^postnl/i, 'PostNL'],
+        [/^postnord/i, 'PostNord'],
+        [/^gls(\s|$)|general\s+logistics?\s+system/i, 'GLS'],
+        [/^trans\s*-\s*catala/i, 'TRANS - CATALA'],
+        [/^xpo(\s|$)/i, 'XPO TRANSPORT'],
+        [/^bft(\s|$)/i, 'BFT'],
+        [/^tamdis/i, 'Tamdis'],
+        [/^austrian\s+post/i, 'Austrian Post'],
+        [/^ambro(\s|$)/i, 'Ambro'],
+        [/^bring\s+e-?commerce/i, 'Bring'],
+        [/^futar\.hu/i, 'FUTAR.HU'],
+        [/^marca(\s|$)/i, 'MarCa'],
+        [/^rohlig\s+suus/i, 'Rohlig Suus'],
+        [/^mobel(\s|$)/i, 'Mobel']
+    ];
+    // Forma prawna na koncu nazwy. SE, SA, AG i AB zostaja — tak je pisza w Sage („Noerpel SE”, „Postlogistics AG”).
+    const INS_FORMA = /\s+(gmbh(\s*&\s*co\.?\s*kg)?|ltd\.?|limited|s\.\s*r\.\s*o\.?|s\.\s*r\.\s*l\.?|sro|srl|kft\.?|b\.\s*v\.?|bv|aps|a\/s|sp\.\s*z\s*o\.\s*o\.?(\s*sp\.?\s*k\.?)?|s\.\s*l\.?|sl|inc\.?|llc)$/i;
+    function insKrotkaNazwa(reszta){
+        const czesci = String(reszta || '').split(',')
+            .map(function (x){ return x.replace(/\s+/g, ' ').trim(); });
+        let firma = '';
+        for (let i = 0; i < czesci.length; i++){
+            // „INS 52580, NIF B78503406, XPO TRANSPORT SOLUTIONS SPAIN, S.L” — numer podatkowy przed nazwa pomijamy
+            if (/^(n\.?\s*i\.?\s*f\.?|nip|vat|uid|ust|tax)(\s|:|$)/i.test(czesci[i])) continue;
+            // Pusta nazwa firmy albo sam kod — dalej stoi juz adres (miasto), nie bierzemy go za nazwe.
+            if (!czesci[i] || /^[\d\s.\-\/]+$/.test(czesci[i])) return '';
+            firma = czesci[i];
+            break;
+        }
+        if (!firma) return '';
+        for (let i = 0; i < INS_NAZWY.length; i++)
+            if (INS_NAZWY[i][0].test(firma)) return INS_NAZWY[i][1];
+        let n = firma.replace(INS_FORMA, '').trim();
+        if (n.length > 25) n = n.slice(0, 25).replace(/\s+\S*$/, '').trim() || n.slice(0, 25).trim();
+        return n;
+    }
+    // Podmienia WYLACZNIE pole Tx1 wierszy „INS <nr>, …”; reszta linii zostaje bajt w bajt (jak w fxCsv).
+    // Plik zapisany przez Excela (srednik) albo bez kolumny Tx1 — bez zmian.
+    function fxSkrocInsTytuly(tekst){
+        const eol = tekst.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+        const lin = tekst.split(/\r?\n/);
+        const bez = { tekst: tekst, skrocone: [] };
+        if (!lin.length || fxSep(lin[0]) !== ',') return bez;
+        const head = fxPola(lin[0]).map(function (p){ return lin[0].slice(p[0], p[1]).trim(); });
+        const iTx = head.indexOf('Tx1'), iBlg = head.indexOf('Blg');
+        if (iTx < 0 || iBlg < 0) return bez;
+        const skrocone = [], byly = {};
+        for (let r = 1; r < lin.length; r++){
+            if (!lin[r].trim()) continue;
+            const p = fxPola(lin[r]);
+            if (p.length !== head.length) continue;
+            const surowe = lin[r].slice(p[iTx][0], p[iTx][1]);
+            const s = surowe.trim();
+            const wCudz = s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"';
+            const tx = wCudz ? s.slice(1, -1).replace(/""/g, '"') : s;
+            const m = /^INS\s+(\d+)\s*,([\s\S]*)$/i.exec(tx.trim());
+            if (!m) continue;
+            const nazwa = insKrotkaNazwa(m[2]);
+            if (!nazwa) continue;
+            const nowy = 'INS ' + m[1] + ', ' + nazwa;
+            if (nowy === tx) continue;
+            const b = lin[r].slice(p[iBlg][0], p[iBlg][1]).trim();
+            lin[r] = lin[r].slice(0, p[iTx][0]) + (wCudz ? '"' + nowy.replace(/"/g, '""') + '"' : nowy) + lin[r].slice(p[iTx][1]);
+            if (!byly[b]){ byly[b] = 1; skrocone.push({ blg: b, przed: tx, po: nowy }); }
+        }
+        if (!skrocone.length) return bez;
+        return { tekst: lin.join(eol), skrocone: skrocone };
+    }
     function fxCsv(tekst, kurs, jedn){
         const eol = tekst.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
         const lin = tekst.split(/\r?\n/);
@@ -102162,6 +102288,13 @@
                         // Nie udalo sie — plik zostaje NIETKNIETY, a powod ma byc widoczny.
                         st[i].tickBlad = (e && e.message) || String(e);
                     }
+                    // TYTUL INS: adres firmy z prologistics (do 132 znakow) → „INS <nr>, <przewoznik>”.
+                    try {
+                        const zi = fxSkrocInsTytuly(new TextDecoder('utf-8', { fatal: false }).decode(buf));
+                        if (zi.skrocone.length){ buf = new TextEncoder().encode(zi.tekst); st[i].ins = zi.skrocone.length; }
+                    } catch (e){
+                        st[i].insBlad = (e && e.message) || String(e);
+                    }
                 }
                 if (p.fx && fxBy[a] && fxBy[a].cur !== 'CHF'){
                     if (expFileRows(f).typ !== 'tekst')
@@ -102199,7 +102332,9 @@
                         : (st[i].tickBlad ? (' · ticket: NIE sprawdziłem (' + st[i].tickBlad + ')') : '');
                     st[i].note = (st[i].fx
                         ? ('przeliczone, wyrównanych ' + st[i].fx.wyrownanych + ' z ' + st[i].fx.dokumentow + ' dok.')
-                        : 'pobrane') + opisTk;
+                        : 'pobrane') + opisTk
+                        + (st[i].ins ? (' · INS: skrócone tytuły ' + st[i].ins)
+                           : (st[i].insBlad ? (' · INS: tytułów NIE skróciłem (' + st[i].insBlad + ')') : ''));
                 }
             } catch (e){
                 st[i].note = 'błąd';
@@ -102574,6 +102709,12 @@
             if (zt.zamienione.length || zt.pominiete.length)
                 tick = { zamienione: zt.zamienione.length, pominiete: zt.pominiete.length };
         } catch (e){ tick = { blad: (e && e.message) || String(e) }; }
+        // Tytul INS skracany jak w runAll — inaczej Sage Enjoyer nie rozpozna pliku w Sage (tam stoi krotki tekst).
+        let insTyt = null;
+        try {
+            const zi = fxSkrocInsTytuly(new TextDecoder('utf-8', { fatal: false }).decode(buf));
+            if (zi.skrocone.length){ buf = new TextEncoder().encode(zi.tekst); insTyt = { skrocone: zi.skrocone.length }; }
+        } catch (e){ insTyt = { blad: (e && e.message) || String(e) }; }
         let fx = null;
         const wal = SE_WALUTA[String(z.waluta || '').toUpperCase()] || String(z.waluta || '').toUpperCase();
         if (z.fx && wal && wal !== 'CHF'){
@@ -102593,7 +102734,7 @@
             ok: true, nazwa: nazwa, b64: seB64(buf), wierszyPliku: fr.n,
             // plik krotszy niz lista = serwer cos uciął — Sage Enjoyer nigdy takiego nie oznaczy
             zly: (fr.n != null && fr.n < wiersze.length) ? ('w pliku ' + fr.n + ' wierszy, a wysłałem ' + wiersze.length) : '',
-            tick: tick, fx: fx,
+            tick: tick, fx: fx, insTytuly: insTyt,
             snap: { body: body, vals: wiersze, system: p.system }
         });
     }
@@ -136498,7 +136639,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '1b17ff4 · 10.12.2026 13:15';
+    const HUB_BUDOWA = '8f26d49 · 11.12.2026 08:51';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
