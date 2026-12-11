@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beliani — narzędzia prologistics (hub)
 // @namespace    beliani.finance
-// @version      5.63.46
+// @version      5.63.47
 // @description  Wszystkie skrypty w jednym pliku, dostępne z jednego guzika „Narzędzia" (launcher). Moduły włączasz/wyłączasz w launcherze (⚙ Moduły) lub w menu Tampermonkey/ScriptCat. Źródła: Księgowanie 3.62, Kurs+VIES 1.17, Refund 2.1, SEPA 1.5, Issue Log 0.24, Zmiana typu 2.2, Allegro 3.5.
 // @author       Finance
 // @match        https://www.prologistics.info/*
@@ -11997,7 +11997,11 @@
                     kwota: parseMoney(t(ix('amount'))),
                     tx: t(ix('transaction id')),
                     refId: t(ix('refund id')),
-                    blad: t(ix('error code')) || t(ix('error message'))
+                    blad: t(ix('error code')) || t(ix('error message')),
+                    // Saferpay: „Error name" (AMOUNT_INVALID) i „Error detail" (pelne zdanie
+                    // z kwotami) — do opisu nieudanych prob (nieudaneProby, od 11.12.2026)
+                    bladNazwa: t(ix('error name')),
+                    bladOpis: t(ix('error detail'))
                 });
             });
         });
@@ -12039,6 +12043,27 @@
         return r.kanal + ' ' + (r.data || '').slice(0, 16) + ' „' + r.status + '"'
             + (r.refId ? ' (' + r.refId + ')' : '')
             + (r.kwota == null ? ' — prologistics nie pokazuje kwoty' : ' ' + formatAmount(r.kwota));
+    }
+
+    // Nieudane proby zwrotu automatycznego PO zalozeniu requestu. zwrotyDoRequestu je odrzuca
+    // (szuka wykonania), wiec do 11.12.2026 znikaly bez slowa: auftrag 15574773 — Saferpay
+    // odmowil 3x („AMOUNT_INVALID"), a pozycja byla zielona. Wiersz nieudany Saferpaya nie ma
+    // statusu ani kwoty, tylko date i bledy. Inny numer transakcji albo znana INNA kwota
+    // odpada — to proba innego requestu.
+    function nieudaneProby(m, auto) {
+        return (auto || []).filter(r => (r.blad || r.bladNazwa || (r.status && REFUND_AUTO_NIEUDANY.test(r.status)))
+            && (!m.tx || !r.tx || String(m.tx).trim() === String(r.tx).trim())
+            && (r.kwota == null || m.kwota == null || Math.abs(r.kwota - m.kwota) < 0.02)
+            && (!m.data || !r.data || r.data >= m.data));
+    }
+    function opisNieudanych(m, lista) {
+        const daty = lista.map(r => String(r.data || '').slice(0, 16)).filter(Boolean);
+        const ost = lista[lista.length - 1];
+        const blad = [...new Set([ost.bladNazwa, ost.blad, ost.bladOpis].filter(Boolean))].join(' — ');
+        return `import ${m.importId} (${formatAmount(m.kwota)}): ${ost.kanal} odrzucił zwrot ${lista.length}×`
+            + (daty.length ? ` (${daty.join(', ')})` : '')
+            + (blad ? `: ${blad.slice(0, 240)}` : '')
+            + ' — zwrot nie poszedł, nie zaznaczaj do księgowania';
     }
 
     // Kwota ze znakiem z tekstu z waluta („Ft -114,190.00", „€ -79.99", „CHF 1'234.50").
@@ -12947,6 +12972,10 @@
     // odlicza: requesty niezrealizowane i te „Refund Done", ktore zrealizowano PO jego
     // zalozeniu. Inna transakcja to inna wplata. Request bez numeru transakcji — nie wiadomo,
     // z ktorej wplaty jest, wiec to problem.
+    // KOREKTA 11.12.2026: Paid to SUMA tabeli Payments auftragu w chwili zalozenia, nie reszta
+    // tej transakcji (15574773: capture 269.99, zwrot 140, reczna wplata +139.99 → Paid 269.98).
+    // Przy jednej wplacie wychodzi na to samo; gdy auftrag ma wplaty spoza transakcji, Paid
+    // zawyza. Reszte samej transakcji liczy pokrycieRequestu z tabeli „… Payments (…)".
     function sprawdzTransakcje(m, inne, problemy, uwagi) {
         if (!m.tx) {
             if (inne.length) problemy.push(`import ${m.importId} nie ma numeru transakcji — nie wiem, czy to ta sama wpłata co: ${opisRequestow(inne)}`);
@@ -12975,6 +13004,88 @@
             ? `razem z ${opisRequestow(doliczone)}: ${formatAmount(suma)} z ${formatAmount(m.paid)} do zwrotu`
             : `mieści się w pozostałych ${formatAmount(m.paid)}`);
         uwagi.push(czesci.join(' — '));
+    }
+
+    // ---------- Pokrycie z platnosci podpietej do requestu (od 11.12.2026) ----------
+    // Auftrag 15574773: Twint przez Saferpay 269.99 CHF (26.08), zwrot 140.00 (Done, 14.09),
+    // reczna wplata +139.99 (Tomasz Winiarski, 12.11) i request 139.99 na TEJ SAMEJ transakcji.
+    // Z platnosci zostalo 129.99, wiec automat Saferpay odmowil 3x („Performing this refund
+    // would cause 279.99 CHF to be refunded … more than the original capture value (269.99 CHF)"),
+    // a Refund Checker dawal zielone (open −139.99 = request). Zwrot do wplaty zaksiegowanej
+    // recznie da sie zrobic tylko recznie (ustalenie uzytkownika).
+    // Kwota platnosci stoi w tabeli „<dostawca> Payments (<metoda>)" na auftragu — bez
+    // data-simple-nav, tytul w pierwszym wierszu, potem ID, Authorisation Date, Amount („CHF
+    // 269.99"), …, Status. ID = Transaction ID requestu. Tabele zwrotow („… refunds") odpadaja.
+    function platnosciPodpiete(doc) {
+        const out = [];
+        if (!doc) return out;
+        doc.querySelectorAll('table').forEach(t => {
+            if (t.querySelector('table')) return;
+            const rows = Array.from(t.querySelectorAll('tr'));
+            if (rows.length < 3) return;
+            const tytul = normalizeText(rows[0].textContent);
+            if (!/payments/i.test(tytul) || /refund/i.test(tytul)) return;
+            const komorki = tr => Array.from(tr.querySelectorAll('td,th')).map(c => normalizeText(c.textContent).toLowerCase());
+            const iH = rows.findIndex(tr => { const c = komorki(tr); return c.indexOf('id') >= 0 && c.indexOf('amount') >= 0; });
+            if (iH < 0) return;
+            const glowy = komorki(rows[iH]);
+            const iId = glowy.indexOf('id'), iKw = glowy.indexOf('amount'), iSt = glowy.indexOf('status');
+            const iData = glowy.findIndex(h => h.indexOf('date') !== -1);
+            rows.slice(iH + 1).forEach(tr => {
+                const c = tr.querySelectorAll('td');
+                const v = i => (i >= 0 && c[i]) ? normalizeText(c[i].textContent) : '';
+                const id = v(iId);
+                if (!id || /\s/.test(id)) return;   // wiersz „Total : …" i podobne
+                const kw = kwotaZeZnakiem(v(iKw));
+                if (kw == null) return;
+                out.push({ tabela: tytul.slice(0, 60), id: id, kwota: Math.abs(kw), data: v(iData), status: v(iSt) });
+            });
+        });
+        return out;
+    }
+
+    // pula — wszystkie znane requesty auftragu (ticket, auftrag, inne tickety); doc — strona
+    // auftragu. Zwraca opis problemu albo null (takze gdy platnosci podpietej nie znalazlem —
+    // wtedy kontrola milczy, jak Klarna bez wplaty Klarny).
+    // Zwrocone z platnosci = wieksze z dwoch: requesty „Refund Done" tej samej transakcji
+    // (inne niz m) i udane zwroty automatyczne sprzed zalozenia m — te drugie tylko, gdy auftrag
+    // ma JEDNA platnosc podpieta, bo tabela zwrotow nie podaje numeru transakcji. Wieksze, nie
+    // suma: to zwykle te same pieniadze widziane z dwoch stron. Do tego aktywne „Refund
+    // approved" tej samej transakcji (inne niz m) — czekaja na te same pieniadze.
+    function pokrycieRequestu(m, pula, doc) {
+        if (!m || !(m.kwota > 0) || !m.tx || !doc) return null;
+        const plat = platnosciPodpiete(doc);
+        const tx = String(m.tx).trim();
+        const kap = plat.find(p => p.id === tx && !(p.status && REFUND_AUTO_NIEUDANY.test(p.status)))
+            || plat.find(p => p.id.toLowerCase() === tx.toLowerCase() && !(p.status && REFUND_AUTO_NIEUDANY.test(p.status)));
+        if (!kap) return null;
+        const tenSam = (pula || []).filter(w => w && w !== m && String(w.importId) !== String(m.importId)
+            && String(w.tx || '').trim().toLowerCase() === tx.toLowerCase());
+        const done = tenSam.filter(w => /^refund done$/i.test(w.stan || '') && w.kwota > 0);
+        const appr = tenSam.filter(w => /^refund approved$/i.test(w.stan || '') && w.kwota > 0);
+        const zDone = done.reduce((s, w) => s + w.kwota, 0);
+        let zAuto = 0;
+        if (plat.length === 1) {
+            zAuto = zwrotyAutomatyczne(doc).filter(r => r.status && !REFUND_AUTO_NIEUDANY.test(r.status) && !r.blad
+                && r.kwota != null && (!m.data || !r.data || r.data < m.data))
+                .reduce((s, r) => s + r.kwota, 0);
+        }
+        const zwrocone = Math.max(zDone, zAuto);
+        const czeka = appr.reduce((s, w) => s + w.kwota, 0);
+        const zostalo = kap.kwota - zwrocone - czeka;
+        if (m.kwota <= zostalo + 0.02) return null;
+        // Skad reszta: dodatnie wplaty w Payments poza sama platnoscia (inny dzien albo kwota).
+        const dzienKap = String(kap.data || '').slice(0, 10);
+        const inne = platnosciAuftragu(doc).filter(p => p.kwota > 0
+            && !(p.data === dzienKap && Math.abs(p.kwota - kap.kwota) < 0.02));
+        return `import ${m.importId} (${formatAmount(m.kwota)}): przekracza to, co zostało z płatności podpiętej — `
+            + `${kap.tabela} ${formatAmount(kap.kwota)}${dzienKap ? ' z ' + dzienKap : ''}`
+            + (zwrocone > 0.004 ? `, zwrócono już ${formatAmount(zwrocone)}${done.length ? ' (' + opisRequestow(done) + ')' : ''}` : '')
+            + (czeka > 0.004 ? `, czekają też: ${opisRequestow(appr)}` : '')
+            + `, zostało ${formatAmount(Math.max(0, zostalo))}; automat tego nie zwróci`
+            + (inne.length
+                ? `. Reszta pochodzi z innej wpłaty: ${inne.slice(0, 3).map(p => `${p.data} +${formatAmount(p.kwota)} na ${p.konto}${p.kto ? ' (' + p.kto + ')' : ''}`).join(', ')} — zwrot tylko ręcznie`
+                : ' — popraw kwotę requestu albo zwróć różnicę ręcznie');
     }
 
     // ---------- Duplikat: ta sama kwota z tej samej wplaty na kilku ticketach ----------
@@ -13041,10 +13152,12 @@
     // Kontrola dla zatwierdzonych requestow ticketu. Zwraca grupy w ksztalcie
     // internalDuplicates z checkRefund — po nich pozycja trafia do sekcji „Duplikaty"
     // z checkboxami „deaktywuj" (tylko przy requestach „Refund approved").
-    async function dublePrzyTickecie(rmaId, auftrag, dAuf, wiersze, naAuftragu, moje, problemy) {
+    // obce — requesty pozostalych ticketow (requestyInnychTicketow), czytane raz w checkTicketRefund,
+    // bo potrzebuje ich tez kontrola pokrycia z platnosci.
+    async function dublePrzyTickecie(rmaId, auftrag, dAuf, wiersze, naAuftragu, moje, problemy, obce) {
         const zatw = moje.filter(m => /^refund approved$/i.test(m.stan) && m.kwota > 0);
         if (!zatw.length || !dAuf) return [];
-        const obce = await requestyInnychTicketow(dAuf, rmaId, auftrag, problemy);
+        obce = obce || [];
         const juzImport = {};
         const pula = wiersze.map(w => ({ w: w, gdzie: 'ticket ' + rmaId }))
             .concat(naAuftragu.map(w => ({ w: w, gdzie: 'auftrag ' + auftrag })))
@@ -13165,10 +13278,16 @@
         { st: 'ceo',                           lvl: 7, cash: Infinity }
     ].sort((a, b) => b.st.length - a.st.length);
     // Tabela dotyczy Customer Service; licza sie tez Data Processing oraz imiennie Hanna Kot
-    // i wlasciciel Stephan Widmer — jedyny bez limitu (ustalenia z 07.09.2026, jak w Zwrotach).
+    // i wlasciciel Stephan Widmer (ustalenia z 07.09.2026, jak w Zwrotach).
+    // Bez limitu: Stephan Widmer i od 11.12.2026 Hanna Kot. Na liscie pracownikow Hanna ma
+    // „Senior Manager" (poziom 5, < 1500 €), ale pelni role Head of CS (arkusz 2025: poziom 6
+    // „Head of CS + Senior Manager", > 1500) — ticket 711234: zatwierdzila 2819.97 € po zgodzie
+    // CEO w komentarzu, a modul krzyczal „ponad limit". Decyzja uzytkownika: bez limitu.
     const REFUND_DZIALY_OK = [/customer\s*service/, /(^|[^a-z])cs([^a-z]|$)/, /data\s*processing/];
     const REFUND_OSOBY_OK = ['stephan widmer', 'hanna kot'];
-    const REFUND_BEZ_LIMITU = 'stephan widmer';
+    const REFUND_BEZ_LIMITU = ['stephan widmer', 'hanna kot'];
+    // Zgoda CEO w komentarzu ticketu/auftragu zastepuje limit zatwierdzajacego (patrz zgodaCeo).
+    const REFUND_CEO = 'stephan widmer';
 
     function zlozNazwe(s) {
         return normalizeText(s).normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -13275,10 +13394,12 @@
         const os = refundPracownik(lista, kto);
         if (!os) return { ok: false, opis: `nie znalazłem „${kto}" na liście pracowników — autoryzacji nie sprawdziłem` };
         if (os.inactive) return { ok: false, opis: `zatwierdził ${os.name}, a jego konto jest nieaktywne` };
-        if (!refundCzyCS(os)) return { ok: false, opis: `zatwierdził ${os.name} spoza Customer Service (${os.department || 'dział nieznany'})` };
-        if (zlozNazwe(os.name) === REFUND_BEZ_LIMITU) return { ok: true, opis: `zatwierdził ${os.name} (bez limitu) ${kiedy}`.trim() };
+        // ceoMoze: brak uprawnien zatwierdzajacego (dzial, stanowisko, limit) — tu zgoda CEO
+        // w komentarzu moze go zastapic (autoryzacjaZCeo). Brak danych (kto, lista, kurs) — nie.
+        if (!refundCzyCS(os)) return { ok: false, ceoMoze: true, opis: `zatwierdził ${os.name} spoza Customer Service (${os.department || 'dział nieznany'})` };
+        if (REFUND_BEZ_LIMITU.indexOf(zlozNazwe(os.name)) >= 0) return { ok: true, opis: `zatwierdził ${os.name} (bez limitu) ${kiedy}`.trim() };
         const p = refundPoziom(os.position);
-        if (!p) return { ok: false, opis: `stanowiska „${os.position || '—'}" (${os.name}) nie ma w tabeli autoryzacji` };
+        if (!p) return { ok: false, ceoMoze: true, opis: `stanowiska „${os.position || '—'}" (${os.name}) nie ma w tabeli autoryzacji` };
         if (p.cash === Infinity) return { ok: true, opis: `zatwierdził ${os.name} (${os.position}, bez limitu) ${kiedy}`.trim() };
         const kod = kodWaluty(walutaTok);
         if (!kod) return { ok: false, opis: `nie znam waluty „${walutaTok || '?'}" — autoryzacji nie sprawdziłem` };
@@ -13290,8 +13411,43 @@
         const eur = w.kwota * kurs;
         const wEur = kod === 'EUR' ? '' : ` ≈ ${eur.toFixed(2)} €`;
         if (!(eur < p.cash))
-            return { ok: false, opis: `zatwierdził ${os.name} (${os.position}, limit < ${p.cash} €), a kwota ${formatAmount(w.kwota)} ${kod}${wEur} jest ponad limit — przełożony: ${os.supervisor || 'nieznany'}` };
+            return { ok: false, ceoMoze: true, opis: `zatwierdził ${os.name} (${os.position}, limit < ${p.cash} €), a kwota ${formatAmount(w.kwota)} ${kod}${wEur} jest ponad limit — przełożony: ${os.supervisor || 'nieznany'}` };
         return { ok: true, opis: `zatwierdził ${os.name} (${os.position}, < ${p.cash} €) ${kiedy}`.trim() };
+    }
+
+    // Zgoda CEO w komentarzu ticketu albo auftragu (od 11.12.2026). Ticket 711234 (2819.97 €):
+    // 04.12 prosba do Stephana, 05.12 Stephan Widmer: „Okay, but only if we have to prove that
+    // the items have been picked up by a carrier", 08.12 potwierdzenie odbioru, 10.12 Hanna Kot
+    // zatwierdza w narzedziu. Gdy zatwierdzajacemu brakuje uprawnien (ceoMoze), taka zgoda je
+    // zastepuje — autoryzacja przechodzi z notatka i CYTATEM, bo zgoda bywa warunkowa i moze
+    // dotyczyc czego innego niz ten zwrot; czlowiek widzi ja przy pozycji.
+    // Komentarz: tr.comment-row, autor .comment-author-name, tresc .commentText (ten sam uklad
+    // czyta tkeur na tickecie i auftragu). Najnowszy pasujacy wpis.
+    const REFUND_ZGODA = /\b(?:ok(?:ay|ey)?|accept(?:ed)?|approved?|agreed?|go ahead|zgoda|akceptuj\w*|zatwierdzam|einverstanden|genehmigt)\b/i;
+    const REFUND_ODMOWA = /\b(?:not\s+(?:ok(?:ay)?|accept\w*|approved?|agreed?)|no\s+refund|reject\w*|declin\w*|nie\s+(?:zgadzam|akceptuj\w*|zatwierdzam)|nicht\s+einverstanden|abgelehnt)\b/i;
+    function zgodaCeo(docs) {
+        const zn = [];
+        (docs || []).forEach(d => {
+            if (!d) return;
+            d.querySelectorAll('tr.comment-row').forEach(tr => {
+                const a = tr.querySelector('.comment-author-name');
+                if (!a || zlozNazwe(a.textContent) !== REFUND_CEO) return;
+                const tekst = normalizeText((tr.querySelector('.commentText') || {}).textContent || '');
+                if (!tekst || !REFUND_ZGODA.test(tekst) || REFUND_ODMOWA.test(tekst)) return;
+                const reszta = normalizeText(tr.textContent).replace(tekst, ' ');
+                const data = (/\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?/.exec(reszta) || [''])[0];
+                zn.push({ kto: normalizeText(a.textContent), data: data, tekst: tekst });
+            });
+        });
+        return zn.sort((x, y) => y.data.localeCompare(x.data))[0] || null;
+    }
+    async function autoryzacjaZCeo(w, walutaTok, docs) {
+        const a = await autoryzacjaRequestu(w, walutaTok);
+        if (a.ok || !a.ceoMoze) return a;
+        const z = zgodaCeo(docs);
+        if (!z) return a;
+        const cyt = z.tekst.length > 160 ? z.tekst.slice(0, 157) + '…' : z.tekst;
+        return { ok: true, opis: `zgoda CEO w komentarzu — ${z.kto}${z.data ? ' ' + z.data : ''}: „${cyt}" (zastępuje: ${a.opis})` };
     }
 
     // Przy tickecie kwoty z open amount nie potwierdzamy (decyzja z 14.09.2026). Sprawdzamy:
@@ -13404,7 +13560,7 @@
                     ileNiewym++;
                     continue;
                 }
-                const a = await autoryzacjaRequestu(m, walutaTok);
+                const a = await autoryzacjaZCeo(m, walutaTok, [doc, dAuf]);
                 if (a.ok) ileOk++;
                 (a.ok ? uwagi : problemy).push(a.opis);
             }
@@ -13418,17 +13574,28 @@
 
             // Ta sama kwota z tej samej wplaty w innym requescie — takze na INNYM tickecie
             // tego auftragu (opis przy dublePrzyTickecie).
-            const duble = await dublePrzyTickecie(rmaId, wynik.auftrag, dAuf, wiersze, naAuftragu, moje, problemy);
+            const zatwMoje = moje.filter(m => /^refund approved$/i.test(m.stan) && m.kwota > 0);
+            const obce = (dAuf && zatwMoje.length)
+                ? await requestyInnychTicketow(dAuf, rmaId, wynik.auftrag, problemy) : [];
+            const duble = await dublePrzyTickecie(rmaId, wynik.auftrag, dAuf, wiersze, naAuftragu, moje, problemy, obce);
             if (duble.length) wynik.internalDuplicates = duble;
 
             // Zwrot automatyczny tej wplaty juz poszedl (tabela stoi na auftragu) — ta sama
             // kontrola co na sciezce auftragu. Zwrot sprzed zalozenia requestu odpada.
+            // Od 11.12.2026 tez: request ponad to, co zostalo z platnosci podpietej, i nieudane
+            // proby automatu po zalozeniu requestu (pokrycieRequestu, nieudaneProby).
             if (dAuf) {
                 const auto = zwrotyAutomatyczne(dAuf);
                 const wszystkie = wiersze.concat(naAuftragu);
-                moje.filter(m => /^refund approved$/i.test(m.stan) && m.kwota > 0).forEach(m =>
+                const pula = wszystkie.concat(obce.map(p => p.w));
+                zatwMoje.forEach(m => {
                     zwrotyNiewyjasnione(m, auto, wszystkie).forEach(r =>
-                        problemy.push(`import ${m.importId} (${formatAmount(m.kwota)}): zwrot już wysłany — ${opisZwrotuAuto(r)}; nie wysyłaj drugi raz`)));
+                        problemy.push(`import ${m.importId} (${formatAmount(m.kwota)}): zwrot już wysłany — ${opisZwrotuAuto(r)}; nie wysyłaj drugi raz`));
+                    const pk = pokrycieRequestu(m, pula, dAuf);
+                    if (pk) problemy.push(pk);
+                    const np = nieudaneProby(m, auto);
+                    if (np.length) problemy.push(opisNieudanych(m, np));
+                });
             }
 
             wynik.refundAmount = moje.reduce((s, w) => s + (w.kwota || 0), 0);
@@ -13509,7 +13676,7 @@
                 ileNiewym++;
                 continue;
             }
-            const a = await autoryzacjaRequestu(w, walutaTok);
+            const a = await autoryzacjaZCeo(w, walutaTok, [dane.doc]);
             if (a.ok) ileOk++;
             (a.ok ? uwagi : problemy).push(a.opis);
         }
@@ -13534,6 +13701,7 @@
 
             // Dla kontroli autoryzacji (autoryzacjaAuftragu): requesty z narzedzia i status auftragu.
             AUFTRAG_NARZEDZIE[auftragNumber] = {
+                doc: doc,   // komentarze — zgoda CEO (autoryzacjaZCeo)
                 wiersze: refundRequestWiersze(doc) || [],
                 skasowany: auftragSkasowany(html),
                 vat0: auftragVat0(doc)
@@ -13729,6 +13897,15 @@
             approvedReq.forEach(w => zwrotyNiewyjasnione(w, auto, wierszeReq).forEach(r =>
                 wyslane.push(`import ${w.importId} (${formatAmount(w.kwota)}): zwrot już wysłany — ${opisZwrotuAuto(r)}; nie wysyłaj drugi raz`)));
             dodatkowe.push(...wyslane);
+            // 3b. (11.12.2026) Request ponad to, co zostalo z platnosci podpietej (15574773:
+            // capture 269.99 − zwrot 140 = 129.99, request 139.99 — zgodnosc z open nic tu nie
+            // mowi, bo nadplate zrobila reczna wplata) i nieudane proby automatu po zalozeniu.
+            approvedReq.forEach(w => {
+                const pk = pokrycieRequestu(w, wierszeReq, doc);
+                if (pk) dodatkowe.push(pk);
+                const np = nieudaneProby(w, auto);
+                if (np.length) dodatkowe.push(opisNieudanych(w, np));
+            });
             // 3a. Kwota requestu z trzema cyframi po kropce — tysiace wpisane z kropka.
             wierszeReq.filter(w => /^refund approved$/i.test(w.stan))
                 .forEach(w => { const z = zlaKwotaRequestu(w); if (z) dodatkowe.push(z); });
@@ -19477,12 +19654,23 @@
             vat: ['CHE130423653', 'DE342686022'],
             // braki, które dają „?”, a nie ✖ (napisy muszą być te same co w pola[].co i w daneNabywcyBrak)
             miekkie: ['kraju „Switzerland”', 'numeru VAT'],
+            // 11.12.2026 (zgłoszenie: „nasze dane niepełne, a realnie są na dokumentach”; log z panelu + 223 faktury stanowiska):
+            // ulica „HALDENSTRASSE, 5” (RIBONI) i „Haldenstrasse nr. 5”;
+            // kanton między miastem a kodem: „Baar ZG 6340” (Logwin), „BAAR, ZUG, 6340” (Posta Tabita Tour); kod i miasto
+            // w osobnych polach formularza: „City (Oras): Baar” … „Cod Postal: 6340” (TRS) — pole „razem”: oba w odległości
+            // do 4 linii. Kod jako osobna liczba: nie część numeru („VAT ID PL 6340128593”) ani kwoty („6340,00”).
+            // Nazwa zostaje ściśle „International”: „Beliani (Internacional) GmbH” (Operador) = ✖ (decyzja użytkownika 11.12.2026).
             pola: [
                 { co: 'nazwy „Beliani (International) GmbH”', re: /beliani\s*\(?\s*international\b/i },
-                { co: 'ulicy „Haldenstrasse 5”', re: /haldenstr(?:a(?:ss|ß|s)e|\.)?\s*5(?!\d)/i },
-                { co: '„6340 Baar”', re: /6340[\s,–-]*baar|baar[\s,–-]*6340/i },
+                { co: 'ulicy „Haldenstrasse 5”', re: /haldenstr(?:a(?:ss|ß|s)e)?\.?[\s,]*(?:(?:nr|no|n[°º])\.?\s*)?5(?!\d)/i },
+                { co: '„6340 Baar”', re: /(?<!\d)6340[\s,–-]*(?:(?:zug|zg)[\s,–-]*)?baar|baar[\s,()–-]*(?:(?:zug|zg)\)?[\s,()–-]*)?(?:ch[\s–-]*)?6340(?!\d)/i,
+                  razem: [/(?<![\d.,'’])6340(?![.,'’]?\d)/, /(?<!\p{L})baar(?!\p{L})/iu], linii: 4 },
                 { co: 'kraju „Switzerland”', re: /switzerland|schweiz|suisse|svizzera|svizra|suiza|su[ií][çc]a|zwitserland|sveits|schweitz|szwajcari|[šs]v[ýy]carsk|sv[áa]jc|elve[țţt]ia|helvetia|\bCH\s*[-,]?\s*(?:6340|baar)\b|(?:6340|baar)\s*[,-]?\s*CH\b/i }
-            ]
+            ],
+            // Numer VAT z innym przedrostkiem niż na liście (11.12.2026: „CH130423653”, „CH 130423653”, „CH130.423.653”,
+            // „E130423653”, „NIF : CH130423653”, skandynawskie „VAT-nummer 130.423.653”) — liczy się sam numer
+            // (decyzja użytkownika 11.12.2026; dotąd scenariusz B3 z 04.11 traktował „CH130423653” jako brak).
+            vatRe: /(?<!\d)130[\s.\-–]?423[\s.\-–]?653(?!\d)|(?<!\d)342[\s.\-–]?686[\s.\-–]?022(?!\d)/
         }
     };
     // Dostawcy, u których brak SAMEGO kraju albo numeru VAT nabywcy to norma — wtedy informacja, nie „?” (23.11.2026, decyzja
@@ -19496,9 +19684,20 @@
     function daneNabywcyBrak(tekst, spolkaOpcja){
         var wz = TIS_DANE_NABYWCY[String(spolkaOpcja || '')]; if (!wz) return null;
         var t = String(tekst || ''), brak = [];
-        wz.pola.forEach(function (p){ if (!p.re.test(t)) brak.push(p.co); });
+        // Tekst rozstrzelony („H a l d e n s t r a s s e 5”, Habegger 11.12.2026): wzorce sprawdzamy też na liniach bez spacji.
+        var zwarty = t.replace(/[^\S\n]+/g, ''), linie = t.split('\n');
+        // Dwie części jednego pola w osobnych polach formularza (TRS: „City (Oras): Baar” i „Cod Postal: 6340”) — blisko siebie.
+        function razem(p){
+            if (!p.razem) return false;
+            for (var i = 0; i < linie.length; i++){
+                if (!p.razem[0].test(linie[i])) continue;
+                for (var j = Math.max(0, i - p.linii); j <= Math.min(linie.length - 1, i + p.linii); j++) if (p.razem[1].test(linie[j])) return true;
+            }
+            return false;
+        }
+        wz.pola.forEach(function (p){ if (!p.re.test(t) && !p.re.test(zwarty) && !razem(p)) brak.push(p.co); });
         var kompakt = bezOgonkow(t).toUpperCase().replace(/[\s.\-\/]/g, '');
-        if (!wz.vat.some(function (v){ return kompakt.indexOf(v) >= 0; })) brak.push('numeru VAT');
+        if (!wz.vat.some(function (v){ return kompakt.indexOf(v) >= 0; }) && !(wz.vatRe && wz.vatRe.test(t))) brak.push('numeru VAT');
         return brak;
     }
     // Stawka VAT > 0 gdziekolwiek na fakturze (MwSt 19 %, VAT 23%, TVA 20 %…).
@@ -21202,7 +21401,8 @@
     var SZ_TABL = ['spolka', 'firma', 'firmaBez', 'waluta', 'dzial', 'tag', 'tagBez'];
     function szPuste(){
         return { kom: '', status: 'open', solv: '', resp: '', zglasza: '', approval: '', paid: '', priorytet: '', fv: '', kwota: '',
-                 od: '', do: '', starsze: '', spolka: [], firma: [], firmaBez: [], waluta: [], dzial: [], tag: [], tagBez: [], tylkoFaktury: true };
+                 od: '', do: '', starsze: '', spolka: [], firma: [], firmaBez: [], waluta: [], dzial: [], tag: [], tagBez: [], tylkoFaktury: true,
+                 odbGodz: '', odbDzien: '' };
     }
     function szNorm(f){
         var o = szPuste(); f = f || {};
@@ -21337,6 +21537,7 @@
         if (String(f.kwota).trim()) c.push('kwota zawiera „' + String(f.kwota).trim() + '”');
         if (szDzien(f.od) || szDzien(f.do)) c.push('założone ' + (szDzien(f.od) ? 'od ' + f.od : '') + (szDzien(f.od) && szDzien(f.do) ? ' ' : '') + (szDzien(f.do) ? 'do ' + f.do : ''));
         if (/^\d+$/.test(String(f.starsze).trim())) c.push('starsze niż ' + String(f.starsze).trim() + ' dni');
+        if (szOdbGranica(f)) c.push('odbite na solving user do ' + String(f.odbGodz) + (szDzien(f.odbDzien) ? ' dnia ' + f.odbDzien : ' (dziś)'));
         if (f.tylkoFaktury) c.push('tylko issue faktur');
         if (SZ.niePlacimy) c.push('bez przewoźników, których nie płacimy (' + TIS_NIE_PLAC_LISTA.length + ')');
         return c.join(' · ') || 'bez filtrów';
@@ -21349,8 +21550,55 @@
         if (f.status === 'close') n++;
         if (szDzien(f.od) || szDzien(f.do)) n++;
         if (/^\d+$/.test(String(f.starsze).trim())) n++;
+        if (szOdbGranica(f)) n++;
         SZ_TABL.forEach(function (k){ if (f[k].length) n++; });
         return n;
+    }
+    // ---------- „odbite na nas do konkretnej godziny” (prośba użytkownika 11.12.2026) ----------
+    // Chwila, w której issue trafiło do obecnej osoby rozwiązującej: ostatni komentarz systemowy prologistics
+    // „Solving person changed from X to Y on RRRR-MM-DD GG:MM:SS by Z” (logistyka przestawia issue na Payments — na 17 issue
+    // z 11.12.2026 każde miało taki wpis). Bez takiego wpisu issue stoi na tej osobie od założenia — liczy się added_time.
+    // Pole listy last_access_list_change zgadzało się z tą chwilą, ale zmienia się też przy innych zmianach dostępu — nie bierzemy.
+    var TIS_SOLV_ZM = /Solving person changed from (.+?) to (.+?) on (\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?) by (.+?)\.?$/i;
+    function odbicieNaSolving(kom, it){
+        var o = null;
+        (kom || []).forEach(function (c){
+            var m = TIS_SOLV_ZM.exec(String((c && c.tekst) || '').replace(/\s+/g, ' ').trim());
+            if (!m) return;
+            var k = m[3].length === 16 ? m[3] + ':00' : m[3];
+            if (!o || k >= o.kiedy) o = { kiedy: k, z: m[1].trim(), na: m[2].trim(), kto: m[4].trim(), skad: 'zmiana' };
+        });
+        if (o) return o;
+        var a = String((it && it.added_time) || '');
+        return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(a)
+            ? { kiedy: (a + ':00').slice(0, 19), z: '', na: String((it && (it.solving_user_name || it.solving_resp_username)) || '').trim(), kto: String((it && it.added_person) || '').trim(), skad: 'zalozenie' }
+            : null;
+    }
+    // Granica „do godz.” jako „RRRR-MM-DD GG:MM:59” (cała wskazana minuta się liczy); dzień pusty = dziś.
+    function szOdbGranica(f){
+        var g = String((f && f.odbGodz) || '').trim();
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(g)) return '';
+        return (szDzien(f.odbDzien) || pbISO(new Date())) + ' ' + g + ':59';
+    }
+    // Wyniki wyszukiwania → komentarze każdego issue (GET, po 4 naraz) → zostają odbite najpóźniej o granicy.
+    // Issue bez ustalonej chwili (komentarze się nie wczytały) ZOSTAJĄ na liście i są wymienione w komunikacie.
+    function szOdbFiltruj(w, surowe, gr){
+        var po = {}, n = 0;
+        (surowe || []).forEach(function (it){ if (it && it.id != null) po[String(it.id)] = it; });
+        return pula(w, 4, function (r){
+            if (S.przerwij) return;
+            return komentarze(r.id).then(function (kom){ r.odbicie = odbicieNaSolving(kom, po[String(r.id)]); r.odbicieBlad = r.odbicie ? '' : 'brak komentarzy i daty założenia'; },
+                                         function (e){ r.odbicie = null; r.odbicieBlad = String((e && e.message) || e); })
+                .then(function (){ n++; S.postep = 'Sprawdzam, kiedy issue trafiły na solving user… ' + n + ' z ' + w.length; rysujStan(); });
+        }).then(function (){
+            var bez = [], pozniej = [];
+            var zost = w.filter(function (r){
+                if (!r.odbicie){ bez.push(r); return true; }
+                if (r.odbicie.kiedy > gr){ pozniej.push(r); return false; }
+                return true;
+            });
+            return { w: zost, bez: bez, pozniej: pozniej };
+        });
     }
     // Formularz → SZ.f. Lista, której nie narysowano (opcje się nie wczytały), zostaje taka, jak w stanie.
     function szZFormy(){
@@ -21478,6 +21726,9 @@
           + '<label>Założone od ' + szTxt('od', 130, '', 'date') + '</label>'
           + '<label>do ' + szTxt('do', 130, '', 'date') + '</label>'
           + '<label>Starsze niż ' + szTxt('starsze', 60, '', 'number') + ' dni</label>'
+          + '<label title="Chwila z komentarza systemowego „Solving person changed … to …” (bez niego: założenie issue). Issue odbite później wypadają z listy.">'
+          + 'Odbite na solving user do godz. ' + szTxt('odbGodz', 80, '', 'time') + '</label>'
+          + '<label title="Puste = dziś">dnia ' + szTxt('odbDzien', 130, '', 'date') + '</label>'
           + '<label class="tis-sz-chk"><input type="checkbox" data-sz-f="tylkoFaktury"' + (f.tylkoFaktury ? ' checked' : '') + '> tylko issue faktur (pole FV albo Spółka)</label>'
           + '</div>';
         h += '<div id="tis-sz-listy-slot">' + szListyHtml() + '</div></div>';
@@ -21633,11 +21884,16 @@
                 });
             });
         })(n);
+        var gr = szOdbGranica(f), odb = null;
         p.then(function (){
+            if (S.przerwij) return;
+            var w0 = zebrane.filter(function (it){ return szTagOk(f, it); })
+                .map(function (it){ var x = wiersz(it); x.polaZListy = true; return x; }).filter(function (r){ return szFiltrHub(f, r); });
+            if (!gr) return w0;
+            return szOdbFiltruj(w0, zebrane, gr).then(function (o){ odb = o; return o.w; });
+        }).then(function (w){
             // Przerwane wyszukiwanie nie podmienia listy — połowa wyniku wyglądałaby jak cały.
             if (S.przerwij){ say('Wyszukiwanie przerwane — lista bez zmian.', 'warn'); return; }
-            var w = zebrane.filter(function (it){ return szTagOk(f, it); })
-                .map(function (it){ var x = wiersz(it); x.polaZListy = true; return x; }).filter(function (r){ return szFiltrHub(f, r); });
             S.lista = w; S.otwarte = {};
             // „Ostatnio użyte” zapisujemy po UDANYM wyszukaniu — nie po każdym kliknięciu w pole.
             var zo = szUst(); zo.ostatnie = szNorm(f); szUstZapisz(zo);
@@ -21647,12 +21903,21 @@
             if (f.firmaBez.length) hub.push('wykluczone firmy');
             if (SZ.niePlacimy) hub.push('przewoźnicy, których nie płacimy');
             if (f.tylkoFaktury) hub.push('tylko issue faktur');
+            if (gr) hub.push('odbite na solving user do ' + gr.slice(0, 16));
             var ruch = tot1 !== tot || duble > 0 || (!uciete && zebrane.length < Math.min(tot, max));
+            var odbTxt = '';
+            if (odb){
+                if (odb.pozniej.length) odbTxt += '. Odbite po ' + gr.slice(0, 16) + ' (poza listą): ' + odb.pozniej.length + ' — '
+                    + odb.pozniej.slice(0, 12).map(function (r){ return r.id + ' (' + r.odbicie.kiedy.slice(5, 16) + ')'; }).join(', ') + (odb.pozniej.length > 12 ? ' …' : '');
+                if (odb.bez.length) odbTxt += '. UWAGA: godziny odbicia nie ustaliłem dla ' + odb.bez.length + ' issue (zostały na liście): '
+                    + odb.bez.map(function (r){ return r.id + (r.odbicieBlad ? ' — ' + r.odbicieBlad : ''); }).join('; ');
+            }
             say('Znalezione: ' + w.length + ' issue (z prologistics: ' + zebrane.length + (hub.length ? '; po stronie HUB-a: ' + hub.join(', ') : '') + ')'
+                + odbTxt
                 + (uciete ? '. UWAGA: wyników było więcej niż ' + max + ' — zawęź wyszukiwanie' : '')
                 + (ruch ? '. UWAGA: lista issue zmieniała się w trakcie wyszukiwania (na początku ' + tot1 + ', na końcu ' + tot
                           + (duble ? ', powtórzone ' + duble : '') + ') — wynik może być niepełny, kliknij „🔎 Szukaj” jeszcze raz' : '')
-                + '. Teraz „🔍 Sprawdź faktury”.', uciete || ruch ? 'warn' : 'ok');
+                + '. Teraz „🔍 Sprawdź faktury”.', uciete || ruch || (odb && odb.bez.length) ? 'warn' : 'ok');
         }).catch(function (e){ say(S.przerwij ? 'Wyszukiwanie przerwane — lista bez zmian.' : 'Wyszukiwanie nie wyszło: ' + (e.message || e), S.przerwij ? 'warn' : 'err'); })
           .then(function (){ S.praca = false; S.moznaPrzerwac = false; S.przerwij = false; S.postep = ''; rysuj(); });
     }
@@ -22982,9 +23247,33 @@
     }
 
     // ---------- tekst dla banku ----------
+    // Apostrof w danych prologistics bywa grawisem albo apostrofem drukarskim („Mr Paul`s Shipping & Logistic`s”, 11.12.2026) —
+    // poza zestawem EPC, więc dotąd wychodziła spacja („Mr Paul s … Logistic s”). Zwykły „'” jest w zestawie EPC.
     function pbEpc(s){
-        return bezOgonkow(String(s == null ? '' : s)).replace(/&/g, ' and ').replace(/[‐-―]/g, '-')
+        return bezOgonkow(String(s == null ? '' : s)).replace(/&/g, ' and ').replace(/[‐-―]/g, '-').replace(/[`´‘’‛′]/g, "'")
             .replace(PB_EPC_ZLE, ' ').replace(/\s+/g, ' ').trim();
+    }
+    // Nazwa odbiorcy ze zgubionymi literami (11.12.2026): opcja 3953 pola Company w prologistics to dosłownie
+    // „MERLIMI SPÓ?KA Z OGRANICZON? ODPOWIEDZIALNO?CI?” — Ł, Ą, Ś zamienione na „?” już w danych panelu (1 z 424 opcji; „Ó” ocalało).
+    // Polskie słowa formy prawnej da się odtworzyć pewnie; „?” w innym słowie = nie wiemy, jaka litera — dostawca idzie poza plik.
+    var PB_NAZWA_NAPRAWA = [
+        [/(?<!\p{L})sp[oó]\?ka(?!\p{L})/giu, 'Spolka'],
+        [/(?<!\p{L})ograniczon\?(?!\p{L})/giu, 'Ograniczona'],
+        [/(?<!\p{L})odpowiedzialno\?ci\?(?!\p{L})/giu, 'Odpowiedzialnoscia'],
+        [/(?<!\p{L})przedsi\?biorstwo(?!\p{L})/giu, 'Przedsiebiorstwo'],
+        [/(?<!\p{L})us\?ug(i|owe|owa|owy)(?!\p{L})/giu, 'Uslug$1'],
+        [/(?<!\p{L})mi\?dzynarodow(y|a|e)(?!\p{L})/giu, 'Miedzynarodow$1']
+    ];
+    var PB_NAZWA_ZGUBIONE = /\p{L}\?|\?\p{L}/u;
+    function pbNazwaOdbiorcy(nazwa){
+        var t = String(nazwa == null ? '' : nazwa), przed = t;
+        PB_NAZWA_NAPRAWA.forEach(function (p){
+            t = t.replace(p[0], function (m){
+                var r = p[1].replace(/\$1/, arguments[1] || '');
+                return m === m.toUpperCase() ? r.toUpperCase() : r;
+            });
+        });
+        return { tekst: pbEpc(t).slice(0, PB_NAZWA_MAX), naprawiona: t !== przed, zgubione: PB_NAZWA_ZGUBIONE.test(t) };
     }
     // Tytuł przelewu: numery po spacji, do 140 znaków. Czego nie da się zmieścić, HUB NIE gubi
     // po cichu — dopisuje „+N” i mówi w podglądzie, ile numerów nie weszło.
@@ -23000,12 +23289,27 @@
         if (poza) t = (t + ' +' + poza).slice(0, PB_TYT_MAX);
         return { tytul: t, poza: poza };
     }
+    // EndToEndId: pierwsze CAŁE numery, reszta zostaje w tytule (reguly_weryfikacja_i_plik_do_banku.md, pkt 5). Do 11.12.2026
+    // cięło sklejkę na 35. znaku: MB-Fracht „612600566-612600564-612600560-61260”. Numer dłuższy niż 35 znaków sam w sobie
+    // musi zostać ucięty — wtedy pbE2eCzesci().uciete i uwaga w podglądzie.
+    function pbE2eCzesci(numery){
+        return numery.map(function (n){ return pbEpc(String(n)).replace(/\s+/g, '-').replace(/\/{2,}/g, '/').replace(/^[/-]+|[/-]+$/g, ''); }).filter(Boolean);
+    }
+    function pbE2eSklej(cz, max){
+        var t = '';
+        for (var i = 0; i < cz.length; i++){ var k = t ? t + '-' + cz[i] : cz[i]; if (k.length > max) break; t = k; }
+        return t || (cz[0] || 'FV').slice(0, max).replace(/[/-]+$/, '');
+    }
     function pbE2e(numery, uzyte){
-        var b = pbEpc(numery.map(function (n){ return String(n); }).join('-')).replace(/\s+/g, '-').replace(/^[/-]+|[/-]+$/g, '').replace(/\/\//g, '/') || 'FV';
-        b = b.slice(0, PB_E2E_MAX).replace(/[/-]+$/, '');
-        var n = b, i = 2;
-        while (uzyte[n]){ var sufiks = '-' + i++; n = b.slice(0, PB_E2E_MAX - sufiks.length) + sufiks; }
+        var cz = pbE2eCzesci(numery), b = pbE2eSklej(cz, PB_E2E_MAX), n = b, i = 2;
+        while (uzyte[n]){ var sufiks = '-' + i++; n = pbE2eSklej(cz, PB_E2E_MAX - sufiks.length) + sufiks; }
         uzyte[n] = 1; return n;
+    }
+    // Czy EndToEndId to same całe numery (z ewentualnym „-N” za dubel) — kontrola gotowego pliku.
+    function pbE2eCaly(id, numery){
+        var cz = pbE2eCzesci(numery), baza = String(id || '').replace(/-\d{1,3}$/, '');
+        for (var k = cz.length; k >= 1; k--){ var s = cz.slice(0, k).join('-'); if (s === id || s === baza) return true; }
+        return !cz.length || (cz[0].length > PB_E2E_MAX && cz[0].indexOf(baza) === 0);
     }
 
     // ---------- rachunki ----------
@@ -23025,8 +23329,28 @@
         if (!hypo.length) return { blad: 'spółka „' + sp.nazwa + '” nie ma rachunku HYPO w ' + waluta
             + ' — to płaci dział payments, nie ten plik (w arkuszu: ' + (ibanyZTekstu(pole).map(function (x){ return ibanBank(x.n) || '?'; }).join(', ') || 'nic') + ')' };
         if (hypo.length > 1) return { blad: 'w arkuszu są ' + hypo.length + ' rachunki HYPO w ' + waluta + ' dla „' + sp.nazwa + '” — nie zgaduję, który' };
-        return { iban: hypo[0].n, nazwa: sp.nazwa };
+        var blz = hypo[0].n.slice(4, 12), bic = PB_BIC_BLZ[blz] || pbBicZArkusza(hypo[0].linia, hypo[0].n);
+        if (!bic) return { blad: 'nie znam BIC-u banku płatnika (HVB, BLZ ' + blz + ', rachunek ' + ibanFormat(hypo[0].n) + ') — w arkuszu „CH & DE” nie stoi przy nim BIC, '
+            + 'a bez DbtrAgt portal HVB nie rozpozna pliku; dopisz BIC przy rachunku w arkuszu' };
+        return { iban: hypo[0].n, nazwa: sp.nazwa, bic: bic, adres: PB_ADRES_PLATNIKA[String(r.spolkaOpcja || '')] || null };
     }
+    // DbtrAgt i adres zleceniodawcy (11.12.2026: portal HVB nie rozpoznał formatu pliku bez DbtrAgt — w pain.001.001.09 element
+    // obowiązkowy). BIC po BLZ rachunku, nie zgadywany: reguly_weryfikacja_i_plik_do_banku.md pkt 1 (DE53…8781 → HYVEDEMM591),
+    // plik ręczny z 30.10.2026 przyjęty przez HVB (ten sam rachunek, DbtrAgt HYVEDEMM591), DomesticRefundsDE (BLZ 69020190 → HYVEDEMM591).
+    // Pierwszeństwo ma ta tabela (BIC potwierdzony plikiem przyjętym przez bank); dla innych BLZ — BIC zapisany w arkuszu „CH & DE”
+    // przy tym rachunku (np. „HypoVereinsbank DE90 6002 0290 … HYVEDEMM473”). Przy 69020190 arkusz podaje centralę HYVEDEMMXXX.
+    var PB_BIC_BLZ = { '69020190': 'HYVEDEMM591' };
+    // BIC HVB z linii arkusza: tylko za TYM rachunkiem i przed następnym („… DE04…8815 HYVEDEMMXXX HR account for salaries DE89…”).
+    function pbBicZArkusza(linia, iban){
+        var t = String(linia || ''), wz = new RegExp(String(iban || '').split('').join('[\\s.-]?')), m = wz.exec(t.toUpperCase());
+        if (!m) return '';
+        var za = t.toUpperCase().slice(m.index + m[0].length), nast = za.search(/[A-Z]{2}\d{2}[\s]?\d{4}/);
+        if (nast >= 0) za = za.slice(0, nast);
+        var b = /(?:^|[^A-Z0-9])(HYVEDEMM(?:[A-Z0-9]{3})?)(?![A-Z0-9])/.exec(za);
+        return b ? b[1] : '';
+    }
+    // Adres strukturalny zleceniodawcy po opcji pola „Spółka” (wariant .09 w regułach HVB: Haldenstrasse 5, 6340 Baar, CH).
+    var PB_ADRES_PLATNIKA = { '516': { ulica: 'Haldenstrasse', nr: '5', kod: '6340', miasto: 'Baar', kraj: 'CH' } };
     // Rachunki odbiorcy z tekstu faktur tego issue (decyzja 07.10.2026: rachunek bierzemy
     // z faktury, nie z kartoteki). Rachunki własnych spółek i właścicieli odpadają.
     // ---------- rachunki wpisane na stałe ----------
@@ -23377,8 +23701,16 @@
             g.mimo = g.issue.filter(mimoWazne);
             var t = pbTytul(g.numery);
             g.tytul = t.tytul; g.poza = t.poza;
+            var nb = pbNazwaOdbiorcy(g.nazwa);
+            if (nb.zgubione){
+                g.powod = 'nazwa odbiorcy w prologistics ma zgubione litery („' + g.nazwa + '” — „?” zamiast polskiej litery) — HUB nie wie, jaka to litera, '
+                        + 'więc nie wpisze jej do przelewu; popraw nazwę w liście Company w Issue Logu albo zapłać z listy do płatności';
+                plan.poza.push(g); return;
+            }
             g.e2e = pbE2e(g.numery.slice(0, 4), uzyte);
-            g.nazwaBanku = pbEpc(g.nazwa).slice(0, PB_NAZWA_MAX);
+            g.e2eUciete = (pbE2eCzesci(g.numery.slice(0, 1))[0] || '').length > PB_E2E_MAX;
+            g.nazwaBanku = nb.tekst;
+            g.nazwaNaprawiona = nb.naprawiona;
             g.numery.forEach(function (n){ var nn = fvNorm(n); (numeryWPliku[nn] = numeryWPliku[nn] || []).push(g.klucz); });
             plan.grupy.push(g);
         });
@@ -23398,6 +23730,8 @@
             if (g.gr <= 0) b.push(g.nazwa + ': kwota ' + pbKwPok(g.gr));
             if (!ibanOk(g.iban)) b.push(g.nazwa + ': numer rachunku nie przechodzi sumy kontrolnej');
             if (!g.nazwaBanku) b.push(g.klucz + ': pusta nazwa odbiorcy');
+            if (g.nazwaNaprawiona) o.push(g.nazwa + ': nazwa w prologistics ma „?” zamiast polskich liter — w przelewie „' + g.nazwaBanku + '”; popraw ją w liście Company w Issue Logu');
+            if (g.e2eUciete) o.push(g.nazwa + ': pierwszy numer faktury ma ponad ' + PB_E2E_MAX + ' znaków — w EndToEndId stoi jego początek („' + g.e2e + '”), pełny numer jest w tytule');
             if (g.tytul.length > PB_TYT_MAX) b.push(g.nazwa + ': tytuł dłuższy niż ' + PB_TYT_MAX + ' znaków');
             if (g.poza) o.push(g.nazwa + ': w tytule nie mieści się ' + g.poza + ' z ' + g.numery.length + ' numerów — w tytule stoi „+' + g.poza + '”, pełna lista jest w specyfikacji');
             if (g.konta.length > 1) o.push(g.nazwa + ': faktury podają ' + g.konta.length + ' różne rachunki — wybrany ' + ibanFormat(g.iban));
@@ -23425,13 +23759,15 @@
         if ((plan.odlozone || []).length) o.push('korekty odłożone na następny przebieg: ' + plan.odlozone.length + ' — trafią do pliku „korekty odlozone.xlsx”');
         (plan.dubleNumerow || []).forEach(function (n){ b.push('numer faktury ' + n + ' stoi w pliku dwa razy'); });
         if (plan.data.przesuniete) o.push('dziś przelewu nie wykonasz (' + (plan.data.przesuniete === 1 ? 'jutro' : '') + 'weekend) — data wykonania to ' + plan.data.data + ' (' + plan.data.dzien + '); dni świątecznych HUB nie zna');
+        if (plan.platnik && !plan.platnik.adres) o.push('adresu płatnika „' + plan.platnik.nazwa + '” HUB nie zna — plik idzie bez adresu zleceniodawcy (Dbtr/PstlAdr)');
         return { blokady: b, uwagi: o };
     }
 
     // ---------- pain.001.001.09 ----------
     // Różnica wobec .03, która wywraca plik przy samej podmianie przestrzeni nazw:
-    // ReqdExctnDt niesie w .09 element <Dt>. BIC-u nie piszemy wcale (sam IBAN) — w przebiegu
-    // ręcznym dwóch odbiorców miało pusty CdtrAgt, a pozostałych dwunastu pełny.
+    // ReqdExctnDt niesie w .09 element <Dt>. BIC-u ODBIORCY nie piszemy (sam IBAN) — w przebiegu
+    // ręcznym dwóch odbiorców miało pusty CdtrAgt, a pozostałych dwunastu pełny. BIC banku PŁATNIKA (DbtrAgt) jest
+    // obowiązkowy — od 11.12.2026 (portal HVB nie rozpoznał pliku bez niego).
     function pbX(s){ return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
     function pbXml(plan){
         var d = new Date();
@@ -23457,8 +23793,12 @@
         x.push('   <CtrlSum>' + pbKw(plan.gr) + '</CtrlSum>');
         x.push('   <PmtTpInf><SvcLvl><Cd>SEPA</Cd></SvcLvl></PmtTpInf>');
         x.push('   <ReqdExctnDt><Dt>' + plan.data.data + '</Dt></ReqdExctnDt>');
-        x.push('   <Dbtr><Nm>' + pbX(pbEpc(plan.platnik.nazwa)) + '</Nm></Dbtr>');
+        // Dbtr z adresem strukturalnym i DbtrAgt (11.12.2026 — bez DbtrAgt portal HVB pisał „The format could not be automatically detected”).
+        var adrDbtr = plan.platnik.adres ? pfAdresXml(plan.platnik.adres, '    ') : '';
+        if (adrDbtr) x.push('   <Dbtr>', '    <Nm>' + pbX(pbEpc(plan.platnik.nazwa)) + '</Nm>', adrDbtr, '   </Dbtr>');
+        else x.push('   <Dbtr><Nm>' + pbX(pbEpc(plan.platnik.nazwa)) + '</Nm></Dbtr>');
         x.push('   <DbtrAcct><Id><IBAN>' + plan.platnik.iban + '</IBAN></Id></DbtrAcct>');
+        x.push('   <DbtrAgt><FinInstnId><BICFI>' + plan.platnik.bic + '</BICFI></FinInstnId></DbtrAgt>');
         x.push('   <ChrgBr>SLEV</ChrgBr>');
         plan.grupy.forEach(function (g){
             x.push('   <CdtTrfTxInf>');
@@ -23494,6 +23834,38 @@
         var ctrl = dok.getElementsByTagNameNS(PB_NS, 'CtrlSum');
         for (var j = 0; j < ctrl.length; j++) if (pbGr(ctrl[j].textContent) !== plan.gr) return 'CtrlSum w pliku nie zgadza się z sumą przelewów';
         if (!dok.getElementsByTagNameNS(PB_NS, 'Dt').length) return 'brak <Dt> w ReqdExctnDt — to nie jest układ pain.001.001.09';
+        // 11.12.2026 (plik odrzucony przez portal HVB): DbtrAgt obowiązkowy i na swoim miejscu (po DbtrAcct, przed ChrgBr),
+        // adres zleceniodawcy, znaki EPC w polach tekstowych, „?” w nazwie (zgubiona litera), EndToEndId z całych numerów.
+        var pmt = dok.getElementsByTagNameNS(PB_NS, 'PmtInf')[0];
+        var dzieci = pmt ? [].slice.call(pmt.children).map(function (c){ return c.localName; }) : [];
+        var iAgt = dzieci.indexOf('DbtrAgt');
+        if (iAgt < 0) return 'brak DbtrAgt (BIC banku płatnika) — w pain.001.001.09 obowiązkowy; bez niego portal HVB nie rozpoznaje formatu';
+        if (!(dzieci.indexOf('DbtrAcct') >= 0 && dzieci.indexOf('DbtrAcct') < iAgt && (dzieci.indexOf('ChrgBr') < 0 || iAgt < dzieci.indexOf('ChrgBr'))))
+            return 'DbtrAgt stoi w złym miejscu PmtInf (ma być po DbtrAcct, przed ChrgBr)';
+        var bicP = tekst(pmt.children[iAgt], 'BICFI');
+        if (!/^[A-Z]{6}[A-Z2-9][A-NP-Z0-9]([A-Z0-9]{3})?$/.test(String(bicP || ''))) return 'DbtrAgt bez poprawnego BIC (BICFI: „' + (bicP || '') + '”)';
+        if (plan.platnik && plan.platnik.bic && bicP !== plan.platnik.bic) return 'BIC płatnika w pliku (' + bicP + ') inny niż w podglądzie (' + plan.platnik.bic + ')';
+        var dbtr = dok.getElementsByTagNameNS(PB_NS, 'Dbtr')[0];
+        if (plan.platnik && plan.platnik.adres && !(dbtr && tekst(dbtr, 'Ctry') && tekst(dbtr, 'TwnNm'))) return 'brak adresu zleceniodawcy (Dbtr/PstlAdr z miastem i krajem)';
+        var EPC_OK = /^[A-Za-z0-9/?:().,'+ -]*$/;
+        var POLA = ['MsgId', 'PmtInfId', 'Nm', 'StrtNm', 'BldgNb', 'PstCd', 'TwnNm', 'EndToEndId', 'Ustrd'];
+        for (var p = 0; p < POLA.length; p++){
+            var el = dok.getElementsByTagNameNS(PB_NS, POLA[p]);
+            for (var q = 0; q < el.length; q++){
+                var t = el[q].textContent;
+                if (!EPC_OK.test(t)) return POLA[p] + ' „' + t + '” ma znaki spoza zestawu SEPA (EPC)';
+                if (POLA[p] === 'Nm' && /\?/.test(t)) return 'nazwa „' + t + '” ma „?” — to zwykle litera zgubiona w danych prologistics';
+                if (POLA[p] === 'Nm' && t.length > PB_NAZWA_MAX) return 'nazwa „' + t + '” dłuższa niż ' + PB_NAZWA_MAX + ' znaków';
+                if (POLA[p] === 'Ustrd' && t.length > PB_TYT_MAX) return 'tytuł „' + t + '” dłuższy niż ' + PB_TYT_MAX + ' znaków';
+            }
+        }
+        for (var k = 0; k < tx.length; k++){
+            var id2 = tekst(tx[k], 'EndToEndId') || '';
+            if (!id2 || id2.length > PB_E2E_MAX) return 'EndToEndId „' + id2 + '” pusty albo dłuższy niż ' + PB_E2E_MAX + ' znaków';
+            if (/^\/|\/$|\/\//.test(id2)) return 'EndToEndId „' + id2 + '” zaczyna się albo kończy „/” albo ma „//”';
+            var g2 = plan.grupy[k];
+            if (g2 && g2.numery && !pbE2eCaly(id2, g2.numery.slice(0, 4))) return 'EndToEndId „' + id2 + '” (' + (g2.nazwa || '') + ') ucina numer faktury w środku — mają w nim stać całe numery';
+        }
         return '';
     }
 
@@ -24455,6 +24827,7 @@
         if (!pfAdresOk(o)) return '';
         var e = function (t){ return pbX(pbEpc(t)); }, x = [wciecie + '<PstlAdr>'];
         if (String(o.ulica || '').trim()) x.push(wciecie + ' <StrtNm>' + e(o.ulica).slice(0, 70) + '</StrtNm>');
+        if (String(o.nr || '').trim()) x.push(wciecie + ' <BldgNb>' + e(o.nr).slice(0, 16) + '</BldgNb>');   // płatnik HVB (11.12.2026)
         if (String(o.kod || '').trim()) x.push(wciecie + ' <PstCd>' + e(o.kod).slice(0, 16) + '</PstCd>');
         x.push(wciecie + ' <TwnNm>' + e(o.miasto).slice(0, 35) + '</TwnNm>');
         x.push(wciecie + ' <Ctry>' + String(o.kraj).trim().toUpperCase() + '</Ctry>');
@@ -25013,7 +25386,7 @@
         h += '<div style="font-weight:bold;margin-bottom:6px">🏦 Plik do banku — pain.001.001.09 (HVB)</div>';
         if (plan.blad){ h += '<div class="tis-zle">' + esc(plan.blad) + '</div></div>'; return h; }
         h += '<div class="tis-mut">Płatnik: <b>' + esc(plan.platnik.nazwa) + '</b> · ' + esc(ibanFormat(plan.platnik.iban))
-           + ' · data wykonania <b>' + esc(plan.data.data) + '</b> (' + esc(plan.data.dzien) + ')</div>';
+           + (plan.platnik.bic ? ' · BIC ' + esc(plan.platnik.bic) : '') + ' · data wykonania <b>' + esc(plan.data.data) + '</b> (' + esc(plan.data.dzien) + ')</div>';
         if (plan.grupy.length){
             h += '<table class="tis-t" style="margin-top:6px"><thead><tr><th>Odbiorca</th><th>Rachunek</th><th style="text-align:right">Kwota</th><th>Tytuł</th><th>Issue</th></tr></thead><tbody>';
             plan.grupy.forEach(function (g){
@@ -25095,8 +25468,15 @@
           + htmlNaukaStan()
           + '</div>';
     }
+    // Kiedy issue trafiło na obecny solving user — po wyszukaniu z filtrem „odbite … do godz.” (11.12.2026).
+    function htmlOdbicie(r){
+        var o = r && r.odbicie;
+        if (!o) return '';
+        return '<div class="tis-mut" title="' + esc(o.skad === 'zmiana' ? 'Solving person changed from ' + o.z + ' to ' + o.na + ' by ' + o.kto : 'bez zmiany osoby rozwiązującej — data założenia issue') + '">'
+             + (o.skad === 'zmiana' ? '↦ na ' + esc(o.na) + ' od ' + esc(o.kiedy.slice(0, 16)) + ' (' + esc(o.kto) + ')' : '↦ na ' + esc(o.na || 'solving user') + ' od założenia ' + esc(o.kiedy.slice(0, 16))) + '</div>';
+    }
     function htmlWynik(r){
-        if (!r.wynik) return '<span class="tis-mut">' + (r.sprPrzebieg === 0 && S.praca ? '⏳' : '— niesprawdzone') + '</span>';
+        if (!r.wynik) return '<span class="tis-mut">' + (r.sprPrzebieg === 0 && S.praca ? '⏳' : '— niesprawdzone') + '</span>' + htmlOdbicie(r);
         var z = { ok: ['w-ok', '✔ zgadza się'], zle: ['w-zle', '✖ nie zgadza się'], spr: ['w-spr', '? sprawdź sam'], blad: ['w-blad', '? techniczne'], odbite: ['w-odbite', '↪ już odbite'], zaplacone: ['w-odbite', '✓ nic do zrobienia'] }[r.wynik];
         // Rodzaj issue i etap płatności — rozpoznane samo (18.11.2026), widać od razu, bez rozwijania powodów.
         var rz = r.rodzaj && TIS_RODZAJ[r.rodzaj], et = r.etap === 'doZaplaty' && r.rodzaj !== 'ibt' ? '💳 do zapłaty' : r.etap === 'doZaplaty' ? '🏦 do wykonania' : r.etap === 'nowyCykl' ? '🆕 nowa faktura' : '';
@@ -25106,6 +25486,7 @@
               + (r.test ? ' <span class="tis-test" title="Sprawdzone w trybie „🧪 test odczytu”: status zapłaty pominięty — to nie jest zgoda na płatność">🧪 test</span>' : '')
               + (mimoWazne(r) ? ' <span class="tis-spr" title="Wejdzie do pliku do banku z adnotacją o uwagach">➕ w płatności mimo uwag (' + esc(r.mimo.kto || '?') + ', ' + esc(r.mimo.kiedy) + ')</span>' : '');
         if (r.odbite && r.wynik === 'odbite') h += '<div class="tis-mut">' + esc(r.odbite.kiedy + ', ' + r.odbite.kto + ': ' + r.odbite.tekst) + '</div>';
+        h += htmlOdbicie(r);
         var p = r.powody || [];
         if (p.length) h += '<ul class="tis-p">' + p.map(function (x){ return '<li class="p-' + x.w + '">' + esc(x.t) + '</li>'; }).join('') + '</ul>';
         return h;
@@ -126236,12 +126617,14 @@
         for (var i = 0; i < ZW_DZIALY_OK.length; i++) if (ZW_DZIALY_OK[i].test(d)) return true;
         return ZW_OSOBY_OK.indexOf(String(os.name || '').trim().toLowerCase()) >= 0;
     }
-    // Bez limitu jest WYLACZNIE wlasciciel. Data Processing podlega tej samej tabeli
+    // Bez limitu sa wlasciciel i (od 11.12.2026) Hanna Kot — pelni role Head of CS, choc na
+    // liscie pracownikow stoi „Senior Manager" (poziom 5). Ta sama decyzja co w Refund Checkerze
+    // (REFUND_BEZ_LIMITU) i w tkeur (TK_BEZ_LIMITU). Data Processing podlega tej samej tabeli
     // co CS — liczy sie po stanowisku (Specialist 150, Senior Specialist 250 itd.),
     // bo nazwy stanowisk sa tam takie same.
-    var ZW_WLASCICIEL = 'stephan widmer';
+    var ZW_BEZ_LIMITU = ['stephan widmer', 'hanna kot'];
     function bezLimitu(os){
-        return !!os && String(os.name || '').trim().toLowerCase() === ZW_WLASCICIEL;
+        return !!os && ZW_BEZ_LIMITU.indexOf(String(os.name || '').trim().toLowerCase()) >= 0;
     }
 
     function poziomZeStanowiska(st){
@@ -136639,7 +137022,7 @@
     // go na dole menu „Narzędzia" — po nim widac, ktora zmiana z gita jest zainstalowana.
     // Zmiany opisane w pamieci, ktorych nie bylo w pliku, przepadly wlasnie dlatego, ze nie
     // dalo sie tego sprawdzic (PULAPKI.md: „Zmiana opisana w pamieci moze nie istniec w pliku").
-    const HUB_BUDOWA = '8f26d49 · 11.12.2026 08:51';
+    const HUB_BUDOWA = '5cc3f81 · 11.12.2026 14:33';
 
     // ============================================================
     //  Zwrot w EUR + autoryzacja (ticket / auftrag)
@@ -136691,7 +137074,8 @@
         ].sort((a, b) => b.st.length - a.st.length);
         const TK_DZIALY_OK  = [/customer\s*service/, /(^|[^a-z])cs([^a-z]|$)/, /data\s*processing/];
         const TK_OSOBY_OK   = ['stephan widmer', 'hanna kot'];
-        const TK_BEZ_LIMITU = 'stephan widmer';
+        // Hanna Kot bez limitu od 11.12.2026 (rola Head of CS; jak REFUND_BEZ_LIMITU i ZW_BEZ_LIMITU)
+        const TK_BEZ_LIMITU = ['stephan widmer', 'hanna kot'];
 
         const TK_KODY = ['EUR', 'SEK', 'NOK', 'DKK', 'CHF', 'PLN', 'HUF', 'CZK', 'GBP', 'USD', 'RON', 'BGN'];
         // goly symbol waluty rozstrzyga rynek ticketu (kraj z „seller: Beliani XX")
@@ -136999,7 +137383,7 @@
                 uwaga = 'spoza CS — limitu nie oceniam';
             } else {
                 let cap = null;
-                if (tkNorm(zg.kto) === TK_BEZ_LIMITU) cap = Infinity;
+                if (TK_BEZ_LIMITU.indexOf(tkNorm(zg.kto)) >= 0) cap = Infinity;
                 else { const lvl = tkPoziom(os.position); if (lvl != null) cap = TK_LVL[lvl].cash; }
                 opis = (os.stanowisko || os.position || '?') + (cap == null ? '' : ', ' + (cap === Infinity ? 'bez limitu' : 'do ' + tkFmt(cap, 0) + ' €'));
                 if (cap == null) uwaga = 'nie znam progu tego stanowiska';
@@ -137048,7 +137432,7 @@
                 txt = eurTxt + ' · ' + (os.position || '?') + ' — poza CS, nie oceniam';
             } else {
                 let cap, lvl = null;
-                if (tkNorm(nazwa) === TK_BEZ_LIMITU) { cap = Infinity; }
+                if (TK_BEZ_LIMITU.indexOf(tkNorm(nazwa)) >= 0) { cap = Infinity; }
                 else { lvl = tkPoziom(os.position); if (lvl != null) cap = (h.typ === 'vch') ? TK_LVL[lvl].vch : TK_LVL[lvl].cash; }
                 if (cap == null) {
                     txt = eurTxt + ' · stanowisko „' + (os.position || '?') + '" — nie znam progu';
@@ -139051,7 +139435,7 @@
                 var d0 = odb0.d || d, a0 = analiza(z, d0);
                 S.anal[id] = a0; S.d[id] = d0;
                 // poKs zostaje, gdy końcówki na 8100 nie wyszły (błąd) — zlecenie zostaje w imporcie, dogrywka mostu spróbuje jeszcze raz
-                if (!a0.doKs.length && !a0.check.length && !a0.nf.length && !a0.niezgodne.length && !z.poKs){ z.stan = 'zaksiegowane'; zapiszZ(z); }
+                if (!a0.doKs.length && !a0.check.length && !a0.nf.length && !a0.niezgodne.length && !z.poKs && !codKoncOtwarte(z)){ z.stan = 'zaksiegowane'; zapiszZ(z); }
                 var opis0 = codPoKsOpis(odb0, P.waluta);
                 if (z.mailiani) mostWynik(z.mailiani, z.impId, 'po księgowaniu paczki ' + z.impId + ':' + (opis0 || ' nic do zrobienia'), true, true);
                 hubDz('COD', 'koniec', 'paczka ' + z.impId + ': po księgowaniu' + (opis0 || ' — nic'));
@@ -139138,7 +139522,7 @@
             z = zlecenie(id) || z;
             if (a3.doKs.length) z.doKsZost = a3.doKs.length; else delete z.doKsZost;
             zapiszZ(z);
-            if (!a3.doKs.length && !a3.check.length && !a3.nf.length && !a3.niezgodne.length && !z.poKs){ z.stan = 'zaksiegowane'; zapiszZ(z); }
+            if (!a3.doKs.length && !a3.check.length && !a3.nf.length && !a3.niezgodne.length && !z.poKs && !codKoncOtwarte(z)){ z.stan = 'zaksiegowane'; zapiszZ(z); }
             var odbOpis = codPoKsOpis(odb, P.waluta);
             if (z.mailiani && weszlo){
                 var zost = [];
@@ -139677,6 +140061,13 @@
     }
     // Wiersz z inną kwotą w śladzie (z.inna), przy którym nic się nie skończyło: ani odbicia na CS, ani końcówki/zera, ani błędu
     // odbicia — wiersz nie wszedł do księgowania (2418559, 09.12.2026, sprzed poprawki: ślad był, płatności nie). Dogrywka go dokańcza.
+    // Końcówka na 8100 bez potwierdzenia, jeszcze bez drugiej próby (codKoncPonow wyśle ją raz jeszcze po 2 min, gdy reszta się nie
+    // zmieni). Zlecenie zostaje wtedy w imporcie, żeby dogrywka mostu ją dokończyła, a mail do osoby od rynku czeka na wynik tej próby
+    // (11.12.2026, GLS HU 2424629: mail do Tomasza o 16406706 −2,00 HUF o 08:22, a końcówka weszła przy drugiej próbie o 08:23).
+    function codKoncOtwarte(z){
+        var k = (z && z.konc) || {};
+        return Object.keys(k).some(function (rid){ var e = k[rid]; return !!e && e.stan !== 'ok' && (e.ponow || 0) < 1; });
+    }
     function codInnaOtwarte(z){
         var inn = (z && z.inna) || {};
         return Object.keys(inn).some(function (rid){ var e = inn[rid]; return !!e && !e.odbite && !e.zero && !e.koncowka && !e.bladOdb; });
@@ -139707,7 +140098,7 @@
         var mz2 = zlecenia();
         var dok = Object.keys(mz2).filter(function (k){
             var z = mz2[k], t = Date.parse(z.czas || '');
-            return z.mailiani && z.impId && z.stan === 'import' && (!z.booked || z.poKs === 'do' || z.doKsZost > 0 || codInnaOtwarte(z)) && (z.ksProby || 0) < 3
+            return z.mailiani && z.impId && z.stan === 'import' && (!z.booked || z.poKs === 'do' || z.doKsZost > 0 || codInnaOtwarte(z) || codKoncOtwarte(z)) && (z.ksProby || 0) < 3
                 && isFinite(t) && t >= gr24 && !S.zajete[k];
         });
         for (var d0 = 0; d0 < dok.length; d0++){
@@ -139852,8 +140243,11 @@
                 tekst: 'zaksięgowane ' + tys(e.kwota) + ' ' + (P.waluta || '') + (e.openPo != null ? (', na auftragu zostało ' + tys(e.openPo)) : '')
                        + ', ale odbicie open amount na CS Finance rynku NIE wyszło (' + e.bladOdb + ') — odbij ręcznie' });
         });
+        // Końcówka bez potwierdzenia przed drugą próbą (codKoncOtwarte) — bez maila, póki dogrywka ma próby (11.12.2026, 2424629)
+        var ponowiK = zk.stan === 'import' && (zk.ksProby || 0) < 3;
         Object.keys(konc).forEach(function (rid){
             var e = konc[rid];
+            if (e.stan !== 'ok' && ponowiK && (e.ponow || 0) < 1) return;
             if (e.stan !== 'ok') out.push({ rodzaj: '8100', auf: e.auf, aufPaczka: e.auf, kwota: e.open, opis: '',
                 tekst: 'końcówka ' + tys(e.open) + ' ' + (P.waluta || '') + ' (do 2 EUR) wysłana na 8100 („Book on sub-account”) bez potwierdzenia ('
                        + (e.blad || 'zapis bez odpowiedzi') + ') — sprawdź auftrag; jeśli reszta dalej jest, zaksięguj ręcznie na 8100' });
@@ -140837,9 +141231,13 @@
             var s1 = l1.map(function (t){ return t.t; }).join(' '), s2 = l2.map(function (t){ return t.t; }).join(' ');
             var dubel = s1 === s2, osoba = nowa && l2.length >= 2 && l2.length <= 3 && l2.every(function (t){ return RJ_OSOBA.test(t.t); })
                         && l1.some(function (t){ return RJ_FORMA.test(t.t.replace(/[,;]$/, '')); });
-            if (dubel || osoba) out.push({ s: l2[0].s, it: l2[0].it, a: l2[0].a, b: l2[0].b, stary: s2, nowy: '', typ: 'nabywca', wl: false,
+            // drugi wiersz = ucięty początek pierwszego („Glosstel Agnieszka Gałczyńska -” pod „… - Książek”, 11.12.2026)
+            var poczatek = !dubel && l2.length >= 2 && s1.indexOf(s2 + ' ') === 0;
+            if (dubel || osoba || poczatek) out.push({ s: l2[0].s, it: l2[0].it, a: l2[0].a, b: l2[0].b, stary: s2, nowy: '', typ: 'nabywca', wl: false,
                 toki: l2.map(function (t){ return { it: t.it, a: t.a, b: t.b, stary: t.t }; }),
-                opis: (dubel ? 'nabywca: usuń drugi raz wydrukowaną nazwę „' + s2 + '”' : 'nabywca: usuń osobę kontaktową „' + s2 + '” (faktura na firmę „' + s1 + '”)') + ' — do wyboru' });
+                opis: (dubel ? 'nabywca: usuń drugi raz wydrukowaną nazwę „' + s2 + '”'
+                     : poczatek ? 'nabywca: usuń drugi wiersz „' + s2 + '” — powtórzony początek nazwy z wiersza wyżej'
+                     : 'nabywca: usuń osobę kontaktową „' + s2 + '” (faktura na firmę „' + s1 + '”)') + ' — do wyboru' });
             break;
         }
         return out;
@@ -140912,13 +141310,22 @@
     // tekstu w wierszu pliku to osobna łatka: stary tekst wycięty, nowy wpisany w tym samym miejscu. Szukamy w wierszu
     // złożonym z wyrazów, więc tekst może zaczynać się i kończyć w środku wyrazu — reszta wyrazu zostaje bez zmian.
     // zajete = łatki już nałożone na ten plik: tego samego wyrazu nie poprawiamy dwa razy.
-    function rjLatkiReczne(T, sz, nw, zajete){
-        var out = { latki: [], pominiete: 0 };
+    // Każde miejsce ma numer m (kolejność trafień w pliku) i własny checkbox; wyl = numery miejsc wyłączonych ręcznie
+    // (null = domyślnie). Usuwanie (nw puste): gdy tekst stoi gdzieś jako CAŁY wiersz bloku, domyślnie znika tylko tam —
+    // w dłuższym wierszu jest częścią czegoś innego (11.12.2026: „Glosstel Agnieszka Gałczyńska -” zniknęło też z wiersza
+    // „Glosstel Agnieszka Gałczyńska - Książek” i zostało samo „Książek”).
+    function rjLatkiReczne(T, sz, nw, zajete, wyl){
+        var out = { latki: [], pominiete: 0, czesciowe: 0 };
         sz = String(sz || '').replace(/\s+/g, ' ').trim(); nw = String(nw == null ? '' : nw).replace(/\s+/g, ' ').trim();
         if (!sz) return out;
         var czesciZajete = [];
         (zajete || []).forEach(function (l){ if (!l.ostrz) (l.toki || [{ it: l.it, a: l.a, b: l.b }]).forEach(function (p){ czesciZajete.push(p); }); });
         var kolizja = function (t){ return czesciZajete.some(function (p){ return p.it === t.it && p.a < t.b && t.a < p.b; }); };
+        // położenie wyrazu w punktach, proporcjonalnie w napisie pdf.js — tylko do rozpoznania, które wyrazy stoją obok siebie
+        var xOd = function (t){ return t.it.x + t.it.w * t.a / Math.max(1, t.it.s.length); };
+        var xDo = function (t){ return t.it.x + t.it.w * t.b / Math.max(1, t.it.s.length); };
+        var blisko = function (a, b){ return xOd(b) - xDo(a) < (a.it.h || 8) * 1.5; };
+        var m = -1, slowa = function (X){ return X.map(function (t){ return t.t; }); };
         rjLinie(T).forEach(function (l){
             var str = '', poz = [];
             l.t.forEach(function (t, n){ if (n) str += ' '; poz.push(str.length); str += t.t; });
@@ -140928,17 +141335,27 @@
                 od = j;
                 l.t.forEach(function (t, n){ if (poz[n] + t.t.length > i && poz[n] < j){ if (p0 < 0) p0 = n; p1 = n; } });
                 if (p0 < 0) continue;
+                m++;
                 var toki = l.t.slice(p0, p1 + 1);
                 if (toki.some(kolizja)){ out.pominiete++; continue; }
-                var stary = toki.map(function (t){ return t.t; }).join(' ');
-                var nowy = l.t[p0].t.slice(0, i - poz[p0]) + nw + l.t[p1].t.slice(j - poz[p1]), nast = l.t[p1 + 1];
+                var stary = slowa(toki).join(' ');
+                var przed = l.t[p0].t.slice(0, i - poz[p0]), po = l.t[p1].t.slice(j - poz[p1]), nowy = przed + nw + po, nast = l.t[p1 + 1];
                 if (nowy === stary) continue;
+                // pole = wyrazy stojące obok siebie (wiersz jednego bloku, np. Nabywca), a nie cała szerokość strony
+                var q0 = p0, q1 = p1;
+                while (q0 > 0 && blisko(l.t[q0 - 1], l.t[q0])) q0--;
+                while (q1 + 1 < l.t.length && blisko(l.t[q1], l.t[q1 + 1])) q1++;
+                var pole = slowa(l.t.slice(q0, q1 + 1)).join(' ');
+                var poleNowe = slowa(l.t.slice(q0, p0)).concat([nowy]).concat(slowa(l.t.slice(p1 + 1, q1 + 1))).filter(Boolean).join(' ');
                 out.latki.push({ s: toki[0].s, it: toki[0].it, a: toki[0].a, b: toki[0].b, stary: stary, nowy: nowy, typ: 'reczna', wl: true,
-                    sz: sz, nw: nw, toki: toki.map(function (t){ return { it: t.it, a: t.a, b: t.b, stary: t.t }; }),
+                    sz: sz, nw: nw, m: m, pole: pole, poleNowe: poleNowe, cale: q0 === p0 && q1 === p1 && !przed && !po,
+                    toki: toki.map(function (t){ return { it: t.it, a: t.a, b: t.b, stary: t.t }; }),
                     nast: nast ? { it: nast.it, a: nast.a } : null,   // pierwszy wyraz za poprawką — dłuższy tekst nie może na niego wejść
-                    opis: 'Twoja poprawka: „' + stary + '” → „' + nowy + '”' + (toki[0].s ? ' (strona ' + (toki[0].s + 1) + ')' : '') });
+                    opis: (nw ? 'Twoja poprawka: „' + sz + '” → „' + nw + '”' : 'Twoja poprawka: usuń „' + sz + '”') + (toki[0].s ? ' (strona ' + (toki[0].s + 1) + ')' : '') });
             }
         });
+        if (wyl) out.latki.forEach(function (x){ x.wl = wyl.indexOf(x.m) < 0; });
+        else if (!nw && out.latki.some(function (x){ return x.cale; })) out.latki.forEach(function (x){ if (!x.cale){ x.wl = false; out.czesciowe++; } });
         return out;
     }
     // Litery spoza WinAnsi (polskie, czeskie, słowackie, węgierskie, rumuńskie) mają standardowe fonty PDF, ale pdf-lib
@@ -141292,7 +141709,7 @@
                 }
                 if (p.rola !== 'oryginał') p.latki = p.latki.concat(rjLatkiNabywcy(p.T, p.rola !== 'storno'));
                 // ręczne poprawki wpisane wcześniej do tej wersji wracają po ponownym „Przygotuj”
-                (KS.Rrecz.k[p.k] || []).forEach(function (d){ p.latki = p.latki.concat(rjLatkiReczne(p.T, d.sz, d.nw, p.latki.filter(function (l){ return l.wl; })).latki); });
+                (KS.Rrecz.k[p.k] || []).forEach(function (d){ p.latki = p.latki.concat(rjLatkiReczne(p.T, d.sz, d.nw, p.latki.filter(function (l){ return l.wl; }), d.wyl).latki); });
             });
             for (var j = 0; j < pliki.length; j++){ stan('nakładam poprawki: ' + pliki[j].nazwa); await rjOdswiez(pliki[j]); }
             KS.R = { pliki: pliki, komentarz: null, zapis: null };
@@ -141306,17 +141723,23 @@
         a.download = p.nazwa; document.body.appendChild(a); a.click(); a.remove();
         setTimeout(function (){ URL.revokeObjectURL(a.href); }, 4000);
     }
-    // Łatki do listy na ekranie: ręczne z tym samym tekstem (wszystkie miejsca w pliku) jako jedna pozycja { l, li, g }.
+    // Łatki do listy na ekranie: ręczne z tym samym tekstem (wszystkie miejsca w pliku) jako jedna pozycja { l, li, g, wl };
+    // wl = włączone choć jedno miejsce.
     function rjPozycje(latki){
         var out = [];
         latki.forEach(function (l, li){
             if (l.typ === 'reczna'){
                 var o = out.filter(function (x){ return x.l.typ === 'reczna' && x.l.sz === l.sz && x.l.nw === l.nw; })[0];
-                if (o){ o.g.push(l); return; }
+                if (o){ o.g.push(l); o.wl = o.wl || !!l.wl; return; }
             }
-            out.push({ l: l, li: li, g: [l] });
+            out.push({ l: l, li: li, g: [l], wl: !!l.wl });
         });
         return out;
+    }
+    // Definicja ręcznej poprawki (KS.Rrecz) dla łatki l pliku p — po przełączeniu miejsc zapamiętujemy, które są wyłączone.
+    function rjZapiszMiejsca(p, l){
+        var d = ((KS.Rrecz && KS.Rrecz.k[p.k]) || []).filter(function (x){ return x.sz === l.sz && x.nw === l.nw; })[0];
+        if (d) d.wyl = p.latki.filter(function (x){ return x.typ === 'reczna' && x.sz === l.sz && x.nw === l.nw && !x.wl; }).map(function (x){ return x.m; });
     }
     // Czy łatka l rusza wyraz, który już poprawia inna WŁĄCZONA łatka tego pliku.
     function rjKoliduje(l, latki){
@@ -141341,12 +141764,15 @@
                                           : 'nie znalazłem „' + String(sz).trim() + '” w pliku (wielkość liter ma znaczenie; sprawdź spacje)';
             rysuj(); return;
         }
-        var defs = KS.Rrecz.k[p.k] = KS.Rrecz.k[p.k] || [], def = { sz: w.latki[0].sz, nw: w.latki[0].nw };
+        var defs = KS.Rrecz.k[p.k] = KS.Rrecz.k[p.k] || [], def = { sz: w.latki[0].sz, nw: w.latki[0].nw, wyl: null };
         defs.push(def);
         p.latki = p.latki.concat(w.latki);
         KS.rr['sz' + pi] = ''; KS.rr['nw' + pi] = '';
-        KS.rr['m' + pi] = [w.latki.length > 1 ? 'poprawione miejsca: ' + w.latki.length : '', w.pominiete ? 'pominięte (mają już poprawkę): ' + w.pominiete : ''].filter(Boolean).join(' · ');
-        log('ręczna poprawka w ' + p.nazwa + ': „' + def.sz + '” → „' + def.nw + '” (miejsc ' + w.latki.length + ')');
+        var wlaczone = w.latki.filter(function (x){ return x.wl; }).length;
+        KS.rr['m' + pi] = [w.latki.length > 1 ? 'miejsc: ' + w.latki.length + (wlaczone < w.latki.length ? ', włączone ' + wlaczone : '') + ' — każde możesz odznaczyć niżej' : '',
+                           w.czesciowe ? 'usuwam tylko tam, gdzie to cały wiersz; w dłuższych wierszach (' + w.czesciowe + ') odznaczone' : '',
+                           w.pominiete ? 'pominięte (mają już poprawkę): ' + w.pominiete : ''].filter(Boolean).join(' · ');
+        log('ręczna poprawka w ' + p.nazwa + ': „' + def.sz + '” → „' + def.nw + '” (miejsc ' + w.latki.length + ', włączone ' + wlaczone + ')');
         stan('nakładam poprawki: ' + p.nazwa);
         rjOdswiez(p).then(function (){ KS.robie = ''; rysuj(); }, function (e){
             // nieudana poprawka nie może zablokować pliku — cofamy ją i nakładamy resztę jak przedtem
@@ -141372,7 +141798,7 @@
         var auf = A.nr, pl = R.pliki, kom = rjTekstKomentarza(R), nazwy = pl.map(function (p){ return p.nazwa; }).join(', '), klucz = auf + '|' + nazwy, rej = jGet(KOR_DODANE);
         if (rej[klucz] && !confirm('Te pliki (' + nazwy + ') były już dodawane do auftragu ' + auf + ' (' + new Date(rej[klucz].ts).toLocaleString('pl-PL')
                                    + (rej[klucz].potw ? '' : ', zapis niepotwierdzony') + ').\nNajpierw sprawdź auftrag. Dodać mimo to?')) return;
-        if (!confirm('Wgrać do auftragu ' + auf + ':\n' + pl.map(function (p){ var n = rjPozycje(p.latki).filter(function (o){ return o.l.wl && !o.l.ostrz; }).length; return '• ' + p.nazwa + (n ? ' (poprawek: ' + n + ')' : ' (bez zmian)'); }).join('\n')
+        if (!confirm('Wgrać do auftragu ' + auf + ':\n' + pl.map(function (p){ var n = rjPozycje(p.latki).filter(function (o){ return o.wl && !o.l.ostrz; }).length; return '• ' + p.nazwa + (n ? ' (poprawek: ' + n + ')' : ' (bez zmian)'); }).join('\n')
                      + '\n\ni dopisać komentarz?\n\n' + kom)) return;
         KS.blad = ''; R.zapis = null; stan('dołączam ' + nazwy + ' do auftragu ' + auf);
         log('Dołącz z tabeli Invoices ' + nazwy + ' → auftrag ' + auf, 'start');
@@ -142216,21 +142642,28 @@
            + (A.vatKom ? ' <span style="font-size:11px;color:#444">NIP z komentarza „Make 0% VAT”: <b>' + esc(A.vatKom) + '</b></span>' : '') + '</div>';
         if (R){
             R.pliki.forEach(function (p, pi){
-                var poz = rjPozycje(p.latki).map(function (o){ return o.l; });
-                var lat = poz.filter(function (l){ return !l.ostrz && l.wl; }), prop = poz.filter(function (l){ return !l.ostrz && !l.wl; });
+                var poz = rjPozycje(p.latki);
+                var lat = poz.filter(function (o){ return !o.l.ostrz && o.wl; }), prop = poz.filter(function (o){ return !o.l.ostrz && !o.wl; });
                 h += '<div style="margin-top:8px;padding:6px 8px;border:1px solid #dde3ee;border-radius:6px;background:#fff">'
                    + '<b>' + esc(p.nazwa) + '</b> · ' + (p.rola === 'storno' ? 'storno' : (p.rola === 'oryginał' ? 'oryginał' : 'nowa faktura')) + (p.sumy ? ' · brutto ' + kw(p.sumy.brutto) : '')
                    + ' · ' + (lat.length ? 'poprawki: ' + lat.length : '<span style="color:#1b5e20">bez poprawek — plik jak w tabeli Invoices</span>')
                    + (prop.length ? ' · do wyboru: ' + prop.length : '')
                    + ' <button data-a="rj-pobierz" data-p="' + pi + '" style="' + GUZ + '">📄 Pobierz</button>'
                    + '<ul style="margin:4px 0 0 0;padding-left:18px;font-size:11px">'
-                   + rjPozycje(p.latki).map(function (o){
-                         var l = o.l, li = o.li, g = o.g;
-                         return l.ostrz ? '<li style="color:#8a5a00">⚠ ' + esc(l.ostrz) + '</li>'
-                              : '<li><label><input type="checkbox" data-a="rj-latka" data-p="' + pi + '" data-l="' + li + '"' + (l.wl ? ' checked' : '') + (KS.robie ? ' disabled' : '') + '> ' + esc(l.opis) + (g.length > 1 ? ' (miejsc: ' + g.length + ')' : '') + '</label>'
-                                + (l.typ === 'reczna' ? ' <button data-a="rj-recz-usun" data-p="' + pi + '" data-l="' + li + '" style="' + GUZ + ';padding:0 5px;font-size:10px"' + (KS.robie ? ' disabled' : '') + ' title="Usuń tę poprawkę (także przy następnym „Przygotuj”)">✕</button>' : '')
-                                + (l.wl && g.some(function (x){ return x.szerszy; }) ? ' <span style="color:#8a5a00" title="Nowy tekst jest szerszy od starego i może wejść na sąsiedni tekst — sprawdź w podglądzie">(dłuższy — sprawdź podgląd)</span>' : '')
-                                + (l.wl && g.some(function (x){ return x.rect && !x.usuniety && x.typ !== 'dopisek'; }) ? ' <span style="color:#8a5a00" title="Nie udało się usunąć starego tekstu z pliku — jest zakryty białym polem, ale da się go skopiować i wyszukać">(tylko zakryte)</span>' : '') + '</li>';
+                   + poz.map(function (o){
+                         var l = o.l, li = o.li, g = o.g, dis = KS.robie ? ' disabled' : '';
+                         var miejsce = function (x){ return 'wiersz „' + esc(x.pole) + '” → ' + (x.poleNowe ? '„' + esc(x.poleNowe) + '”' : '<i>pusty wiersz</i>'); };
+                         if (l.ostrz) return '<li style="color:#8a5a00">⚠ ' + esc(l.ostrz) + '</li>';
+                         var ile = g.filter(function (x){ return x.wl; }).length;
+                         return '<li><label><input type="checkbox" data-a="rj-latka" data-p="' + pi + '" data-l="' + li + '"' + (o.wl ? ' checked' : '') + dis + '> ' + esc(l.opis)
+                                + (g.length > 1 ? ' (miejsc: ' + (ile < g.length ? ile + ' z ' : '') + g.length + ')' : (l.typ === 'reczna' && l.pole && l.pole !== l.stary ? ' — ' + miejsce(l) : '')) + '</label>'
+                                + (l.typ === 'reczna' ? ' <button data-a="rj-recz-usun" data-p="' + pi + '" data-l="' + li + '" style="' + GUZ + ';padding:0 5px;font-size:10px"' + dis + ' title="Usuń tę poprawkę (także przy następnym „Przygotuj”)">✕</button>' : '')
+                                + (g.some(function (x){ return x.wl && x.szerszy; }) ? ' <span style="color:#8a5a00" title="Nowy tekst jest szerszy od starego i może wejść na sąsiedni tekst — sprawdź w podglądzie">(dłuższy — sprawdź podgląd)</span>' : '')
+                                + (g.some(function (x){ return x.wl && x.rect && !x.usuniety && x.typ !== 'dopisek'; }) ? ' <span style="color:#8a5a00" title="Nie udało się usunąć starego tekstu z pliku — jest zakryty białym polem, ale da się go skopiować i wyszukać">(tylko zakryte)</span>' : '')
+                                // kilka miejsc: każde z własnym checkboxem i podglądem wiersza przed / po
+                                + (g.length > 1 ? '<ul style="margin:2px 0 3px 0;padding-left:20px;list-style:none">' + g.map(function (x){
+                                      return '<li><label><input type="checkbox" data-a="rj-miejsce" data-p="' + pi + '" data-l="' + p.latki.indexOf(x) + '"' + (x.wl ? ' checked' : '') + dis + '> ' + miejsce(x) + '</label></li>';
+                                  }).join('') + '</ul>' : '') + '</li>';
                      }).join('') + '</ul>'
                    + '<div style="margin-top:4px;display:flex;gap:4px;align-items:center;flex-wrap:wrap;font-size:11px">✏ Popraw tekst: '
                    + '<input id="kor-rj-sz-' + pi + '" value="' + esc(KS.rr['sz' + pi] || '') + '" placeholder="jest w pliku (np. literówka)" style="' + INP + ';width:190px;font-size:11px">'
@@ -142511,9 +142944,23 @@
                 KS.blad = 'ta poprawka nachodzi na inną włączoną (ten sam wyraz w pliku) — najpierw wyłącz tamtą'; rysuj(); return;
             }
             if (rl){
-                grp.forEach(function (x){ x.wl = el.checked; }); stan('nakładam poprawki: ' + rp.nazwa);
+                grp.forEach(function (x){ x.wl = el.checked; });
+                if (rl.typ === 'reczna') rjZapiszMiejsca(rp, rl);
+                stan('nakładam poprawki: ' + rp.nazwa);
                 rjOdswiez(rp).then(function (){ KS.robie = ''; rysuj(); }, function (e){ KS.robie = ''; KS.blad = (e && e.message) || String(e); rysuj(); });
             }
+            return;
+        }
+        // jedno miejsce ręcznej poprawki (np. tylko drugi wiersz nabywcy, a w pierwszym tekst zostaje)
+        if (el.getAttribute('data-a') === 'rj-miejsce'){
+            var mp = KS.R && KS.R.pliki[+el.getAttribute('data-p')], ml = mp && mp.latki[+el.getAttribute('data-l')];
+            if (!ml || ml.typ !== 'reczna') return;
+            if (el.checked && rjKoliduje(ml, mp.latki)){
+                KS.blad = 'to miejsce ma już inną włączoną poprawkę (ten sam wyraz w pliku) — najpierw wyłącz tamtą'; rysuj(); return;
+            }
+            ml.wl = el.checked; rjZapiszMiejsca(mp, ml); KS.blad = '';
+            stan('nakładam poprawki: ' + mp.nazwa);
+            rjOdswiez(mp).then(function (){ KS.robie = ''; rysuj(); }, function (e){ KS.robie = ''; KS.blad = (e && e.message) || String(e); rysuj(); });
             return;
         }
         if (el.getAttribute('data-a') === 'powod-lista'){ if (KS.f && el.value){ KS.f.powod = el.value; zmiana(); poZmianie(); } return; }
